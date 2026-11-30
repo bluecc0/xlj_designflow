@@ -7,12 +7,13 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import io
 import json
 import logging
 import re
 import time
 import uuid
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Sequence
 from urllib.parse import quote
 
@@ -34,6 +35,7 @@ from .reference_preflight import check_reference_roles
 from .submission_preflight import check_submission
 from .image_constraints import explicit_output_parameters, requested_image_count
 from .reference_isolation import action_only, isolate_action, excludes_action_scene
+from .execution_state import conversation_requirements, scoped_requirements
 
 DEFAULT_IMAGE_MODEL = "gpt-image-2.6"
 IMAGE_MODELS = ["gpt-image-2.6", "gpt-image-2.5", "gpt-image-2", "nano-banana-pro", "nano-banana-2.1",
@@ -86,6 +88,9 @@ def create_job_artifact(job: dict, recovered: bool = False) -> tuple[dict, dict]
     if meta.get("reference_image_ids"):
         extra["reference_image_ids"] = meta["reference_image_ids"]
         extra["reference_roles"] = meta.get("reference_roles") or {}
+    for key in ("submission_contract", "repair_of", "root_id"):
+        if meta.get(key):
+            extra[key] = meta[key]
     if operation == "layer_extract":
         try:
             extra["layer_count"] = len(json.loads(job.get("prompt_trace") or "{}").get("layers") or [])
@@ -99,6 +104,7 @@ def create_job_artifact(job: dict, recovered: bool = False) -> tuple[dict, dict]
         session_id=meta["session_id"], user_id=job["user_id"], url=url, path=local,
         label=meta.get("label") or "", group_id=meta.get("group_id"), group_type=meta.get("group_type"),
         position=int(meta.get("position") or 0), source_tool_call_id=meta.get("tool_call_id"), meta=extra,
+        parent_id=meta.get("repair_of"),
     )
 
 
@@ -203,6 +209,9 @@ async def _generate_one(ctx: ToolContext, index: int, item: dict, *, model: str,
             "reference_names": [name for _data, name in refs],
             "reference_image_ids": ref_ids, "reference_roles": roles,
             "isolated_action_reference_ids": isolated, **(extra_meta or {})}
+    meta["submission_contract"] = item.get("_submission_contract") or {}
+    meta["repair_of"] = item.get("repair_of")
+    meta["root_id"] = item.get("_root_id")
     # 和普通生图一致：2.6 文生图且提示词要动图时出 GIF
     if model in GPT_IMAGE_26_MODELS and not refs and wants_gif_output(prompt):
         meta["output_format"] = "gif"
@@ -258,6 +267,31 @@ async def _generate_one(ctx: ToolContext, index: int, item: dict, *, model: str,
 
 
 async def generate_image(ctx: ToolContext, args: dict) -> dict:
+    lock = ctx.state.setdefault("_generation_lock", asyncio.Lock())
+    await lock.acquire()
+    reserved = False
+
+    def release():
+        nonlocal reserved
+        if not reserved:
+            reserved = True
+            lock.release()
+
+    try:
+        return await _submit_image(ctx, args, release)
+    finally:
+        release()
+
+
+async def _submit_image(ctx: ToolContext, args: dict, release) -> dict:
+    result = await _generate_image(ctx, args, release)
+    # Only rejected pre-payment requests are eligible for parameter correction.
+    if result.get("error") and not result.get("clarification"):
+        result.update(code="submission_rejected", submitted=False, retryable=True)
+    return result
+
+
+async def _generate_image(ctx: ToolContext, args: dict, release) -> dict:
     items = args.get("images") or []
     if not isinstance(items, list) or not items:
         return {"error": "images 不能为空，至少给出一张图的 prompt"}
@@ -339,6 +373,11 @@ async def generate_image(ctx: ToolContext, args: dict) -> dict:
     shared_ids = [str(rid) for rid in (args.get("reference_image_ids") or [])]
     effective = [item.get("reference_image_ids") or shared_ids for item in items]
     for item, ids in zip(items, effective):
+        roles = item.get("reference_roles") or {}
+        # Numeric role keys are an unambiguous alias for this exact send list.
+        if isinstance(roles, dict) and roles and all(str(k).isdigit() for k in roles):
+            if {int(k) for k in roles} == set(range(1, len(ids) + 1)) and len(roles) == len(ids):
+                item["reference_roles"] = {ids[int(k) - 1]: value for k, value in roles.items()}
         # Bind upload aliases before validating order; never submit contradictory numbers.
         try:
             item['prompt'] = bind_upload_numbers(item['prompt'], ids, inputs)
@@ -362,6 +401,12 @@ async def generate_image(ctx: ToolContext, args: dict) -> dict:
         ctx.state["images"] = used
         return {"error": "遗漏本轮用户明确指定的参考图：" + "、".join(sorted(required - supplied))
                 + "。请按本轮要求替换历史参考，修正 reference_image_ids 和 reference_roles 后再生成；不要沿用旧场景。"}
+    for item, ids in zip(items, effective):
+        # A repair is checked against its original accepted input contract.
+        if item.get("repair_of"):
+            original = (ctx.state.get("outputs") or {}).get(item["repair_of"])
+            if not original or original.get("reference_image_ids") != list(ids):
+                return {"error": "返修对象或参考图不匹配，请使用本轮对应输出的真实 ID 和原始参考图。"}
     if len(required) == 1 and any(not required <= set(ids) for ids in effective):
         ctx.state["images"] = used
         return {"error": "本轮只明确指定了一张参考图，每张输出都必须携带：" + "、".join(sorted(required))
@@ -400,16 +445,20 @@ async def generate_image(ctx: ToolContext, args: dict) -> dict:
             r"(?:参考图|reference\s*(?:image\s*)?)\s*([1-9][0-9]*)", item["prompt"], re.I)]
         if indexes and max(indexes) > len(ids):
             return {"error": "提示词引用了不存在的参考图编号，请按实际发送列表修正编号与职责后再生成。"}
+        category_error = _action_category_error(ctx, ids)
+        if category_error:
+            return {"error": category_error, "clarification": {
+                "question": category_error + " 是否允许放宽动作库年龄分类？",
+                "options": ["保持原分类，重新选择", "允许放宽动作库年龄分类"]}}
     # 这一轮选了人物时，每一张都要真的带上全部人物参考图；用户明确说不要人物的那一张除外
     character_ids = [rid for person in store.turn_characters(ctx.turn_id) for rid in person["artifact_ids"]]
     if character_ids:
-        effective = [[str(rid) for rid in (item.get("reference_image_ids") or shared_ids)]
-                     for item in items if not item.get("no_character")]
-        if any(not set(character_ids) <= set(ids) for ids in effective):
+        with_characters = [ids for item, ids in zip(items, effective) if not item.get("no_character")]
+        if any(not set(character_ids) <= set(ids) for ids in with_characters):
             ctx.state["images"] = used
             return {"error": "这一轮指定了人物，每一张都要把这些人物参考图全部放进 reference_image_ids：" + "、".join(character_ids)
                              + "。修改已有图时和原图一起放；用户明确说某张不要人物时，给那一项设 no_character=true"}
-        if any(len(ids) > MAX_REFERENCES_PER_IMAGE for ids in effective):
+        if any(len(ids) > MAX_REFERENCES_PER_IMAGE for ids in with_characters):
             ctx.state["images"] = used
             return {"error": f"一张图最多 {MAX_REFERENCES_PER_IMAGE} 张参考图，人物参考图不能去掉，请减少其他参考图"}
     preflight = await check_reference_roles(ctx, inputs, read_image=_artifact_bytes,
@@ -423,6 +472,52 @@ async def generate_image(ctx: ToolContext, args: dict) -> dict:
         return submission
     refs = [_artifact_bytes(ctx, rid) for rid in shared_ids]
     repair_limit = ctx.state.get("skill_repair_limit", 0)
+    outputs = ctx.state.setdefault("outputs", {})
+    for index, (item, ids) in enumerate(zip(items, effective)):
+        parent_id = item.get("repair_of")
+        if parent_id and parent_id not in outputs:
+            return {"error": "repair_of 必须是本轮已生成的图片 ID，不能把其他用户或轮次的图片当作自动返修。"}
+        matches = [(rid, value) for rid, value in outputs.items()
+                   if value.get("reference_image_ids") == list(ids)]
+        inspected_matches = [(rid, value) for rid, value in matches
+                             if (ctx.state.get("inspections", {}).get(rid) or {}).get("status") == "fail"]
+        if not parent_id and repair_limit and matches and (used >= (target or MAX_IMAGES_PER_TURN) or inspected_matches):
+            roots = {value.get("root_id") or rid for rid, value in matches}
+            if len(roots) != 1:
+                return {"error": "无法确定本次返修对应哪张输出，请填写 repair_of，不能按第几张猜测。"}
+            parent_id = matches[-1][0]
+            item["repair_of"] = parent_id
+        if parent_id:
+            parent = outputs[parent_id]
+            item["label"] = parent.get("label") or item.get("label") or ""
+            parent_roles = (parent.get("submission_contract") or {}).get("reference_roles")
+            if parent_roles and item.get("reference_roles") != parent_roles:
+                return {"error": "自动返修必须保留对应输出的原始参考职责，不能改变人物、场景或动作分工。"}
+            if list(ids) != parent.get("reference_image_ids"):
+                return {"error": "自动返修必须保留对应输出的原始参考图，不能偷换参考职责。"}
+            item["_root_id"] = parent.get("root_id") or parent_id
+            root = item["_root_id"]
+            if sum(value.get("root_id") == root for value in outputs.values()) >= min(2, int(repair_limit)):
+                return {"error": "这张输出已达到技能返修上限，不能继续自动付费重做。"}
+            inspection = (ctx.state.get("inspections") or {}).get(parent_id) or {}
+            if inspection.get("status") != "fail" or not inspection.get("issues"):
+                return {"error": "自动返修需要该输出的明确验收偏差；无法判断、像素估计或其他图片的问题不能触发付费返修。"}
+        codes = set()
+        for rid in ids:
+            artifact = store.get_artifact(rid, ctx.user["id"]) or {}
+            extra = artifact.get("meta") or json.loads(artifact.get("meta_json") or "{}")
+            path = PurePosixPath(str(extra.get("path") or "").replace("\\", "/"))
+            if "action-packs" in path.parts and re.fullmatch(r"\d{4}", path.stem):
+                codes.add(path.stem)
+        item["_submission_contract"] = {
+            "label": item.get("label") or "", "prompt": item["prompt"],
+            "reference_image_ids": list(ids), "reference_roles": item.get("reference_roles") or {},
+            "model": models[index], "resolution": resolution, "aspect_ratio": ratio,
+            "user_requirements": scoped_requirements(conversation_requirements(events, ctx.turn_id), codes),
+        }
+        if parent_id and parent.get("submission_contract"):
+            # A repair's new wording is not a new user requirement.
+            item["_submission_contract"] = parent["submission_contract"]
     if repair_limit:
         counts = ctx.state.setdefault("skill_reference_generations", {})
         proposed = dict(counts)
@@ -435,6 +530,7 @@ async def generate_image(ctx: ToolContext, args: dict) -> dict:
                 return {"error": "这组参考图已达到技能返修上限，不能继续付费重做。请如实报告仍未解决的问题。"}
         ctx.state["skill_reference_generations"] = proposed
     ctx.state["images"] = used + len(items)
+    release()  # Reserve atomically; paid jobs can still run concurrently.
     group_type = args.get("group_type") if args.get("group_type") in {"set", "variant"} else None
     group_id = ("grp_" + uuid.uuid4().hex[:8]) if group_type else None
     results = await asyncio.gather(*[
@@ -444,7 +540,35 @@ async def generate_image(ctx: ToolContext, args: dict) -> dict:
     ])
     ok = [r for r in results if r.get("id")]
     failed = [r for r in results if r.get("error")]
+    for index, result in enumerate(results):
+        if not result.get("id"):
+            continue
+        item = items[index]
+        outputs[result["id"]] = {"label": result.get("label") or item.get("label"),
+            "reference_image_ids": list(item.get("reference_image_ids") or shared_ids),
+            "repair_of": item.get("repair_of"), "root_id": item.get("_root_id"),
+            "submission_contract": item["_submission_contract"]}
     return {"images": ok, "failed": failed, "group_id": group_id}
+
+
+def _action_category_error(ctx, ids):
+    request = str(ctx.state.get("request") or "")
+    if any(clause.strip() == "允许放宽动作库年龄分类" for clause in request.splitlines()):
+        return None
+    categories = re.findall(r"(大童|中童|小童|幼童)(?:的)?动作(?:包|库|参考)", request)
+    if len(set(categories)) != 1:
+        return None
+    expected = categories[0]
+    for rid in ids:
+        artifact = store.get_artifact(rid, ctx.user["id"]) or {}
+        meta = artifact.get("meta") or json.loads(artifact.get("meta_json") or "{}")
+        parts = PurePosixPath(str(meta.get("path") or "").replace("\\", "/")).parts
+        if artifact.get("kind") != "skill_ref" or "action-packs" not in parts:
+            continue
+        actual = set(parts) & {"大童", "中童", "小童", "幼童"}
+        if actual and actual != {expected}:
+            return f"用户指定{expected}动作包，但 {rid} 来自{'/'.join(sorted(actual))}分类。尚未付费提交。"
+    return None
 
 
 # ── analyze_image ─────────────────────────────────────────────────────────────
@@ -452,7 +576,14 @@ async def generate_image(ctx: ToolContext, args: dict) -> dict:
 async def analyze_image(ctx: ToolContext, args: dict) -> dict:
     data, _name = _artifact_bytes(ctx, args.get("image_id"))
     question = str(args.get("question") or "").strip() or "描述这张图：主体是什么、外观特征、颜色材质、构图和风格，图里有哪些文字。"
-    question += "\n若描述动作，必须包含滑板等必要道具、支撑物、脚手接触关系。图片的平台编号由上传元数据确定，不是视觉判断任务，不要因无法验证编号而要求用户确认。"
+    question += "\n动作只描述可见道具、支撑物、脚手接触关系，不得补出不存在的滑板。图片的平台编号由上传元数据确定，不是视觉判断任务。"
+    original_size = None
+    try:
+        from PIL import Image
+        with Image.open(io.BytesIO(data)) as source:
+            original_size = {"width": source.width, "height": source.height}
+    except (OSError, ValueError):
+        pass
     reference_ids = list(dict.fromkeys(args.get("reference_image_ids") or []))
     artifact = store.get_artifact(str(args.get("image_id") or ""), ctx.user["id"])
     if artifact:
@@ -460,6 +591,7 @@ async def analyze_image(ctx: ToolContext, args: dict) -> dict:
         question += "\n若此图是场景素材，动作适配只判断其空间、地面、墙面是否可供合成目标动作；原有人物未做该动作或未持有道具，不代表不适配，不能拿场景人物的姿势否定动作包。"
     expected = []
     meta = {}
+    contract = {}
     if artifact and artifact.get("source_tool_call_id"):
         meta = artifact.get("meta") or json.loads(artifact.get("meta_json") or "{}")
         expected = meta.get("reference_image_ids") or []
@@ -476,9 +608,18 @@ async def analyze_image(ctx: ToolContext, args: dict) -> dict:
                 break
     # Generated-image inspection uses the actual source references by default.
     reference_ids = list(dict.fromkeys([*reference_ids, *expected]))
-    if expected:
+    contract = meta.get("submission_contract") or (ctx.state.get("outputs", {}).get(args.get("image_id")) or {}).get("submission_contract") or {}
+    if expected or contract:
         question += "\n这是生成结果验收，不是图片描述。按用户要求分别检查人物、商品、场景、动作、表情、机位和构图，每项回答符合/不符合/无法判断及可见证据。场景必须对照指定场景图，带入动作图独有的背景、海报、招牌才是不符合；指定场景原有门窗、涂鸦、木牌、装饰均属于场景，不得凭空要求删除。只去除场景原人物，不等于删除场景标识。"
-        question += "\n本轮用户要求：" + str(ctx.state.get("request") or "")[:6000]
+        if contract:
+            question += "\n该输出实际提交合同：" + json.dumps(contract, ensure_ascii=False)
+        else:
+            history = conversation_requirements(store.list_events(ctx.session_id), ctx.turn_id)
+            question += "\n用户要求（按时间，仅适用于明确指向本图的部分）：" + json.dumps(
+                history or [{"text": str(ctx.state.get("request") or "")}], ensure_ascii=False)
+            question += "\n该输出提交提示词：" + str(meta.get("prompt") or "")
+        question += "\n逐图范围：仅检查当前标签/动作编号。其他输出的专属动作与道具不可扩大到本图；"
+        question += "用户已确认的替代物/新增物优先，不得再因其与原参考外观不同判错。不确定的动作不制造新限制。"
         question += "\n只以用户原话、每张原始参考图职责和可见事实验收，不继承上一轮验收的断言，不把 Agent 返修时自加的要求当作用户要求。商品细节必须先描述原商品图的可见特征，再判断成图差异，不能凭记忆比较。"
         question += "\n参考职责：" + json.dumps(meta.get("reference_roles") or {}, ensure_ascii=False)
         question += "\n按可见证据验收，不得把商品自带兜帽当成额外添加的帽子，不得在鞋子完整入画时声称裁切；仅透视、褶皱、开合穿法不同不等于款式不符。动作与机位允许自然摄影误差，但不得省略核心动作或替换背景。"
@@ -492,9 +633,14 @@ async def analyze_image(ctx: ToolContext, args: dict) -> dict:
             {"type": "text", "text": f"对照参考图{index + 1}（{rid}），唯一职责：{(meta.get('reference_roles') or {}).get(rid, '按用户说明')}。只比较此职责，不比较其余部分："},
             {"type": "image_url", "image_url": {"url": compress_image_to_data_url(ref, 1024)}},
         ])
+    question += "\n原始文件尺寸（程序读取，优先于视觉估计）：" + json.dumps(original_size)
+    question += "。发送给你的是缩略预览，不得猜测原图像素、判断1K/2K达标或用单图检查整组张数。"
     payload = {
         "messages": [{"role": "user", "content": [
-            {"type": "text", "text": question + "\n第一张为待检查图片，后续为对照参考图。没有对照图时不得声称一致性已验证。用中文逐项回答，不超过 600 字。"},
+            {"type": "text", "text": question + '\n第一张为待检查图片，后续为对照参考图。没有对照图时不得声称一致性已验证。'
+             '只返回JSON：{"status":"pass/fail/uncertain","analysis":"中文证据，不超过600字",'
+             '"issues":[{"requirement":"本图用户要求原文或提交合同引用","evidence":"可见偏差"}]}。'
+             'fail仅用于明确适用于本图且有可见证据的偏差；无法判断用uncertain。'},
             {"type": "image_url", "image_url": {"url": compress_image_to_data_url(data, 1024)}},
             *comparisons,
         ]}],
@@ -502,7 +648,31 @@ async def analyze_image(ctx: ToolContext, args: dict) -> dict:
     }
     resp = await routed_chat_completion("vlm", payload, timeout=60)
     content = (((resp.json() or {}).get("choices") or [{}])[0].get("message") or {}).get("content") or ""
-    return {"analysis": str(content).strip(), "reference_image_ids": reference_ids,
+    status, issues = "uncertain", []
+    try:
+        checked = json.loads(re.sub(r"^```(?:json)?\s*|\s*```$", "", str(content).strip()))
+        if not isinstance(checked, dict) or checked.get("status") not in {"pass", "fail", "uncertain"}:
+            raise ValueError("invalid inspection")
+        if not isinstance(checked.get("issues", []), list):
+            raise ValueError("invalid issues")
+        status = checked["status"]
+        issues = [issue for issue in checked.get("issues", []) if isinstance(issue, dict)
+                  and issue.get("requirement") and issue.get("evidence")]
+        if contract:
+            source = json.dumps(contract, ensure_ascii=False)
+            issues = [issue for issue in issues if str(issue["requirement"]) in source
+                      and not re.search(r"分辨率|像素|\d+\s*[x×]\s*\d+|(?:1|2|4)K|仅.{0,4}一张|未见.{0,4}[四4]张",
+                                        str(issue["requirement"]) + str(issue["evidence"]), re.I)]
+        if status == "fail" and not issues:
+            status = "uncertain"
+        content = ("本次检查没有提供可核实且适用于当前输出的偏差依据，不能据此自动返修。"
+                   if checked["status"] == "fail" and not issues else str(checked.get("analysis") or ""))
+    except (ValueError, TypeError):
+        pass
+    inspection = {"status": status, "analysis": str(content).strip(), "issues": issues,
+                  "original_size": original_size}
+    ctx.state.setdefault("inspections", {})[str(args.get("image_id"))] = inspection
+    return {**inspection, "image_id": args.get("image_id"), "reference_image_ids": reference_ids,
             "verification_scope": "reference_comparison" if reference_ids else "single_image_only",
             "verification_note": "已提供对照图，结论仍以实际检查为准" if reference_ids else "未提供对照图，不能据此确认人物、商品、场景一致"}
 
@@ -565,7 +735,11 @@ def _whitelisted_platform_note(skill) -> str:
             "- 出图后按技能的检查项逐张自检：用 analyze_image 看每张结果，问题要写具体（列出技能要求检查的人物身份、服装、"
             "手脚、动作、表情、眼神、机位、景别、构图等），对照选用的动作包和参考图判断。发现问题时只改 prompt 里对应的部分，"
             f"参考图不变，重新生成这一张；每张最多返修 {repairs} 次，仍不合格就停止并在回复里如实说明剩下的问题。"
-            "这是技能要求的检查返修，不算通用规则里的自动重试。回复里一句话说明检查和返修结果，不贴检查明细。")
+            "这是技能要求的检查返修，不算通用规则里的自动重试。"
+            "只有analyze_image返回status=fail且issues明确引用本图要求并提供证据时才可自动返修，uncertain不可。"
+            "返修填写repair_of为对应输出img_ ID，保留原label、参考图及职责；不得把某张专属道具扩展到其他图。"
+            "原图尺寸以original_size为准，不能用缩略图猜像素。最终按逐输出ID、检查与实际返修记录汇总，不得凭第几张记忆编写。"
+            "回复里一句话说明检查和返修结果，不贴检查明细。")
     return "\n".join(lines + extra) + "\n"
 
 
@@ -779,6 +953,7 @@ def build_tools() -> dict[str, Tool]:
                  "images": {"type": "array", "maxItems": MAX_IMAGES_PER_CALL, "items": {"type": "object", "properties": {
                      "prompt": {"type": "string", "description": "这张图的生图描述，以用户原话为主体"},
                      "label": {"type": "string", "description": "可选，这张图的名称，例如\"首屏主视觉\""},
+                     "repair_of": {"type": "string", "description": "返修时填写本轮对应输出的img_ ID，不得按第几张猜测；保留其原始参考图"},
                      "model": {"type": "string", "enum": IMAGE_MODELS,
                                "description": "可选，只用于这一张的模型；用户要用几个模型分别出图对比时，每张填一个"},
                      "reference_image_ids": {"type": "array", "items": {"type": "string"},

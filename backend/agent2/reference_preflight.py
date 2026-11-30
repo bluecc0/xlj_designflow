@@ -21,6 +21,11 @@ async def check_reference_roles(ctx, inputs, *, read_image, encode_image, comple
                 pictures[upload["id"]] = (index, upload)
     if not pictures or not re.search(r"场景|背景|人物|模特|产品|商品|外套|裤子|鞋|内搭|动作", "\n".join(instructions)):
         return None
+    contract_key = json.dumps([[rid, explicit_reference_roles("\n".join(instructions), index)]
+                               for rid, (index, _) in pictures.items()], ensure_ascii=False)
+    confirmed = ctx.state.setdefault("confirmed_reference_contracts", [])
+    if contract_key in confirmed:
+        return None
     # Only the exact answer to our own immediately preceding conflict grants
     # this exemption; arbitrary earlier confirmations do not disable preflight.
     events = store.list_events(ctx.session_id) if getattr(ctx, "session_id", None) else []
@@ -33,6 +38,7 @@ async def check_reference_roles(ctx, inputs, *, read_image, encode_image, comple
                 and str(pending.get("call_id", "")).startswith("clarify_")
                 and answer.get("payload", {}).get("answer") == "确认按原来指定的用途使用"
                 and not answer.get("payload", {}).get("uploads")):
+            confirmed.append(contract_key)
             return None
     key = json.dumps([instructions, list(pictures)], ensure_ascii=False)
     cached = ctx.state.setdefault("reference_preflight", {})

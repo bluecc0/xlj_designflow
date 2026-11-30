@@ -8,6 +8,7 @@ import re
 import uuid
 from pathlib import Path
 from typing import AsyncIterator
+from types import SimpleNamespace
 
 from ..ai_image import _safe_user_id
 from ..character_cards import build_agent_note, load_card_refs
@@ -17,6 +18,7 @@ from .context import ContextManager
 from .engine import ModelClient, RoutedModelClient, Tool, run_loop, user_cancelled
 from .prompts import build_system_prompt
 from .tools import build_tools
+from .execution_state import snapshot, restore
 
 logger = logging.getLogger(__name__)
 
@@ -101,7 +103,8 @@ async def _prepare_with_memory(context, messages: list[dict], force: bool, user_
 
 
 async def _drive(*, user: dict, session: dict, turn_id: str, messages: list[dict],
-                 tools: dict[str, Tool], model: ModelClient, request: str = "", selected_skill: str = "") -> AsyncIterator[str]:
+                 tools: dict[str, Tool], model: ModelClient, request: str = "", selected_skill: str = "",
+                 execution_state: dict | None = None) -> AsyncIterator[str]:
     """运行引擎；事件先落库，再通过队列按顺序推给前端。"""
     queue: asyncio.Queue = asyncio.Queue()
     session_id = session["id"]
@@ -121,6 +124,7 @@ async def _drive(*, user: dict, session: dict, turn_id: str, messages: list[dict
     context = ContextManager(session, emit)
 
     full = [system] + messages
+    state = {**restore(execution_state or {}), "request": request, "selected_skill": selected_skill}
 
     async def prepare(msgs, force=False):
         return await _prepare_with_memory(context, msgs, force, user["id"], _user_skill_dir(user))
@@ -130,6 +134,7 @@ async def _drive(*, user: dict, session: dict, turn_id: str, messages: list[dict
     def save(msgs: list[dict], settle: bool = False) -> None:
         convo = msgs[1:]
         store.save_session_messages(session_id, settle_tool_calls(convo) if settle else convo, title=title)
+        store.update_turn(turn_id, status="running", engine_state={"execution": snapshot(state)})
 
     async def runner():
         from ..model_routing import usage_user_scope
@@ -139,11 +144,12 @@ async def _drive(*, user: dict, session: dict, turn_id: str, messages: list[dict
                 save(full)  # 本轮的用户输入先落库
                 result = await run_loop(model=model, tools=tools, messages=full, emit=emit,
                                         ctx_base={"user": user, "session_id": session_id, "turn_id": turn_id,
-                                                  "state": {"request": request, "selected_skill": selected_skill}, "publish": publish},
+                                                  "state": state, "publish": publish},
                                         prepare=prepare, checkpoint=save)
                 save(result.messages)
                 if result.status == "waiting_user":
-                    store.update_turn(turn_id, status="waiting_user", engine_state={"pending": result.pending})
+                    store.update_turn(turn_id, status="waiting_user", engine_state={"pending": result.pending,
+                                      "execution": snapshot(state)})
                 else:
                     text, options = _split_next(result.text)
                     if options:
@@ -277,11 +283,64 @@ async def resume_turn(user: dict, session: dict, turn: dict, answer: str, claime
     messages = store.load_session_messages(session) + [{
         "role": "tool", "tool_call_id": pending["call_id"],
         "content": json.dumps({"answer": reply}, ensure_ascii=False)}]
-    request = f"{turn.get('user_input') or ''}（补充：{answer}）"
+    answers = [e["payload"].get("answer", "") for e in store.list_events(session["id"])
+               if e.get("turn_id") == turn["id"] and e.get("type") == "input.answered"]
+    request = str(turn.get('user_input') or '') + "\n" + "\n".join(answers)
+    execution = state.get("execution")
+    if execution is None:
+        execution = _legacy_execution(user, session["id"], turn["id"])
     async for chunk in _drive(user=user, session=session, turn_id=turn["id"], messages=messages,
                               tools=tools_factory(), model=model_factory(), request=request,
-                              selected_skill=store.turn_skill(turn['id'])):
+                              selected_skill=store.turn_skill(turn['id']), execution_state=execution):
         yield chunk
+
+
+def _legacy_execution(user: dict, session_id: str, turn_id: str) -> dict:
+    """Upgrade already waiting turns using durable tool receipts, without new jobs."""
+    from . import tools as image_tools
+    state = {"images": 0, "skill_refs": [], "outputs": {}, "generated_ids": [],
+             "skill_reference_generations": {}}
+    calls = {}
+    for event in store.list_events(session_id):
+        if event.get("turn_id") != turn_id:
+            continue
+        payload = event.get("payload") or {}
+        if event["type"] == "tool.started":
+            calls[payload.get("call_id")] = payload.get("args") or {}
+        if event["type"] != "tool.finished":
+            continue
+        result = payload.get("result") or {}
+        if payload.get("tool") == "load_skill" and payload.get("ok") and result.get("name"):
+            try:
+                skill = image_tools._load_skill(SimpleNamespace(user=user), result["name"])
+                state["skill_repair_limit"] = image_tools.self_check_repairs(skill)
+            except ValueError:
+                logger.warning("[agent2] cannot restore removed skill for turn %s", turn_id)
+        if payload.get("tool") == "use_skill_image":
+            state["skill_ref_attempted"] = True
+            state["skill_refs"].extend(image["id"] for image in result.get("images", []))
+        if payload.get("tool") != "generate_image":
+            continue
+        args = calls.get(payload.get("call_id")) or {}
+        # Preflight rejects have an error but no delivery/failure list; no payment.
+        if result.get("error") and not result.get("images") and not result.get("failed"):
+            continue
+        state["images"] += len(args.get("images") or [])
+        for item in args.get("images") or []:
+            ids = tuple(item.get("reference_image_ids") or args.get("reference_image_ids") or [])
+            if ids:
+                counts = state["skill_reference_generations"]
+                counts[ids] = counts.get(ids, 0) + 1
+        for image in result.get("images") or []:
+            rid = image["id"]
+            artifact = store.get_artifact(rid, user["id"]) or {}
+            meta = artifact.get("meta") or json.loads(artifact.get("meta_json") or "{}")
+            state["outputs"][rid] = {"label": artifact.get("label") or image.get("label"),
+                "reference_image_ids": meta.get("reference_image_ids") or [],
+                "repair_of": meta.get("repair_of"), "root_id": meta.get("root_id"),
+                "submission_contract": meta.get("submission_contract") or {}}
+            state["generated_ids"].append(rid)
+    return snapshot(state)
 
 
 def cancel_turn(turn_id: str) -> bool:

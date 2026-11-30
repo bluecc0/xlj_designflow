@@ -29,6 +29,7 @@ from ..model_routing import (
     route_succeeded,
 )
 from .image_constraints import requested_image_count
+from .execution_state import output_facts
 
 logger = logging.getLogger(__name__)
 
@@ -314,10 +315,12 @@ async def run_loop(
     specs = [t.spec() for t in tools.values()]
     final_text = ""
     corrected = False
-    execution_attempted = False
-    execution_failed = False
-    execution_succeeded = False
-    generated_ids: set[str] = set()
+    state = ctx_base.setdefault("state", {})
+    execution_attempted = bool(state.get("execution_attempted"))
+    execution_failed = bool(state.get("execution_failed"))
+    execution_succeeded = bool(state.get("execution_succeeded"))
+    generated_ids: set[str] = set(state.get("generated_ids") or [])
+    submission_blocked = bool(state.get("submission_blocked"))
     request = str(ctx_base.get("state", {}).get("request") or next(
         (m.get("content") or "" for m in reversed(messages) if m.get("role") == "user"), ""))
     note: dict | None = None
@@ -367,6 +370,17 @@ async def run_loop(
         failed_claim = (not step.tool_calls and execution_failed and not execution_succeeded
                         and bool(_NEW_WORK_CLAIM.search(step.text or "") or _CLAIMS_DONE.search(step.text or ""))
                         and not _HONEST_STOP.search(step.text or ""))
+        if not step.tool_calls and submission_blocked:
+            await emit("message.reset", {})
+            count = int(state.get("submission_corrections", 0))
+            if count >= 2:
+                raise RuntimeError("提交前核对仍未通过，图片任务尚未提交；已保留材料和参数，请稍后续接，无需重新上传。")
+            state["submission_corrections"] = count + 1
+            note = {"role": "system", "content": "上一笔图片请求在付费前被参数/预检拒绝，尚未提交，不能结束成已完成。"
+                    "依据工具的明确反馈修正后重新调用；不要更换用户素材、跳过预检或要求重传已有图片。"
+                    "确实需要用户决定时调用 ask_user。此许可不适用于已提交、失败或状态不明的服务商任务。"}
+            messages.append(note)
+            continue
         if failed_claim:
             await emit("message.reset", {})
             # The operation was already attempted: never force a second paid
@@ -409,10 +423,19 @@ async def run_loop(
         if step.text:
             final_text = step.text
         if not step.tool_calls:
-            target = requested_image_count(request)
-            if target and generated_ids and len(generated_ids) < target:
+            receipt = output_facts(state)
+            if receipt:
+                # Replace unchecked ordinal/repair claims with an execution receipt.
+                final_text = receipt
+                assistant["content"] = final_text
                 await emit("message.reset", {})
-                question = f"你要求生成{target}张，本轮实际只生成{len(generated_ids)}张。是否继续补足，还是保留当前结果？"
+                await emit("message.delta", {"text": final_text})
+            target = requested_image_count(request)
+            outputs = state.get("outputs") or {}
+            generated_count = sum(not output.get("repair_of") for output in outputs.values()) if outputs else len(generated_ids)
+            if target and generated_ids and generated_count < target:
+                await emit("message.reset", {})
+                question = f"你要求生成{target}张，本轮实际只生成{generated_count}张。是否继续补足，还是保留当前结果？"
                 call_id = f"quantity_{time.time_ns()}"
                 pending = {"call_id": call_id, "tool": "ask_user", "question": question,
                            "options": ["继续补足", "保留当前结果"]}
@@ -433,16 +456,29 @@ async def run_loop(
         results = await asyncio.gather(*[
             _run_tool(tools.get(c["name"]), c["name"], c, ctx_base, emit) for c in normal
         ])
+        generation_results = [json.loads(content) for call, content in zip(normal, results)
+                              if call["name"] == "generate_image"]
+        if generation_results:
+            submission_blocked = any(result.get("code") == "submission_rejected" and result.get("submitted") is False
+                                     for result in generation_results)
         execution_attempted = execution_attempted or any(c["name"] in _IMAGE_EXECUTORS for c in normal)
         for call, content in zip(normal, results):
             if call["name"] in _IMAGE_EXECUTORS:
                 result = json.loads(content)
+                if call["name"] == "generate_image":
+                    if result.get("code") == "submission_rejected" and result.get("submitted") is False:
+                        state["submission_rejections"] = int(state.get("submission_rejections", 0)) + 1
+                        if state["submission_rejections"] >= 6:
+                            raise RuntimeError("提交前核对连续未通过，已停止纠错，未新增付费任务；材料仍保留在会话中。")
                 if call["name"] == "generate_image" and isinstance(result, dict):
                     generated_ids.update(i["id"] for i in result.get("images", [])
                                          if isinstance(i, dict) and i.get("id"))
                 successful = bool(isinstance(result, dict) and (result.get("images") or result.get("zip_url")))
                 execution_succeeded = execution_succeeded or successful
                 execution_failed = execution_failed or not successful
+        state.update(execution_attempted=execution_attempted, execution_failed=execution_failed,
+                     execution_succeeded=execution_succeeded, generated_ids=sorted(generated_ids),
+                     submission_blocked=submission_blocked)
         for call, content in zip(normal, results):
             messages.append({"role": "tool", "tool_call_id": call["id"], "content": content})
         if checkpoint:

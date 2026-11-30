@@ -19,6 +19,8 @@ def skill_allowed(user_id: str, request: str, name: str, selected: str = '') -> 
         return False
     if selected and selected == name:
         return True
+    if name and re.search(r'(?<![a-zA-Z0-9_@-])@' + re.escape(name) + r'(?![a-zA-Z0-9_-])', request or '', re.I):
+        return True
     explicit = any(name and re.search(r'(?<![a-zA-Z0-9_-])' + re.escape(name) + r'(?![a-zA-Z0-9_-])', c, re.I)
                    and _USE.search(c) for c in skill_clauses)
     if explicit:
