@@ -65,6 +65,38 @@ def _looks_fake_done(text: str, messages: list[dict]) -> bool:
 
 _IMAGE_EXECUTORS = {"generate_image", "outfit_change", "special_compose", "upscale_image",
                     "remove_background", "outpaint_image", "vectorize_image", "split_layers", "fill_background"}
+
+
+def pre_submission_result(result: dict) -> bool:
+    # A successful or partially delivered call is never safe to resubmit.
+    return (not (result.get("images") or result.get("files") or result.get("failed") or result.get("zip_url"))
+            and bool(result.get("clarification") or (
+                result.get("submitted") is False and result.get("code") in {
+                    "submission_rejected", "submission_needs_confirmation"})))
+
+
+def reconcile_submission_state(state: dict, events: list[dict], turn_id: str) -> None:
+    """Repair old preflight-only checkpoints, never infer nonpayment from missing outputs."""
+    if state.get("images") or state.get("generated_ids") or state.get("outputs"):
+        return
+    calls, results = set(), {}
+    for event in events:
+        if event.get("turn_id") != turn_id:
+            continue
+        if event.get("type") == "artifact.created":
+            return
+        payload = event.get("payload") or {}
+        if payload.get("tool") not in _IMAGE_EXECUTORS:
+            continue
+        if event.get("type") == "tool.started":
+            calls.add(payload.get("call_id"))
+        elif event.get("type") == "tool.finished":
+            results[payload.get("call_id")] = payload.get("result") or {}
+    if calls and calls == results.keys() and all(pre_submission_result(r) for r in results.values()):
+        state.update(execution_attempted=False, execution_failed=False, execution_succeeded=False,
+                     submission_blocked=True)
+
+
 _IMAGE_ACTION = re.compile(r"生图|出图|输出图片|生成.{0,30}(?:图|海报|lookbook)|去除.{0,20}人物|"
                            r"(?:调整|修改|替换|更换|去掉|删除|移除|换成).{0,40}(?:图|人物|背景|场景|光影|色彩|服装)|"
                            r"(?:图|人物|背景|场景).{0,40}(?:调整为|换成|替换|去除)|抠图|扩图|放大.{0,10}图", re.I)
@@ -90,7 +122,9 @@ def _unsupported_work_claim(text: str, request: str, messages: list[dict]) -> bo
     # A status lookup never authorizes a new paid generation.
     if _no_new_image_work(request):
         return False
-    if _HONEST_STOP.search(text) and not _NEW_WORK_CLAIM.search(text):
+    # A quality caveat is not a refusal to execute an otherwise authorized task.
+    stop_text = re.sub(r"(?:不能|无法|不敢)(?:完全|绝对)?保证[^。；;\n]*", "", text)
+    if _HONEST_STOP.search(stop_text) and not _NEW_WORK_CLAIM.search(text):
         return False
     return _needs_execution(request) or bool(_NEW_WORK_CLAIM.search(text)) or _looks_fake_done(text, messages)
 _OVERFLOW_HINTS = ("context_length", "context length", "maximum context", "too many tokens",
@@ -366,11 +400,12 @@ async def run_loop(
         logger.info("[agent2] turn %s step via %s tools=%s", ctx_base.get("turn_id"), step.route,
                     [c["name"] for c in step.tool_calls])
         unexecuted = (not step.tool_calls and not execution_attempted
-                      and _unsupported_work_claim(step.text or "", request, messages))
+                      and (_unsupported_work_claim(step.text or "", request, messages)
+                           or (state.get("continuation_required") and not _no_new_image_work(request))))
         failed_claim = (not step.tool_calls and execution_failed and not execution_succeeded
                         and bool(_NEW_WORK_CLAIM.search(step.text or "") or _CLAIMS_DONE.search(step.text or ""))
                         and not _HONEST_STOP.search(step.text or ""))
-        if not step.tool_calls and submission_blocked:
+        if not step.tool_calls and submission_blocked and not _no_new_image_work(request):
             await emit("message.reset", {})
             count = int(state.get("submission_corrections", 0))
             if count >= 2:
@@ -459,12 +494,13 @@ async def run_loop(
         generation_results = [json.loads(content) for call, content in zip(normal, results)
                               if call["name"] == "generate_image"]
         if generation_results:
-            submission_blocked = any(result.get("code") == "submission_rejected" and result.get("submitted") is False
-                                     for result in generation_results)
-        execution_attempted = execution_attempted or any(c["name"] in _IMAGE_EXECUTORS for c in normal)
+            submission_blocked = any(pre_submission_result(result) for result in generation_results)
         for call, content in zip(normal, results):
             if call["name"] in _IMAGE_EXECUTORS:
                 result = json.loads(content)
+                pre_submission = pre_submission_result(result)
+                if not pre_submission:
+                    execution_attempted = True
                 if call["name"] == "generate_image":
                     if result.get("code") == "submission_rejected" and result.get("submitted") is False:
                         state["submission_rejections"] = int(state.get("submission_rejections", 0)) + 1
@@ -475,7 +511,9 @@ async def run_loop(
                                          if isinstance(i, dict) and i.get("id"))
                 successful = bool(isinstance(result, dict) and (result.get("images") or result.get("zip_url")))
                 execution_succeeded = execution_succeeded or successful
-                execution_failed = execution_failed or not successful
+                execution_failed = execution_failed or (not successful and not pre_submission)
+                if successful:
+                    state["continuation_required"] = False
         state.update(execution_attempted=execution_attempted, execution_failed=execution_failed,
                      execution_succeeded=execution_succeeded, generated_ids=sorted(generated_ids),
                      submission_blocked=submission_blocked)

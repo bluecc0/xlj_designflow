@@ -11,6 +11,7 @@ FIELDS = frozenset({
     "generated_ids", "execution_attempted", "execution_failed", "execution_succeeded",
     "confirmed_reference_contracts", "submission_rejections",
     "submission_blocked",
+    "continuation_required",
 })
 
 

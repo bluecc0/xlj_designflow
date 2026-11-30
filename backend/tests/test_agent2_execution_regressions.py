@@ -15,6 +15,29 @@ from backend.tests.test_agent2_engine import FakeModel, _collect, _events
 
 
 class ExecutionStateTests(unittest.TestCase):
+    def test_old_preflight_only_checkpoint_is_reconciled_conservatively(self):
+        state = {"execution_attempted": True, "execution_failed": True}
+        events = [
+            {"turn_id": "t", "type": "tool.started", "payload": {"tool": "generate_image", "call_id": "c"}},
+            {"turn_id": "t", "type": "tool.finished", "payload": {"tool": "generate_image", "call_id": "c",
+                "result": {"error": "确认用途", "clarification": {"question": "用途？"}}}},
+        ]
+        engine.reconcile_submission_state(state, events, "t")
+        self.assertFalse(state["execution_attempted"])
+        self.assertFalse(state["execution_failed"])
+        self.assertTrue(state["submission_blocked"])
+        for result in [{"error": "provider timeout"}, {"images": [{"id": "out"}]},
+                       {"failed": [{"error": "provider failed"}]},
+                       {"clarification": {"question": "?"}, "images": [{"id": "out"}]}]:
+            with self.subTest(result=result):
+                guarded = {"execution_attempted": True, "execution_failed": True}
+                changed = [events[0], {**events[1], "payload": {**events[1]["payload"], "result": result}}]
+                engine.reconcile_submission_state(guarded, changed, "t")
+                self.assertTrue(guarded["execution_attempted"])
+        pending = {"execution_attempted": True}
+        engine.reconcile_submission_state(pending, events[:1], "t")
+        self.assertTrue(pending["execution_attempted"])
+
     def test_roundtrip_drops_binary_caches_but_preserves_counts(self):
         state = {"images": 4, "skill_repair_limit": 2, "skill_refs": ["pose"],
                  "skill_reference_generations": {("scene", "pose"): 2},
@@ -284,3 +307,80 @@ class EngineContinuationRegressions(unittest.TestCase):
         events = self._run(model, "生成1张")
         self.assertEqual(events[-1]["type"], "turn.failed")
         self.assertEqual(len(self.calls), 0)
+
+    def test_preflight_confirmation_is_not_a_failed_paid_execution(self):
+        async def generate(ctx, args):
+            if not args.get("confirmed"):
+                return {"error": "用途需要确认，尚未提交", "clarification": {
+                    "question": "人物年龄与目标年龄不同，是否保留原用途？",
+                    "options": ["确认按原来指定的用途使用", "更正"]}}
+            self.calls.append(args)
+            return {"images": [{"id": "out"}]}
+        self.tools["generate_image"].handler = generate
+        events = self._run(FakeModel([[('call', 'generate_image', {})]]), "生成1张人物图")
+        turn = store.get_turn(events[-1]["turn_id"], "u1")
+        state = json.loads(turn["engine_state"])["execution"]
+        self.assertFalse(state["execution_attempted"])
+        self.assertFalse(state["execution_failed"])
+        model = FakeModel([[('text', '此前请求尚未提交；我会保留原定设置继续生成。')],
+                           [('call', 'generate_image', {'confirmed': True})], [('text', '已生成')]])
+        with patch.object(service, "model_factory", lambda: model):
+            resumed = _events(asyncio.run(_collect(service.resume_turn(
+                self.user, self.session, turn, "确认按原来指定的用途使用"))))
+        self.assertEqual(resumed[-1]["type"], "turn.finished")
+        self.assertEqual(len(self.calls), 1)
+        self.assertIn("message.reset", [e["type"] for e in resumed])
+
+    def test_quality_caveat_cannot_hide_missing_execution_after_confirmation(self):
+        events = self._run(FakeModel([[('call', 'ask_user', {'question': '保留人物参考并替换动作？'})]]),
+                           "生成1张人物图")
+        turn = store.get_turn(events[-1]["turn_id"], "u1")
+        model = FakeModel([
+            [('text', '收到。我会保留这张人物参考，动作包会换成兼容场景的动作。无法保证保留原人物身份。')],
+            [('call', 'generate_image', {'images': [{'prompt': '人物图'}]})], [('text', '已生成')]])
+        with patch.object(service, "model_factory", lambda: model):
+            resumed = _events(asyncio.run(_collect(service.resume_turn(self.user, self.session, turn, "保留人物，允许替换动作"))))
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(resumed[-1]["type"], "turn.finished")
+        self.assertIn("message.reset", [e["type"] for e in resumed])
+
+    def test_repeated_acknowledgement_cannot_finish_as_delivered(self):
+        events = self._run(FakeModel([[('call', 'ask_user', {'question': '继续按原用途？'})]]), "生成1张人物图")
+        turn = store.get_turn(events[-1]["turn_id"], "u1")
+        model = FakeModel([[('text', '已确认，无法保证人物完全一致。')]] * 2)
+        with patch.object(service, "model_factory", lambda: model):
+            resumed = _events(asyncio.run(_collect(service.resume_turn(self.user, self.session, turn, "确认继续"))))
+        self.assertEqual(resumed[-1]["type"], "turn.failed")
+        self.assertEqual(len(model.seen), 2)
+        self.assertEqual(self.calls, [])
+
+    def test_confirmation_can_ask_for_missing_material_without_submitting(self):
+        events = self._run(FakeModel([[('call', 'ask_user', {'question': '人物图不清楚，怎么办？'})]]), "生成1张人物图")
+        turn = store.get_turn(events[-1]["turn_id"], "u1")
+        model = FakeModel([[('call', 'ask_user', {'question': '请上传清晰人物图'})]])
+        with patch.object(service, "model_factory", lambda: model):
+            resumed = _events(asyncio.run(_collect(service.resume_turn(self.user, self.session, turn, "我重新上传"))))
+        self.assertEqual(resumed[-1]["type"], "input.required")
+        self.assertEqual(self.calls, [])
+
+    def test_user_cancellation_after_question_never_requires_generation(self):
+        events = self._run(FakeModel([[('call', 'ask_user', {'question': '人物图用途？'})]]), "生成1张人物图")
+        turn = store.get_turn(events[-1]["turn_id"], "u1")
+        model = FakeModel([[('text', '好的，停止本次生成，没有提交新任务。')]])
+        with patch.object(service, "model_factory", lambda: model):
+            resumed = _events(asyncio.run(_collect(service.resume_turn(self.user, self.session, turn, "不要生成，先别做"))))
+        self.assertEqual(resumed[-1]["type"], "turn.finished")
+        self.assertEqual(self.calls, [])
+
+    def test_cancel_after_preflight_conflict_does_not_force_a_resubmit(self):
+        async def preflight(ctx, args):
+            return {"error": "年龄用途冲突", "clarification": {"question": "确认人物用途？"}}
+        self.tools["generate_image"].handler = preflight
+        events = self._run(FakeModel([[('call', 'generate_image', {})]]), "生成1张人物图")
+        turn = store.get_turn(events[-1]["turn_id"], "u1")
+        model = FakeModel([[('text', '好的，不再生成，没有新任务。')]])
+        with patch.object(service, "model_factory", lambda: model):
+            resumed = _events(asyncio.run(_collect(service.resume_turn(self.user, self.session, turn, "不要生成，先别做"))))
+        self.assertEqual(resumed[-1]["type"], "turn.finished")
+        self.assertEqual(len(model.seen), 1)
+        self.assertEqual(self.calls, [])

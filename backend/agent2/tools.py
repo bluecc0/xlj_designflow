@@ -286,8 +286,9 @@ async def generate_image(ctx: ToolContext, args: dict) -> dict:
 async def _submit_image(ctx: ToolContext, args: dict, release) -> dict:
     result = await _generate_image(ctx, args, release)
     # Only rejected pre-payment requests are eligible for parameter correction.
-    if result.get("error") and not result.get("clarification"):
-        result.update(code="submission_rejected", submitted=False, retryable=True)
+    if result.get("error"):
+        result.update(code="submission_needs_confirmation" if result.get("clarification") else "submission_rejected",
+                      submitted=False, retryable=not bool(result.get("clarification")))
     return result
 
 

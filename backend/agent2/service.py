@@ -15,7 +15,8 @@ from ..character_cards import build_agent_note, load_card_refs
 from ..config import settings
 from . import memory, store
 from .context import ContextManager
-from .engine import ModelClient, RoutedModelClient, Tool, run_loop, user_cancelled
+from .engine import (ModelClient, RoutedModelClient, Tool, run_loop, user_cancelled,
+                     _needs_execution, _no_new_image_work, reconcile_submission_state)
 from .prompts import build_system_prompt
 from .tools import build_tools
 from .execution_state import snapshot, restore
@@ -283,12 +284,17 @@ async def resume_turn(user: dict, session: dict, turn: dict, answer: str, claime
     messages = store.load_session_messages(session) + [{
         "role": "tool", "tool_call_id": pending["call_id"],
         "content": json.dumps({"answer": reply}, ensure_ascii=False)}]
-    answers = [e["payload"].get("answer", "") for e in store.list_events(session["id"])
+    events = store.list_events(session["id"])
+    answers = [e["payload"].get("answer", "") for e in events
                if e.get("turn_id") == turn["id"] and e.get("type") == "input.answered"]
     request = str(turn.get('user_input') or '') + "\n" + "\n".join(answers)
     execution = state.get("execution")
     if execution is None:
         execution = _legacy_execution(user, session["id"], turn["id"])
+    reconcile_submission_state(execution, events, turn["id"])
+    if (_needs_execution(str(turn.get("user_input") or "")) and not _no_new_image_work(answer)
+            and not execution.get("execution_attempted") and not execution.get("images")):
+        execution["continuation_required"] = True
     async for chunk in _drive(user=user, session=session, turn_id=turn["id"], messages=messages,
                               tools=tools_factory(), model=model_factory(), request=request,
                               selected_skill=store.turn_skill(turn['id']), execution_state=execution):
