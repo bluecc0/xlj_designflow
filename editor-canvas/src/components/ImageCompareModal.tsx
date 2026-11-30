@@ -1,5 +1,6 @@
 import { memo, useState, useEffect, useRef, useCallback, type PointerEvent } from 'react'
 import type { CanvasImage } from '../types'
+import { getWheelZoomFactor } from '../utils/wheelZoom'
 
 interface Props {
   imageA: CanvasImage
@@ -138,9 +139,12 @@ export const ImageCompareModal = memo(function ImageCompareModal({ imageA, image
       const rect = stage.getBoundingClientRect()
       const cx = e.clientX - rect.left
       const cy = e.clientY - rect.top
-      if (e.ctrlKey) {
-        // Chrome / Edge / Firefox 的触控板捏合以 ctrl + wheel 形式上报
-        setView((v) => zoomAt(v, v.zoom * Math.exp(-e.deltaY * 0.01), cx, cy, rect.width, rect.height))
+      if (e.ctrlKey || e.metaKey) {
+        // Chrome / Edge / Firefox 的触控板捏合或 Ctrl/Cmd + 鼠标滚轮缩放
+        const factor = getWheelZoomFactor(e as WheelEvent & { wheelDeltaY?: number })
+        if (factor !== 1) {
+          setView((v) => zoomAt(v, v.zoom * factor, cx, cy, rect.width, rect.height))
+        }
       } else if (isTrackpadScroll(e)) {
         setView((v) => clampView({ zoom: v.zoom, x: v.x - e.deltaX, y: v.y - e.deltaY }, rect.width, rect.height))
       } else {

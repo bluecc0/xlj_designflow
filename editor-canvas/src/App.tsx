@@ -63,6 +63,7 @@ import {
 import { convertLegacyTldrawSnapshot } from './compat/legacyTldraw'
 import { loadImagesFromFiles } from './utils/imageLoader'
 import { DEFAULT_OUTPAINTING_LIMITS, getOutpaintingPlan } from './utils/outpainting'
+import { getWheelZoomFactor } from './utils/wheelZoom'
 import { buildSnapshotSavePayload, isStaleSnapshotConflict, requestSnapshot } from './utils/snapshotSave'
 import { useTeamStore, type CanvasSource } from './store/teamStore'
 import { NOT_PLACED_MESSAGE, sameCanvasSource, submitWithPlaceholder } from './utils/canvasTask'
@@ -1185,9 +1186,11 @@ export function App() {
 
       const isCtrlOrMeta = e.ctrlKey || e.metaKey
       if (isCtrlOrMeta) {
-        // 触控板捏合或 Ctrl+滚轮：平滑指数缩放
-        const factor = Math.exp(-e.deltaY * 0.01)
-        zoomAt({ x: e.clientX, y: e.clientY }, factor)
+        // 触控板捏合或 Ctrl/Cmd+滚轮：区分设备灵敏度做平滑指数缩放
+        const factor = getWheelZoomFactor(e as WheelEvent & { wheelDeltaY?: number })
+        if (factor !== 1) {
+          zoomAt({ x: e.clientX, y: e.clientY }, factor)
+        }
       } else if (e.shiftKey) {
         // 兼容浏览器已将 Shift+滚轮转换成 deltaX 的情况。
         panBy(-(e.deltaX || e.deltaY), 0)

@@ -1,11 +1,12 @@
 // Confirmation dialogs and image previews. Lightweight notifications live in feedback.js.
 // Usage: window.dfToast(msg, { tone }), await window.dfConfirm({ title, message, danger }),
 //        window.dfOpenLightbox({ src, downloadUrl, title, actions })
-//        同一批次多张图：window.dfOpenLightbox({ items: [{ src, downloadUrl, title }], index })
+//        多张图（如整个会话或批次）：window.dfOpenLightbox({ items: [{ key, src, downloadUrl, title }], index, source })
 
 var overlayState = { confirm: null, lightbox: null };
 var overlayListeners = [];
 var lightboxLoaded = new Set(); // 已加载过的原图，切换回来时直接显示，不再经过缩略图
+var lightboxOpenSeq = 0;
 
 function setOverlayState(patch) {
   overlayState = Object.assign({}, overlayState, patch);
@@ -22,7 +23,13 @@ window.dfConfirm = function(opts) {
 
 window.dfOpenLightbox = function(opts) {
   if (!opts || !(opts.src || (opts.items && opts.items.length))) return;
-  setOverlayState({ lightbox: opts });
+  setOverlayState({ lightbox: Object.assign({}, opts, { openId: ++lightboxOpenSeq }) });
+};
+
+window.dfUpdateLightboxItems = function(source, nextItems) {
+  if (!source || !overlayState.lightbox || overlayState.lightbox.source !== source) return;
+  if (!Array.isArray(nextItems) || !nextItems.length) return;
+  setOverlayState({ lightbox: Object.assign({}, overlayState.lightbox, { items: nextItems }) });
 };
 
 const overlayBtn = function(primary, danger) {
@@ -76,9 +83,41 @@ const Lightbox = ({ box, onInsertToCanvas, onUseAsReference }) => {
   const count = items.length;
   const [index, setIndex] = React.useState(Math.min(Math.max(box.index || 0, 0), count - 1));
   const [fullState, setFullState] = React.useState({ url: '', status: 'loading' });
+  const lastOpenIdRef = React.useRef(box.openId);
+  const currentKeyRef = React.useRef(items[Math.min(Math.max(box.index || 0, 0), count - 1)] && items[Math.min(Math.max(box.index || 0, 0), count - 1)].key);
+
+  // 新打开预览时重置到指定索引；同一会话后台新增图片时保持停留在当前查看的那张
+  React.useEffect(function() {
+    if (box.openId !== lastOpenIdRef.current) {
+      lastOpenIdRef.current = box.openId;
+      var nextIdx = Math.min(Math.max(box.index || 0, 0), count - 1);
+      currentKeyRef.current = items[nextIdx] && items[nextIdx].key;
+      setIndex(nextIdx);
+      return;
+    }
+    var anchorKey = currentKeyRef.current;
+    if (anchorKey) {
+      var found = items.findIndex(function(it) { return it && it.key === anchorKey; });
+      if (found >= 0) {
+        setIndex(function(prev) { return prev === found ? prev : found; });
+        return;
+      }
+    }
+    setIndex(function(prev) { return Math.min(Math.max(prev, 0), count - 1); });
+  }, [box.openId, box.index, items, count]);
+
+  const safeIndex = Math.min(Math.max(index, 0), count - 1);
+  const cur = items[safeIndex];
+  currentKeyRef.current = cur && cur.key;
+
   const go = function(step) {
     if (count < 2) return;
-    setIndex(function(i) { return (i + step + count) % count; });
+    setIndex(function(i) {
+      var base = Math.min(Math.max(i, 0), count - 1);
+      var next = (base + step + count) % count;
+      currentKeyRef.current = items[next] && items[next].key;
+      return next;
+    });
   };
   React.useEffect(function() {
     const onKey = function(e) {
@@ -88,7 +127,7 @@ const Lightbox = ({ box, onInsertToCanvas, onUseAsReference }) => {
     };
     window.addEventListener('keydown', onKey);
     return function() { window.removeEventListener('keydown', onKey); };
-  }, [count]);
+  }, [count, items]);
   const touchRef = React.useRef(null);
   const onTouchStart = function(e) { const t = e.touches[0]; touchRef.current = { x: t.clientX, y: t.clientY }; };
   const onTouchEnd = function(e) {
@@ -99,7 +138,6 @@ const Lightbox = ({ box, onInsertToCanvas, onUseAsReference }) => {
     const dx = t.clientX - start.x;
     if (Math.abs(dx) > 40 && Math.abs(dx) > Math.abs(t.clientY - start.y)) go(dx < 0 ? 1 : -1);
   };
-  const cur = items[index];
   const fullUrl = cur.downloadUrl || cur.src;
   // 先用传入的缩略图占位，原图加载完成后替换；原图失败则保留缩略图
   const hasPreview = !!cur.src && cur.src !== fullUrl;
@@ -108,7 +146,7 @@ const Lightbox = ({ box, onInsertToCanvas, onUseAsReference }) => {
   // 预加载前后两张原图，切换时直接显示
   React.useEffect(function() {
     if (count < 2) return;
-    [index - 1, index + 1].forEach(function(i) {
+    [safeIndex - 1, safeIndex + 1].forEach(function(i) {
       const it = items[(i + count) % count];
       const url = it.downloadUrl || it.src;
       if (lightboxLoaded.has(url)) return;
@@ -116,7 +154,7 @@ const Lightbox = ({ box, onInsertToCanvas, onUseAsReference }) => {
       img.onload = function() { lightboxLoaded.add(url); };
       img.src = url;
     });
-  }, [index, count]);
+  }, [safeIndex, count, items]);
   const run = function(fn) { return function() { close(); fn(); }; };
   const actions = [];
   if (onInsertToCanvas) actions.push({ label: '放入画布', icon: I.layers, onClick: function() { onInsertToCanvas(fullUrl, cur.title); } });
@@ -139,7 +177,7 @@ const Lightbox = ({ box, onInsertToCanvas, onUseAsReference }) => {
       }}><I.close size={14}/></button>
       {count > 1 && (
         <div className="mono" style={{ position: 'absolute', top: 24, left: '50%', transform: 'translateX(-50%)', fontSize: 12, color: 'rgba(255,255,255,0.85)' }}>
-          {'第 ' + (index + 1) + ' 张 / 共 ' + count + ' 张'}
+          {'第 ' + (safeIndex + 1) + ' 张 / 共 ' + count + ' 张'}
         </div>
       )}
       {count > 1 && (

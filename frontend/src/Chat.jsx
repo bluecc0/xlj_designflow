@@ -1334,6 +1334,68 @@ const agent2StepLabel = function(m) {
   return AGENT2_TOOL_LABELS[m.tool] || m.tool;
 };
 
+// 收集当前会话所有已展示图片（单张生图、批量生图、Agent 工具出图），按会话视觉顺序供 Lightbox 左右切换
+function collectSessionLightboxItems(groupedMessages, apiBase) {
+  var items = [];
+  var base = typeof apiBase === 'string'
+    ? apiBase
+    : ((typeof window !== 'undefined' && (window.API_BASE || (window.location && window.location.origin))) || '');
+  var absUrl = function(u) {
+    if (!u) return '';
+    return u.charAt(0) === '/' ? (base + u) : u;
+  };
+  (groupedMessages || []).forEach(function(m, msgIdx) {
+    if (!m) return;
+    if (m.type === 'ai-image-generating') {
+      var batchImages = Array.isArray(m.images) && m.images.length > 0 ? m.images : null;
+      if (batchImages) {
+        batchImages.forEach(function(im, bi) {
+          if (!im || im.status !== 'done' || !im.url) return;
+          var full = absUrl(im.url);
+          var shown = absUrl(im.previewUrl || im.url);
+          items.push({
+            key: msgIdx + ':batch:' + bi,
+            src: shown || full,
+            downloadUrl: full,
+            title: m.prompt || '',
+          });
+        });
+      } else if (m.status === 'done' && m.imageUrl) {
+        var full = absUrl(m.imageUrl);
+        var shown = absUrl(m.previewUrl || m.imagePreviewUrl || m.imageUrl);
+        items.push({
+          key: msgIdx + ':single',
+          src: shown || full,
+          downloadUrl: full,
+          title: m.prompt || '',
+        });
+      }
+      return;
+    }
+    if (m.type === 'agent2-tool') {
+      var toolImages = Array.isArray(m.images) ? m.images : [];
+      if (!toolImages.length) return;
+      var label = agent2StepLabel(m);
+      toolImages
+        .map(function(im, ii) {
+          return { im: im, ii: ii, order: im && im.position != null ? im.position : ii };
+        })
+        .filter(function(entry) { return entry.im && entry.im.url; })
+        .sort(function(a, b) { return a.order - b.order || a.ii - b.ii; })
+        .forEach(function(entry) {
+          var u = absUrl(entry.im.url);
+          items.push({
+            key: msgIdx + ':tool:' + entry.ii,
+            src: u,
+            downloadUrl: u,
+            title: entry.im.label || label,
+          });
+        });
+    }
+  });
+  return items;
+}
+
 const agent2StepDetail = function(m) {
   var args = m.args || {};
   if (m.tool === 'read_skill_file') return args.path || '';
@@ -1419,7 +1481,7 @@ const AgentStepsCard = ({ steps }) => {
 };
 
 // Agent 调用工具的过程卡片：媒体型工具无外框、单图撑满宽、统一精致状态图标与文件行
-const AgentToolCard = ({ m, openImage }) => {
+const AgentToolCard = ({ m, msgIdx, openImage }) => {
   var running = m.status === 'running';
   var result = m.result || {};
   var images = m.images || [];
@@ -1517,7 +1579,7 @@ const AgentToolCard = ({ m, openImage }) => {
                     dragProps={canvasDragProps(src)}
                     onClick={function() {
                       var items = images.map(function(x) { var u = agent2AbsUrl(x.url); return { src: u, downloadUrl: u, title: x.label || label }; });
-                      openImage(src, src, im.label || label, items, ii);
+                      openImage(src, src, im.label || label, items, ii, msgIdx + ':tool:' + ii);
                     }}
                   />
                   <div className="df-media-overlay">
@@ -1644,8 +1706,39 @@ const ChatReturned = ({ messages, template, onCompose, isGenerating, user, greet
     return idx === lastAiCardIdx;
   };
 
-  // items 传入时在弹窗里可左右切换同一批次的图片
-  const openImage = (src, full, title, items, index) => {
+  const groupedMessages = React.useMemo(function() {
+    return groupAgentSteps(messages);
+  }, [messages]);
+
+  const sessionLightboxItems = React.useMemo(function() {
+    return collectSessionLightboxItems(groupedMessages);
+  }, [groupedMessages]);
+
+  React.useEffect(function() {
+    if (typeof window.dfUpdateLightboxItems === 'function') {
+      window.dfUpdateLightboxItems('chat-session', sessionLightboxItems);
+    }
+  }, [sessionLightboxItems]);
+
+  // 同一会话中的所有已生成图片在弹窗里都可左右切换；未命中时回退到传入的批次或单图
+  const openImage = (src, full, title, items, index, entryKey) => {
+    var gallery = sessionLightboxItems;
+    var startIndex = entryKey ? gallery.findIndex(function(it) { return it.key === entryKey; }) : -1;
+    if (startIndex < 0 && (full || src)) {
+      var target = agent2AbsUrl(full || src);
+      startIndex = gallery.findIndex(function(it) { return it.downloadUrl === target || it.src === target; });
+    }
+    if (startIndex >= 0 && gallery.length > 0) {
+      window.dfOpenLightbox({
+        src: gallery[startIndex].src,
+        downloadUrl: gallery[startIndex].downloadUrl,
+        title: gallery[startIndex].title,
+        items: gallery,
+        index: startIndex,
+        source: 'chat-session',
+      });
+      return;
+    }
     window.dfOpenLightbox({ src: src || full, downloadUrl: full, title: title, items: items, index: index });
   };
 
@@ -1675,7 +1768,7 @@ const ChatReturned = ({ messages, template, onCompose, isGenerating, user, greet
           </div>
         )
       ) : (
-        groupAgentSteps(messages).map((m, i, list) => (
+        groupedMessages.map((m, i, list) => (
           <Bubble key={m.type === 'agent2-steps' ? 'steps-' + m.steps[0].callId : i} who={m.who} meta={m.type === 'ai-image-generating' ? null : m.meta} user={user}
             continued={i > 0 && m.meta === 'Agent' && list[i - 1].who === 'ai' && list[i - 1].meta === 'Agent'}>
             {m.type === 'ai-image-generating' ? (() => {
@@ -1781,7 +1874,7 @@ const ChatReturned = ({ messages, template, onCompose, isGenerating, user, greet
                     alt: m.prompt,
                     aspectRatio: m.size,
                     dragProps: canvasDragProps(fullImageUrl),
-                    onClick: () => openImage(displayImageUrl, fullImageUrl, m.prompt),
+                    onClick: () => openImage(displayImageUrl, fullImageUrl, m.prompt, null, 0, i + ':single'),
                   }),
                   React.createElement('div', { className: 'df-media-overlay' },
                     React.createElement('a', {
@@ -1834,7 +1927,7 @@ const ChatReturned = ({ messages, template, onCompose, isGenerating, user, greet
                             if (xi === bi) startIndex = items.length;
                             items.push({ src: shown, downloadUrl: x.url, title: m.prompt });
                           });
-                          openImage(imShown, imFull, m.prompt, items, startIndex);
+                          openImage(imShown, imFull, m.prompt, items, startIndex, i + ':batch:' + bi);
                         },
                       }),
                       React.createElement('div', { className: 'df-media-overlay' },
@@ -2238,7 +2331,7 @@ const ChatReturned = ({ messages, template, onCompose, isGenerating, user, greet
                 )}
               </div>
             ) : m.type === 'agent2-tool' ? (
-              <AgentToolCard m={m} openImage={openImage}/>
+              <AgentToolCard m={m} msgIdx={i} openImage={openImage}/>
             ) : m.type === 'agent2-steps' ? (
               <AgentStepsCard steps={m.steps}/>
             ) : m.type === 'thinking' ? (

@@ -27,10 +27,18 @@ from ..skill_whitelist import INPUT_FILE_PLACEHOLDER, allowed_scripts, self_chec
 from ..skill_whitelist import run_skill_script as _run_skill_script
 from ..job_store import load_ai_image_job, save_ai_image_job, save_image_checkpoint
 from ..model_routing import routed_chat_completion
+from .. import user_profile
 from ..user_skill_store import IMAGE_SUFFIXES
 from . import memory, store
 from .engine import Tool, ToolContext, user_cancelled
-from .image_constraints import explicit_models, numbered_references, turn_inputs, reference_order_error, bind_upload_numbers
+from .image_constraints import (
+    explicit_models,
+    memory_model_preferences,
+    numbered_references,
+    turn_inputs,
+    reference_order_error,
+    bind_upload_numbers,
+)
 from .reference_preflight import check_reference_roles
 from .submission_preflight import check_submission
 from .image_constraints import explicit_output_parameters, requested_image_count
@@ -40,6 +48,28 @@ from .execution_state import conversation_requirements, scoped_requirements
 DEFAULT_IMAGE_MODEL = "gpt-image-2.6"
 IMAGE_MODELS = ["gpt-image-2.6", "gpt-image-2.5", "gpt-image-2", "nano-banana-pro", "nano-banana-2.1",
                 SEEDREAM_MODEL]
+
+
+def resolve_default_image_model(user_id: str) -> str:
+    """解析 Agent 默认生图模型：用户记忆偏好 > 个人中心默认模型（未被记忆禁用） > 平台默认模型。"""
+    uid = str(user_id or "")
+    entries = memory.list_memories(uid) if uid else []
+    mem_model, forbidden = memory_model_preferences(entries)
+    if mem_model:
+        resolved_mem = upgrade_seedream_model(mem_model)
+        if resolved_mem in IMAGE_MODELS:
+            return resolved_mem
+    pref_model = ""
+    if uid:
+        try:
+            pref_model = str(user_profile.load_preferences(uid).get("default_model") or "")
+        except Exception:
+            pref_model = ""
+    if pref_model:
+        resolved_pref = upgrade_seedream_model(pref_model)
+        if resolved_pref in IMAGE_MODELS and resolved_pref not in forbidden:
+            return resolved_pref
+    return DEFAULT_IMAGE_MODEL
 RESOLUTIONS = ["1K", "1.5K", "2K", "4K"]
 ASPECT_RATIOS = ["auto", "1:1", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9", "2:3", "3:2", "2:1", "1:2", "21:9"]
 MAX_IMAGES_PER_CALL = 6
@@ -355,7 +385,8 @@ async def _generate_image(ctx: ToolContext, args: dict, release) -> dict:
     resolution = str(args.get("resolution") or "1K").upper()
     if resolution not in RESOLUTIONS:
         return {"error": f"resolution 只能是 {', '.join(RESOLUTIONS)}"}
-    model = str(args.get("model") or DEFAULT_IMAGE_MODEL)
+    uid = str((ctx.user or {}).get("id") or "") if isinstance(ctx.user, dict) else ""
+    model = str(args.get("model") or resolve_default_image_model(uid))
     # 每张可以单独指定模型（例如用户要对比几个模型），没填的用整批的 model
     models = [upgrade_seedream_model(item.get("model") or model) for item in items]
     bad = sorted({m for m in models if m not in IMAGE_MODELS})
@@ -969,7 +1000,7 @@ def build_tools() -> dict[str, Tool]:
                  "resolution": {"type": "string", "enum": RESOLUTIONS,
                                 "description": "默认 1K；只有用户指定分辨率时才改。1.5K 仅适用于 Seedream 5.5；Seedream 5.5 支持 1K/1.5K/2K，不支持 4K"},
                  "model": {"type": "string", "enum": IMAGE_MODELS,
-                           "description": "默认 gpt-image-2.6；只有用户指定模型时才改"},
+                           "description": "可选；留空时按「用户记忆偏好 > 个人中心默认生图模型 > gpt-image-2.6」自动选择。只有用户本轮指定模型、记忆有场景条件或要生成 GIF 时才显式填写"},
                  "variant": {"type": "string", "enum": ["flare", "sunburst"],
                              "description": "gpt-image-2.6 / 2.5 的模式：flare 快速（默认），sunburst 优质；只有用户要求优质模式时才用 sunburst"},
                  "reference_image_ids": {"type": "array", "items": {"type": "string"}},

@@ -9,29 +9,85 @@ def turn_inputs(events: list[dict], turn_id: str) -> list[dict]:
             if event["turn_id"] == turn_id and event["type"] in {"turn.started", "input.answered"}]
 
 
+_MODEL_PATTERNS = [
+    (r"nano[\s-]*banana[\s-]*(?:pro?(?![a-z]))?|香蕉(?:\s*pro)?", "nano-banana-pro"),
+    (r"nano[\s-]*banana[\s-]*2\.1(?![0-9.])", "nano-banana-2.1"),
+    (r"gpt[\s-]*image[\s-]*2\.6(?![0-9.])", "gpt-image-2.6"),
+    (r"gpt[\s-]*image[\s-]*2\.5(?![0-9.])", "gpt-image-2.5"),
+    (r"gpt[\s-]*image[\s-]*2(?:\.0)?(?![0-9.])", "gpt-image-2"),
+    (r"seedream(?:[\s-]*5\.5)?(?![a-z0-9])|即梦", "seedream-5-5"),
+]
+_NEGATIVE_MODEL_RE = re.compile(r"不要|不用|别用|不使用|不选|不支持|禁止|禁用|避免|instead of|do not|don't|never", re.I)
+_PREFERENCE_MODEL_RE = re.compile(
+    r"优先|默认|总是|一直|统一|固定|全都?用|都用|只用|偏好|习惯|常用|首选|主用|以后.{0,8}用|"
+    r"(?:^|[，。；;\s])(?:生图|出图|画图|模型).{0,4}(?:用|使用|选)|prefer|default|always\s+use",
+    re.I,
+)
+_GENERIC_IMAGE_CLAUSE_RE = re.compile(r"(?:生图|出图|画图|生成图片|作图|制图)(?:时|的时候)?")
+_CONDITIONAL_MODEL_RE = re.compile(
+    r"(?:如果|若是|要是|当|仅在|只在|遇到|需要|做|画|拍|生成).{1,16}(?:时|的时候|场景|情况|的话)|\b(?:when|if)\b",
+    re.I,
+)
+
+
+def _extract_clause_models(part: str) -> set[str]:
+    models: set[str] = set()
+    for pattern, model in _MODEL_PATTERNS:
+        if re.search(pattern, part, re.I):
+            models.add(model)
+    if "nano-banana-2.1" in models and re.search(_MODEL_PATTERNS[1][0], part, re.I):
+        # The generic Banana alias must not shadow its numbered variant.
+        if not re.search(r"banana[\s-]*pro?(?![a-z])", part, re.I):
+            models.discard("nano-banana-pro")
+    return models
+
+
 def explicit_models(text: str) -> set[str]:
     # Ignore negative examples rather than turning "不要 Nano Banana" into a selection.
     parts = re.split(r"[，。；;\n]", text)
     models: set[str] = set()
-    patterns = [
-        (r"nano[\s-]*banana[\s-]*(?:pro?(?![a-z]))?|香蕉(?:\s*pro)?", "nano-banana-pro"),
-        (r"nano[\s-]*banana[\s-]*2\.1(?![0-9.])", "nano-banana-2.1"),
-        (r"gpt[\s-]*image[\s-]*2\.6(?![0-9.])", "gpt-image-2.6"),
-        (r"gpt[\s-]*image[\s-]*2\.5(?![0-9.])", "gpt-image-2.5"),
-        (r"gpt[\s-]*image[\s-]*2(?:\.0)?(?![0-9.])", "gpt-image-2"),
-        (r"seedream(?:[\s-]*5\.5)?(?![a-z0-9])|即梦", "seedream-5-5"),
-    ]
     for part in parts:
-        if re.search(r"不要|不用|别用|不使用|不选|不支持|instead of|do not|don't", part, re.I):
+        if _NEGATIVE_MODEL_RE.search(part):
             continue
-        for pattern, model in patterns:
-            if re.search(pattern, part, re.I):
-                models.add(model)
-        if "nano-banana-2.1" in models and re.search(patterns[1][0], part, re.I):
-            # The generic Banana alias must not shadow its numbered variant.
-            if not re.search(r"banana[\s-]*pro?(?![a-z])", part, re.I):
-                models.discard("nano-banana-pro")
+        models.update(_extract_clause_models(part))
     return models
+
+
+def memory_model_preferences(entries: list[dict]) -> tuple[str | None, set[str]]:
+    """从用户记忆条目中解析全局优先/默认模型与禁用模型；后更新的记忆优先级更高。"""
+    preferred: str | None = None
+    forbidden: set[str] = set()
+    ordered = sorted(
+        (e for e in (entries or []) if isinstance(e, dict)),
+        key=lambda e: (float(e.get("updated_at") or e.get("created_at") or 0), float(e.get("created_at") or 0)),
+    )
+    for entry in ordered:
+        if entry.get("kind") == "fact":
+            continue
+        content = str(entry.get("content") or "").strip()
+        if not content:
+            continue
+        parts = re.split(r"[，。；;\n]", content)
+        neg_models: set[str] = set()
+        for part in parts:
+            if _NEGATIVE_MODEL_RE.search(part):
+                neg_models.update(_extract_clause_models(part))
+        if neg_models:
+            forbidden.update(neg_models)
+            if preferred in neg_models:
+                preferred = None
+        pos_models = explicit_models(content)
+        if len(pos_models) != 1:
+            continue
+        if not _PREFERENCE_MODEL_RE.search(content):
+            continue
+        stripped = _GENERIC_IMAGE_CLAUSE_RE.sub("", content)
+        if _CONDITIONAL_MODEL_RE.search(stripped):
+            continue
+        chosen = next(iter(pos_models))
+        preferred = chosen
+        forbidden.discard(chosen)
+    return preferred, forbidden
 
 
 def numbered_references(text: str, uploads: list[dict]) -> set[str]:

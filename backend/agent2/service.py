@@ -10,13 +10,15 @@ from pathlib import Path
 from typing import AsyncIterator
 from types import SimpleNamespace
 
+from .. import user_profile
 from ..ai_image import _safe_user_id
 from ..character_cards import build_agent_note, load_card_refs
 from ..config import settings
-from . import memory, store
+from . import memory, prompts as _prompts, store
 from .context import ContextManager
 from .engine import (ModelClient, RoutedModelClient, Tool, run_loop, user_cancelled,
                      _needs_execution, _no_new_image_work, reconcile_submission_state)
+from .image_constraints import memory_model_preferences
 from .prompts import build_system_prompt
 from .tools import build_tools
 from .execution_state import snapshot, restore
@@ -97,9 +99,29 @@ def settle_tool_calls(convo: list[dict], note: str = INTERRUPTED_NOTE) -> list[d
     return out
 
 
+def _build_turn_system_prompt(skill_dir, user_id: str) -> str:
+    mem_index = memory.memory_index(user_id)
+    if build_system_prompt is not _prompts.build_system_prompt:
+        return build_system_prompt(skill_dir, mem_index)
+    pref_model = ""
+    if user_id:
+        try:
+            pref_model = str(user_profile.load_preferences(str(user_id)).get("default_model") or "")
+        except Exception:
+            pref_model = ""
+    mem_model, forbidden = memory_model_preferences(memory.list_memories(user_id) if user_id else [])
+    return build_system_prompt(
+        skill_dir,
+        mem_index,
+        default_model=pref_model,
+        memory_model=mem_model,
+        forbidden_models=forbidden,
+    )
+
+
 async def _prepare_with_memory(context, messages: list[dict], force: bool, user_id: str, skill_dir):
     # Refresh before every decision, including tool continuations and overflow retries.
-    messages[0] = {"role": "system", "content": build_system_prompt(skill_dir, memory.memory_index(user_id))}
+    messages[0] = {"role": "system", "content": _build_turn_system_prompt(skill_dir, user_id)}
     return await context.prepare(messages, force)
 
 
@@ -121,7 +143,7 @@ async def _drive(*, user: dict, session: dict, turn_id: str, messages: list[dict
     async def publish(event: dict) -> None:
         await queue.put(event)
 
-    system = {"role": "system", "content": build_system_prompt(_user_skill_dir(user), memory.memory_index(user["id"]))}
+    system = {"role": "system", "content": _build_turn_system_prompt(_user_skill_dir(user), user["id"])}
     context = ContextManager(session, emit)
 
     full = [system] + messages

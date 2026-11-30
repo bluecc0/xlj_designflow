@@ -432,7 +432,7 @@ window.aggregateTemplates = aggregateTemplates;
 // Confirmation dialogs and image previews. Lightweight notifications live in feedback.js.
 // Usage: window.dfToast(msg, { tone }), await window.dfConfirm({ title, message, danger }),
 //        window.dfOpenLightbox({ src, downloadUrl, title, actions })
-//        同一批次多张图：window.dfOpenLightbox({ items: [{ src, downloadUrl, title }], index })
+//        多张图（如整个会话或批次）：window.dfOpenLightbox({ items: [{ key, src, downloadUrl, title }], index, source })
 
 var overlayState = {
   confirm: null,
@@ -440,7 +440,7 @@ var overlayState = {
 };
 var overlayListeners = [];
 var lightboxLoaded = new Set(); // 已加载过的原图，切换回来时直接显示，不再经过缩略图
-
+var lightboxOpenSeq = 0;
 function setOverlayState(patch) {
   overlayState = Object.assign({}, overlayState, patch);
   overlayListeners.forEach(function (fn) {
@@ -463,7 +463,18 @@ window.dfConfirm = function (opts) {
 window.dfOpenLightbox = function (opts) {
   if (!opts || !(opts.src || opts.items && opts.items.length)) return;
   setOverlayState({
-    lightbox: opts
+    lightbox: Object.assign({}, opts, {
+      openId: ++lightboxOpenSeq
+    })
+  });
+};
+window.dfUpdateLightboxItems = function (source, nextItems) {
+  if (!source || !overlayState.lightbox || overlayState.lightbox.source !== source) return;
+  if (!Array.isArray(nextItems) || !nextItems.length) return;
+  setOverlayState({
+    lightbox: Object.assign({}, overlayState.lightbox, {
+      items: nextItems
+    })
   });
 };
 const overlayBtn = function (primary, danger) {
@@ -585,10 +596,44 @@ const Lightbox = ({
     url: '',
     status: 'loading'
   });
+  const lastOpenIdRef = React.useRef(box.openId);
+  const currentKeyRef = React.useRef(items[Math.min(Math.max(box.index || 0, 0), count - 1)] && items[Math.min(Math.max(box.index || 0, 0), count - 1)].key);
+
+  // 新打开预览时重置到指定索引；同一会话后台新增图片时保持停留在当前查看的那张
+  React.useEffect(function () {
+    if (box.openId !== lastOpenIdRef.current) {
+      lastOpenIdRef.current = box.openId;
+      var nextIdx = Math.min(Math.max(box.index || 0, 0), count - 1);
+      currentKeyRef.current = items[nextIdx] && items[nextIdx].key;
+      setIndex(nextIdx);
+      return;
+    }
+    var anchorKey = currentKeyRef.current;
+    if (anchorKey) {
+      var found = items.findIndex(function (it) {
+        return it && it.key === anchorKey;
+      });
+      if (found >= 0) {
+        setIndex(function (prev) {
+          return prev === found ? prev : found;
+        });
+        return;
+      }
+    }
+    setIndex(function (prev) {
+      return Math.min(Math.max(prev, 0), count - 1);
+    });
+  }, [box.openId, box.index, items, count]);
+  const safeIndex = Math.min(Math.max(index, 0), count - 1);
+  const cur = items[safeIndex];
+  currentKeyRef.current = cur && cur.key;
   const go = function (step) {
     if (count < 2) return;
     setIndex(function (i) {
-      return (i + step + count) % count;
+      var base = Math.min(Math.max(i, 0), count - 1);
+      var next = (base + step + count) % count;
+      currentKeyRef.current = items[next] && items[next].key;
+      return next;
     });
   };
   React.useEffect(function () {
@@ -608,7 +653,7 @@ const Lightbox = ({
     return function () {
       window.removeEventListener('keydown', onKey);
     };
-  }, [count]);
+  }, [count, items]);
   const touchRef = React.useRef(null);
   const onTouchStart = function (e) {
     const t = e.touches[0];
@@ -625,7 +670,6 @@ const Lightbox = ({
     const dx = t.clientX - start.x;
     if (Math.abs(dx) > 40 && Math.abs(dx) > Math.abs(t.clientY - start.y)) go(dx < 0 ? 1 : -1);
   };
-  const cur = items[index];
   const fullUrl = cur.downloadUrl || cur.src;
   // 先用传入的缩略图占位，原图加载完成后替换；原图失败则保留缩略图
   const hasPreview = !!cur.src && cur.src !== fullUrl;
@@ -634,7 +678,7 @@ const Lightbox = ({
   // 预加载前后两张原图，切换时直接显示
   React.useEffect(function () {
     if (count < 2) return;
-    [index - 1, index + 1].forEach(function (i) {
+    [safeIndex - 1, safeIndex + 1].forEach(function (i) {
       const it = items[(i + count) % count];
       const url = it.downloadUrl || it.src;
       if (lightboxLoaded.has(url)) return;
@@ -644,7 +688,7 @@ const Lightbox = ({
       };
       img.src = url;
     });
-  }, [index, count]);
+  }, [safeIndex, count, items]);
   const run = function (fn) {
     return function () {
       close();
@@ -732,7 +776,7 @@ const Lightbox = ({
       fontSize: 12,
       color: 'rgba(255,255,255,0.85)'
     }
-  }, '第 ' + (index + 1) + ' 张 / 共 ' + count + ' 张'), count > 1 && /*#__PURE__*/React.createElement("button", {
+  }, '第 ' + (safeIndex + 1) + ' 张 / 共 ' + count + ' 张'), count > 1 && /*#__PURE__*/React.createElement("button", {
     type: "button",
     onClick: function () {
       go(-1);
@@ -1539,7 +1583,7 @@ const PersonalSettingsModal = ({
     }
   })), /*#__PURE__*/React.createElement(SettingsRow, {
     label: "\u9ED8\u8BA4\u751F\u56FE\u6A21\u578B",
-    hint: "\u65B0\u6253\u5F00\u9875\u9762\u65F6 AI \u52A9\u624B\u9ED8\u8BA4\u9009\u4E2D\u7684\u6A21\u578B"
+    hint: "\u666E\u901A\u751F\u56FE\u548C Agent \u672A\u6307\u5B9A\u6A21\u578B\u65F6\u7684\u9ED8\u8BA4\u6A21\u578B\uFF08\u4F18\u5148\u7EA7\u4F4E\u4E8E Agent \u8BB0\u5FC6\uFF09"
   }, /*#__PURE__*/React.createElement(SettingsSelect, {
     label: "\u9ED8\u8BA4\u751F\u56FE\u6A21\u578B",
     value: prefs.default_model || 'gpt-image-2.6',
@@ -6038,6 +6082,70 @@ const agent2StepLabel = function (m) {
   }[args.action] || '记忆';
   return AGENT2_TOOL_LABELS[m.tool] || m.tool;
 };
+
+// 收集当前会话所有已展示图片（单张生图、批量生图、Agent 工具出图），按会话视觉顺序供 Lightbox 左右切换
+function collectSessionLightboxItems(groupedMessages, apiBase) {
+  var items = [];
+  var base = typeof apiBase === 'string' ? apiBase : typeof window !== 'undefined' && (window.API_BASE || window.location && window.location.origin) || '';
+  var absUrl = function (u) {
+    if (!u) return '';
+    return u.charAt(0) === '/' ? base + u : u;
+  };
+  (groupedMessages || []).forEach(function (m, msgIdx) {
+    if (!m) return;
+    if (m.type === 'ai-image-generating') {
+      var batchImages = Array.isArray(m.images) && m.images.length > 0 ? m.images : null;
+      if (batchImages) {
+        batchImages.forEach(function (im, bi) {
+          if (!im || im.status !== 'done' || !im.url) return;
+          var full = absUrl(im.url);
+          var shown = absUrl(im.previewUrl || im.url);
+          items.push({
+            key: msgIdx + ':batch:' + bi,
+            src: shown || full,
+            downloadUrl: full,
+            title: m.prompt || ''
+          });
+        });
+      } else if (m.status === 'done' && m.imageUrl) {
+        var full = absUrl(m.imageUrl);
+        var shown = absUrl(m.previewUrl || m.imagePreviewUrl || m.imageUrl);
+        items.push({
+          key: msgIdx + ':single',
+          src: shown || full,
+          downloadUrl: full,
+          title: m.prompt || ''
+        });
+      }
+      return;
+    }
+    if (m.type === 'agent2-tool') {
+      var toolImages = Array.isArray(m.images) ? m.images : [];
+      if (!toolImages.length) return;
+      var label = agent2StepLabel(m);
+      toolImages.map(function (im, ii) {
+        return {
+          im: im,
+          ii: ii,
+          order: im && im.position != null ? im.position : ii
+        };
+      }).filter(function (entry) {
+        return entry.im && entry.im.url;
+      }).sort(function (a, b) {
+        return a.order - b.order || a.ii - b.ii;
+      }).forEach(function (entry) {
+        var u = absUrl(entry.im.url);
+        items.push({
+          key: msgIdx + ':tool:' + entry.ii,
+          src: u,
+          downloadUrl: u,
+          title: entry.im.label || label
+        });
+      });
+    }
+  });
+  return items;
+}
 const agent2StepDetail = function (m) {
   var args = m.args || {};
   if (m.tool === 'read_skill_file') return args.path || '';
@@ -6269,6 +6377,7 @@ const AgentStepsCard = ({
 // Agent 调用工具的过程卡片：媒体型工具无外框、单图撑满宽、统一精致状态图标与文件行
 const AgentToolCard = ({
   m,
+  msgIdx,
   openImage
 }) => {
   var running = m.status === 'running';
@@ -6479,7 +6588,7 @@ const AgentToolCard = ({
             title: x.label || label
           };
         });
-        openImage(src, src, im.label || label, items, ii);
+        openImage(src, src, im.label || label, items, ii, msgIdx + ':tool:' + ii);
       }
     }), /*#__PURE__*/React.createElement("div", {
       className: "df-media-overlay"
@@ -6713,9 +6822,41 @@ const ChatReturned = ({
     if (msg.jobId && !isBatch) return true;
     return idx === lastAiCardIdx;
   };
+  const groupedMessages = React.useMemo(function () {
+    return groupAgentSteps(messages);
+  }, [messages]);
+  const sessionLightboxItems = React.useMemo(function () {
+    return collectSessionLightboxItems(groupedMessages);
+  }, [groupedMessages]);
+  React.useEffect(function () {
+    if (typeof window.dfUpdateLightboxItems === 'function') {
+      window.dfUpdateLightboxItems('chat-session', sessionLightboxItems);
+    }
+  }, [sessionLightboxItems]);
 
-  // items 传入时在弹窗里可左右切换同一批次的图片
-  const openImage = (src, full, title, items, index) => {
+  // 同一会话中的所有已生成图片在弹窗里都可左右切换；未命中时回退到传入的批次或单图
+  const openImage = (src, full, title, items, index, entryKey) => {
+    var gallery = sessionLightboxItems;
+    var startIndex = entryKey ? gallery.findIndex(function (it) {
+      return it.key === entryKey;
+    }) : -1;
+    if (startIndex < 0 && (full || src)) {
+      var target = agent2AbsUrl(full || src);
+      startIndex = gallery.findIndex(function (it) {
+        return it.downloadUrl === target || it.src === target;
+      });
+    }
+    if (startIndex >= 0 && gallery.length > 0) {
+      window.dfOpenLightbox({
+        src: gallery[startIndex].src,
+        downloadUrl: gallery[startIndex].downloadUrl,
+        title: gallery[startIndex].title,
+        items: gallery,
+        index: startIndex,
+        source: 'chat-session'
+      });
+      return;
+    }
     window.dfOpenLightbox({
       src: src || full,
       downloadUrl: full,
@@ -6805,7 +6946,7 @@ const ChatReturned = ({
     onUploadSkill: onUploadSkill,
     onDeleteSkill: onDeleteSkill,
     skillUploading: skillUploading
-  })) : groupAgentSteps(messages).map((m, i, list) => /*#__PURE__*/React.createElement(Bubble, {
+  })) : groupedMessages.map((m, i, list) => /*#__PURE__*/React.createElement(Bubble, {
     key: m.type === 'agent2-steps' ? 'steps-' + m.steps[0].callId : i,
     who: m.who,
     meta: m.type === 'ai-image-generating' ? null : m.meta,
@@ -6998,7 +7139,7 @@ const ChatReturned = ({
         alt: m.prompt,
         aspectRatio: m.size,
         dragProps: canvasDragProps(fullImageUrl),
-        onClick: () => openImage(displayImageUrl, fullImageUrl, m.prompt)
+        onClick: () => openImage(displayImageUrl, fullImageUrl, m.prompt, null, 0, i + ':single')
       }), React.createElement('div', {
         className: 'df-media-overlay'
       }, React.createElement('a', {
@@ -7070,7 +7211,7 @@ const ChatReturned = ({
                 title: m.prompt
               });
             });
-            openImage(imShown, imFull, m.prompt, items, startIndex);
+            openImage(imShown, imFull, m.prompt, items, startIndex, i + ':batch:' + bi);
           }
         }), React.createElement('div', {
           className: 'df-media-overlay'
@@ -7884,6 +8025,7 @@ const ChatReturned = ({
     size: 11
   }), "\u4E0B\u8F7D\u6587\u4EF6"))) : m.type === 'agent2-tool' ? /*#__PURE__*/React.createElement(AgentToolCard, {
     m: m,
+    msgIdx: i,
     openImage: openImage
   }) : m.type === 'agent2-steps' ? /*#__PURE__*/React.createElement(AgentStepsCard, {
     steps: m.steps

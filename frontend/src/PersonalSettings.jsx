@@ -354,7 +354,7 @@ const PersonalSettingsModal = ({ user, onClose, onUserChange }) => {
               options={[['enter', 'Enter'], ['mod_enter', MOD_KEY_LABEL + '+Enter']]}
               onChange={function(v) { savePref('send_shortcut', v); }}/>
           </SettingsRow>
-          <SettingsRow label="默认生图模型" hint="新打开页面时 AI 助手默认选中的模型">
+          <SettingsRow label="默认生图模型" hint="普通生图和 Agent 未指定模型时的默认模型（优先级低于 Agent 记忆）">
             <SettingsSelect label="默认生图模型" value={prefs.default_model || 'gpt-image-2.6'} options={DEFAULT_MODEL_OPTIONS}
               disabled={!!savingPrefs.default_model} onChange={function(v) { savePref('default_model', v); }}/>
           </SettingsRow>
