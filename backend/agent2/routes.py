@@ -10,7 +10,7 @@ from fastapi.responses import StreamingResponse
 from PIL import Image
 
 from ..character_cards import resolve_cards
-from . import service, store
+from . import service, store, user_facing
 
 router = APIRouter(prefix="/agent2")
 
@@ -47,8 +47,13 @@ def _session(request: Request, session_id: str) -> tuple[dict, dict]:
     return user, session
 
 
+async def _sanitized_sse(gen):
+    async for chunk in gen:
+        yield user_facing.sanitize_sse_chunk(chunk)
+
+
 def _stream(gen) -> StreamingResponse:
-    return StreamingResponse(gen, media_type="text/event-stream",
+    return StreamingResponse(_sanitized_sse(gen), media_type="text/event-stream",
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
@@ -68,8 +73,10 @@ def get_session(request: Request, session_id: str, after_seq: int = 0):
     # active_turn：刷新或断线后，前端据此按 seq 续接事件直到这一轮结束；
     # pending_jobs：还有后台生图没交付时，前端在本轮结束后继续低频轮询，接收重启恢复后补回的图片。
     # 三者来自同一个读事务，前端据此停止轮询时不会漏掉刚写入的事件
+    snap = store.session_snapshot(session_id, after_seq)
+    snap["events"] = user_facing.sanitize_events_for_client(snap.get("events") or [])
     return {"session": {k: session[k] for k in ("id", "title", "created_at", "updated_at")},
-            **store.session_snapshot(session_id, after_seq)}
+            **snap}
 
 
 @router.delete("/sessions/{session_id}")

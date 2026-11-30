@@ -1,0 +1,91 @@
+const assert = require('node:assert/strict')
+const fs = require('node:fs')
+const vm = require('node:vm')
+const { test } = require('node:test')
+
+const chatSrc = fs.readFileSync(require.resolve('../src/Chat.jsx'), 'utf8')
+
+const helperMatch = chatSrc.match(
+  /const AGENT2_INTERNAL_TOOL_CODES = [\s\S]*?const AGENT2_STEP_TOOLS = \{[\s\S]*?\};/
+)
+assert.ok(helperMatch, 'Chat.jsx should define isInternalAgentToolError and AGENT2_STEP_TOOLS')
+
+const reduceMatch = chatSrc.match(
+  /const agent2Reduce = function\(msgs, ev\) \{[\s\S]*?\n\};/
+)
+assert.ok(reduceMatch, 'Chat.jsx should define agent2Reduce')
+
+const ctx = {
+  Date,
+  Object,
+  Array,
+  Boolean,
+  String,
+  window: { API_BASE: 'http://localhost:8000', location: { origin: 'http://localhost:8000' } },
+  agent2StripNext: (t) => t || '',
+  agent2UploadDisplay: () => ({ refPreviews: [], attachments: [] }),
+}
+vm.runInNewContext(
+  helperMatch[0] + '\n' + reduceMatch[0] + '\nthis._exports = { isInternalAgentToolError, agent2Reduce };',
+  ctx
+)
+const { isInternalAgentToolError, agent2Reduce } = ctx._exports
+
+test('后端标记 hidden 的内部预检失败会直接移除该工具卡片并保持思考态', () => {
+  let msgs = []
+  msgs = agent2Reduce(msgs, { type: 'turn.started', payload: { text: '生成 4 张套图', uploads: [] } })
+  msgs = agent2Reduce(msgs, {
+    type: 'tool.started',
+    payload: { call_id: 'c1', tool: 'generate_image', args: { aspect_ratio: '3:4', group_type: 'set', images: [{}, {}, {}, {}] } },
+  })
+  assert.equal(msgs.some((m) => m.type === 'agent2-tool' && m.callId === 'c1'), true)
+
+  msgs = agent2Reduce(msgs, {
+    type: 'tool.finished',
+    payload: { call_id: 'c1', tool: 'generate_image', ok: false, hidden: true, result: { hidden: true }, duration_ms: 14000 },
+  })
+  assert.equal(msgs.some((m) => m.type === 'agent2-tool' && m.callId === 'c1'), false)
+  assert.equal(msgs[msgs.length - 1].type, 'thinking')
+})
+
+test('即使收到未脱敏的旧内部报错事件，前端兜底也会隐藏并移除卡片', () => {
+  let msgs = []
+  msgs = agent2Reduce(msgs, { type: 'tool.started', payload: { call_id: 'c_old', tool: 'generate_image', args: {} } })
+  msgs = agent2Reduce(msgs, {
+    type: 'tool.finished',
+    payload: {
+      call_id: 'c_old',
+      tool: 'generate_image',
+      ok: false,
+      result: { error: '提交内容与用户要求不一致，尚未付费提交。只修正明确偏差，不要追问已明确要求。' },
+      duration_ms: 14000,
+    },
+  })
+  assert.equal(msgs.some((m) => m.type === 'agent2-tool' && m.callId === 'c_old'), false)
+  assert.equal(
+    isInternalAgentToolError('load_skill', {
+      error: '用户未授权本轮使用该技能。不要加载技能、读取技能文件或脚本',
+      code: 'skill_not_authorized',
+    }),
+    true
+  )
+})
+
+test('真实上游运行失败仍正常保留给用户查看', () => {
+  let msgs = []
+  msgs = agent2Reduce(msgs, { type: 'tool.started', payload: { call_id: 'c_real', tool: 'remove_background', args: {} } })
+  msgs = agent2Reduce(msgs, {
+    type: 'tool.finished',
+    payload: {
+      call_id: 'c_real',
+      tool: 'remove_background',
+      ok: false,
+      result: { error: '抠图失败：模型未加载' },
+      duration_ms: 2100,
+    },
+  })
+  const card = msgs.find((m) => m.type === 'agent2-tool' && m.callId === 'c_real')
+  assert.ok(card, 'genuine failure card should remain visible')
+  assert.equal(card.status, 'failed')
+  assert.equal(card.result.error, '抠图失败：模型未加载')
+})

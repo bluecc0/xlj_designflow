@@ -6055,6 +6055,32 @@ const agent2Spinner = function (size) {
     }
   });
 };
+const AGENT2_INTERNAL_TOOL_CODES = {
+  submission_rejected: true,
+  submission_needs_confirmation: true,
+  skill_not_authorized: true,
+  internal_validation: true
+};
+const AGENT2_INTERNAL_ERROR_RE = /尚未付费提交|尚未提交生图|尚未提交|请勿超量付费|不要追问|不得跳过|不要跳过|不要反复|请修正|请保留.{0,12}修正|请按.{0,14}修正|请重新核对|请重试核对|先不要核对|回复一句已收到|请向用户询问|问用户哪张|把它的\s*ID\s*填进|请使用对话里出现过的图片\s*ID|不得保存错误偏好|不要加载技能|未授权本轮使用该技能|请先抠图（remove_background）|请按模型分批生成|自动返修|已达到技能返修上限|技能参考图不能放在|这一轮要用技能参考图|技能套图每张输出|带编号的参考图必须保持|遗漏本轮用户明确指定的参考图|参考图\s*ID\s*重复|提示词引用了|这一轮指定了人物|返修对象或参考图不匹配|本轮只明确指定了一张参考图|参考图职责预检|提交内容与用户要求不一致|提交内容核对未得到有效结果|参考图用途需要用户确认|默认生图模型已被用户记忆禁用|所有可用生图模型均已被用户记忆禁用|用户明确指定\s+\w+=|用户指定的模型是|用户要求\s*\d+\s*张，本轮已提交|参数不是合法的\s*JSON|没有名为\s+.+\s+的工具|一次只能提一个问题|images\s*不能为空|一次最多生成|本轮最多生成|最多对照\s*\d+\s*张|只能是\s+|仅适用于\s+Seedream|Seedream\s*5\.5\s*仅支持|需要要核对的图片|请给出目标比例|颜色\s+.+\s+无法识别|原图已经是这个比例|需要服装图片|服装图最多|不是表格，也不是用户上传的表格截图|文件不存在或不在技能目录内|不是技能目录里的图片|记忆中的模型与用户|\b(?:reference_image_ids|reference_roles|repair_of|aspect_ratio|expand_percent|image_ids|remove_background|use_skill_image|generate_image|ask_user|img_[a-zA-Z0-9_]+)\b/i;
+const AGENT2_PY_EXCEPTION_RE = /^[A-Z][A-Za-z0-9_]*(?:Error|Exception)\s*:\s*/;
+
+// 判断工具报错是否属于仅给模型看的内部预检/参数校验/策略提示（前端同样兜底隐藏，不展示给用户）
+function isInternalAgentToolError(tool, result) {
+  if (!result || typeof result !== 'object') return false;
+  if (Array.isArray(result.images) && result.images.length || Array.isArray(result.files) && result.files.length || result.zip_url) {
+    return false;
+  }
+  var isStepTool = Boolean(AGENT2_STEP_TOOLS[tool] || tool === 'run_skill_script');
+  if (!isStepTool && Array.isArray(result.failed) && result.failed.length) return false;
+  if (result.hidden === true || result.internal === true) return true;
+  if (result.submitted === false) return true;
+  if (result.code && AGENT2_INTERNAL_TOOL_CODES[result.code]) return true;
+  if (result.clarification) return true;
+  if (isStepTool && (result.error || Array.isArray(result.failed) && result.failed.length)) return true;
+  var err = String(result.error || '').trim();
+  if (!err) return false;
+  return AGENT2_PY_EXCEPTION_RE.test(err) || AGENT2_INTERNAL_ERROR_RE.test(err);
+}
 
 // 准备类工具（加载技能、读资料、看图、记忆）连续出现时合并成一张步骤卡，避免一步占一行
 const AGENT2_STEP_TOOLS = {
@@ -6337,7 +6363,7 @@ const AgentStepsCard = ({
   }, steps.map(function (s) {
     var detail = agent2StepDetail(s);
     var secs = s.durationMs ? Math.max(1, Math.round(s.durationMs / 1000)) : 0;
-    var error = s.status === 'failed' && s.result && s.result.error;
+    var error = s.status === 'failed' && s.result && s.result.error && !isInternalAgentToolError(s.tool, s.result) ? s.result.error : '';
     return /*#__PURE__*/React.createElement("div", {
       key: s.callId,
       style: {
@@ -6648,7 +6674,7 @@ const AgentToolCard = ({
       startedAt: isSingleMedia ? m.startedAt : undefined,
       seed: slot.idx
     }));
-  })) : null, m.status === 'failed' && result.error ? /*#__PURE__*/React.createElement("div", {
+  })) : null, m.status === 'failed' && result.error && !isInternalAgentToolError(m.tool, result) ? /*#__PURE__*/React.createElement("div", {
     style: {
       padding: '7px 10px',
       borderRadius: 8,
@@ -6659,7 +6685,7 @@ const AgentToolCard = ({
       lineHeight: 1.5,
       wordBreak: 'break-word'
     }
-  }, result.error) : null, failedItems.map(function (f, fi) {
+  }, result.error) : null, !(AGENT2_STEP_TOOLS[m.tool] || m.tool === 'run_skill_script') && failedItems.map(function (f, fi) {
     return /*#__PURE__*/React.createElement("div", {
       key: 'f' + fi,
       style: {
@@ -11417,10 +11443,14 @@ const agent2Reduce = function (msgs, ev) {
       })]);
     case 'tool.finished':
       {
-        var done = updateCard(p.call_id, function (m) {
+        var res = p.result || {};
+        var hidden = Boolean(p.hidden || res.hidden || !p.ok && isInternalAgentToolError(p.tool, res));
+        var done = hidden ? list.filter(function (m) {
+          return !(m.type === 'agent2-tool' && m.callId === p.call_id);
+        }) : updateCard(p.call_id, function (m) {
           return Object.assign({}, m, {
             status: p.ok ? 'done' : 'failed',
-            result: p.result || {},
+            result: res,
             durationMs: p.duration_ms
           });
         });
