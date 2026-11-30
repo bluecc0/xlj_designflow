@@ -84,6 +84,51 @@ class Agent2DefaultModelPriorityTest(unittest.TestCase):
         used = self._run_generate("u1", "帮我画一张零食海报", {"images": [{"prompt": "零食海报"}]})
         self.assertEqual(used, ["gpt-image-2.6"])
 
+    def test_forbidden_default_model_returns_error_instead_of_bypassing(self):
+        # 个人默认仍为 gpt-image-2.6，且记忆明确禁用 gpt-image-2.6：不得绕过禁用回退到同一模型
+        memory.add_memory("u1", "不要用 GPT Image 2.6", kind="preference")
+        self.assertIsNone(tools.resolve_default_image_model("u1"))
+
+        session = store.create_session("u1", title="test-forbid")
+        turn = store.claim_turn(session["id"], "u1", "帮我画一张商品海报")
+        store.append_event(session["id"], turn["id"], "turn.started", {"text": "帮我画一张商品海报", "uploads": []})
+        ctx = SimpleNamespace(
+            user={"id": "u1", "username": "tester"},
+            session_id=session["id"],
+            turn_id=turn["id"],
+            call_id="call_forbid",
+            state={"request": "帮我画一张商品海报"},
+            emit=AsyncMock(),
+        )
+        called = False
+
+        async def should_not_run(*_a, **_kw):
+            nonlocal called
+            called = True
+            return {}
+
+        with patch.object(tools, "_generate_one", side_effect=should_not_run), \
+             patch.object(tools, "check_submission", return_value=None):
+            result = asyncio.run(tools._generate_image(ctx, {"images": [{"prompt": "商品海报"}]}, lambda: None))
+        self.assertFalse(called, "forbidden default model must never be submitted")
+        self.assertIn("error", result)
+        self.assertIn("gpt-image-2.6", result["error"])
+
+        # 显式指定未禁用的模型仍可正常生成
+        used = self._run_generate("u1", "帮我画一张商品海报", {"model": "nano-banana-pro", "images": [{"prompt": "商品海报"}]})
+        self.assertEqual(used, ["nano-banana-pro"])
+
+    def test_conditional_prohibition_does_not_become_global_forbidden(self):
+        user_profile.save_preferences("u1", {"default_model": "nano-banana-pro"})
+        memory.add_memory("u1", "做人物海报时不要用 Nano Banana Pro", kind="preference")
+        memory.add_memory("u1", "如果画人像，不要用即梦", kind="preference")
+        preferred, forbidden = memory_model_preferences(memory.list_memories("u1"))
+        self.assertIsNone(preferred)
+        self.assertEqual(forbidden, set())
+        self.assertEqual(tools.resolve_default_image_model("u1"), "nano-banana-pro")
+        used = self._run_generate("u1", "帮我画一张商品海报", {"images": [{"prompt": "商品海报"}]})
+        self.assertEqual(used, ["nano-banana-pro"])
+
     def test_conditional_and_fact_memories_do_not_hijack_global_default(self):
         entries = [
             {"kind": "fact", "content": "店铺以前默认用过即梦", "updated_at": 1},

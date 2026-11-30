@@ -579,6 +579,40 @@ const ConfirmDialog = ({
     style: overlayBtn(true, confirm.danger)
   }, confirm.confirmText || '确定'))));
 };
+
+// 按当前预览的 openId 与图片 key 计算稳定索引：异步在前面补入较早图片时保持停留在原图
+function resolveLightboxSelection(items, state, box) {
+  var count = items.length;
+  var clamp = function (i) {
+    return Math.min(Math.max(i || 0, 0), count - 1);
+  };
+  if (!state || state.openId !== box.openId) {
+    var initIdx = clamp(box.index);
+    return {
+      openId: box.openId,
+      index: initIdx,
+      key: items[initIdx] && items[initIdx].key
+    };
+  }
+  if (state.key) {
+    var found = items.findIndex(function (it) {
+      return it && it.key === state.key;
+    });
+    if (found >= 0) {
+      return {
+        openId: box.openId,
+        index: found,
+        key: state.key
+      };
+    }
+  }
+  var safeIdx = clamp(state.index);
+  return {
+    openId: box.openId,
+    index: safeIdx,
+    key: items[safeIdx] && items[safeIdx].key
+  };
+}
 const Lightbox = ({
   box,
   onInsertToCanvas,
@@ -591,49 +625,33 @@ const Lightbox = ({
   };
   const items = box.items && box.items.length ? box.items : [box];
   const count = items.length;
-  const [index, setIndex] = React.useState(Math.min(Math.max(box.index || 0, 0), count - 1));
+  const [navState, setNavState] = React.useState(function () {
+    return resolveLightboxSelection(items, null, box);
+  });
   const [fullState, setFullState] = React.useState({
     url: '',
     status: 'loading'
   });
-  const lastOpenIdRef = React.useRef(box.openId);
-  const currentKeyRef = React.useRef(items[Math.min(Math.max(box.index || 0, 0), count - 1)] && items[Math.min(Math.max(box.index || 0, 0), count - 1)].key);
-
-  // 新打开预览时重置到指定索引；同一会话后台新增图片时保持停留在当前查看的那张
-  React.useEffect(function () {
-    if (box.openId !== lastOpenIdRef.current) {
-      lastOpenIdRef.current = box.openId;
-      var nextIdx = Math.min(Math.max(box.index || 0, 0), count - 1);
-      currentKeyRef.current = items[nextIdx] && items[nextIdx].key;
-      setIndex(nextIdx);
-      return;
-    }
-    var anchorKey = currentKeyRef.current;
-    if (anchorKey) {
-      var found = items.findIndex(function (it) {
-        return it && it.key === anchorKey;
-      });
-      if (found >= 0) {
-        setIndex(function (prev) {
-          return prev === found ? prev : found;
-        });
-        return;
-      }
-    }
-    setIndex(function (prev) {
-      return Math.min(Math.max(prev, 0), count - 1);
-    });
-  }, [box.openId, box.index, items, count]);
-  const safeIndex = Math.min(Math.max(index, 0), count - 1);
+  const resolved = resolveLightboxSelection(items, navState, box);
+  const safeIndex = resolved.index;
   const cur = items[safeIndex];
-  currentKeyRef.current = cur && cur.key;
+
+  // 新打开预览或 items 顺序变化后，把派生出的稳定选中态同步回 navState
+  React.useEffect(function () {
+    if (navState.openId !== resolved.openId || navState.index !== resolved.index || navState.key !== resolved.key) {
+      setNavState(resolved);
+    }
+  }, [navState.openId, navState.index, navState.key, resolved.openId, resolved.index, resolved.key]);
   const go = function (step) {
     if (count < 2) return;
-    setIndex(function (i) {
-      var base = Math.min(Math.max(i, 0), count - 1);
-      var next = (base + step + count) % count;
-      currentKeyRef.current = items[next] && items[next].key;
-      return next;
+    setNavState(function (prev) {
+      var curSel = resolveLightboxSelection(items, prev, box);
+      var nextIdx = (curSel.index + step + count) % count;
+      return {
+        openId: box.openId,
+        index: nextIdx,
+        key: items[nextIdx] && items[nextIdx].key
+      };
     });
   };
   React.useEffect(function () {
@@ -653,7 +671,7 @@ const Lightbox = ({
     return function () {
       window.removeEventListener('keydown', onKey);
     };
-  }, [count, items]);
+  }, [count, items, box]);
   const touchRef = React.useRef(null);
   const onTouchStart = function (e) {
     const t = e.touches[0];

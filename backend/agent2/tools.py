@@ -50,14 +50,16 @@ IMAGE_MODELS = ["gpt-image-2.6", "gpt-image-2.5", "gpt-image-2", "nano-banana-pr
                 SEEDREAM_MODEL]
 
 
-def resolve_default_image_model(user_id: str) -> str:
-    """解析 Agent 默认生图模型：用户记忆偏好 > 个人中心默认模型（未被记忆禁用） > 平台默认模型。"""
+def resolve_default_image_model(user_id: str) -> str | None:
+    """解析 Agent 默认生图模型：用户记忆偏好 > 个人中心默认模型（未被记忆禁用） > 平台默认模型（未被记忆禁用）。
+    若候选默认模型均已被用户记忆禁用，返回 None，避免绕过禁用规则。
+    """
     uid = str(user_id or "")
     entries = memory.list_memories(uid) if uid else []
     mem_model, forbidden = memory_model_preferences(entries)
     if mem_model:
         resolved_mem = upgrade_seedream_model(mem_model)
-        if resolved_mem in IMAGE_MODELS:
+        if resolved_mem in IMAGE_MODELS and resolved_mem not in forbidden:
             return resolved_mem
     pref_model = ""
     if uid:
@@ -69,7 +71,9 @@ def resolve_default_image_model(user_id: str) -> str:
         resolved_pref = upgrade_seedream_model(pref_model)
         if resolved_pref in IMAGE_MODELS and resolved_pref not in forbidden:
             return resolved_pref
-    return DEFAULT_IMAGE_MODEL
+    if DEFAULT_IMAGE_MODEL not in forbidden:
+        return DEFAULT_IMAGE_MODEL
+    return None
 RESOLUTIONS = ["1K", "1.5K", "2K", "4K"]
 ASPECT_RATIOS = ["auto", "1:1", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9", "2:3", "3:2", "2:1", "1:2", "21:9"]
 MAX_IMAGES_PER_CALL = 6
@@ -386,7 +390,21 @@ async def _generate_image(ctx: ToolContext, args: dict, release) -> dict:
     if resolution not in RESOLUTIONS:
         return {"error": f"resolution 只能是 {', '.join(RESOLUTIONS)}"}
     uid = str((ctx.user or {}).get("id") or "") if isinstance(ctx.user, dict) else ""
-    model = str(args.get("model") or resolve_default_image_model(uid))
+    explicit_batch_model = str(args.get("model") or "")
+    needs_default_model = not explicit_batch_model and any(not item.get("model") for item in items)
+    resolved_default = resolve_default_image_model(uid) if needs_default_model else None
+    if needs_default_model and not resolved_default:
+        _, forbidden = memory_model_preferences(memory.list_memories(uid) if uid else [])
+        available = [m for m in IMAGE_MODELS if m not in forbidden]
+        if available:
+            return {
+                "error": (
+                    f"默认生图模型已被用户记忆禁用（禁用：{', '.join(sorted(forbidden))}），"
+                    f"请显式指定未禁用的 model（可选：{', '.join(available)}）后重试；尚未提交生图。"
+                )
+            }
+        return {"error": "所有可用生图模型均已被用户记忆禁用，请先向用户确认允许使用的模型；尚未提交生图。"}
+    model = explicit_batch_model or (resolved_default or "")
     # 每张可以单独指定模型（例如用户要对比几个模型），没填的用整批的 model
     models = [upgrade_seedream_model(item.get("model") or model) for item in items]
     bad = sorted({m for m in models if m not in IMAGE_MODELS})

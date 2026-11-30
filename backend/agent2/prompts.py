@@ -149,7 +149,7 @@ def build_system_prompt(
         if memory_model and memory_model != default_model:
             note = f"当前用户记忆中已指定优先使用 {memory_model}，记忆优先级高于个人中心设置，未在本轮指定模型时以记忆为准"
         elif forbidden_models and default_model in forbidden_models:
-            note = "当前用户记忆中已禁用该模型，记忆优先级高于个人中心设置，请勿自动选用"
+            note = "当前用户记忆中已禁用该模型，记忆优先级高于个人中心设置，请勿自动选用，调用 generate_image 时请显式指定其他未禁用的模型或询问用户"
         else:
             note = "当本轮未指定模型且用户记忆未指定其他模型偏好时生效；调用 generate_image 不传 model 会自动使用它"
         pref_block = f"\n## 个人中心默认设置\n- 默认生图模型：{default_model}（{note}）\n"

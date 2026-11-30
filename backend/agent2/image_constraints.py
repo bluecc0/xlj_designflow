@@ -25,9 +25,17 @@ _PREFERENCE_MODEL_RE = re.compile(
 )
 _GENERIC_IMAGE_CLAUSE_RE = re.compile(r"(?:生图|出图|画图|生成图片|作图|制图)(?:时|的时候)?")
 _CONDITIONAL_MODEL_RE = re.compile(
-    r"(?:如果|若是|要是|当|仅在|只在|遇到|需要|做|画|拍|生成).{1,16}(?:时|的时候|场景|情况|的话)|\b(?:when|if)\b",
+    r"(?:如果|若是|要是|假如|仅在|只在|除非|遇到)"
+    r"|(?:当|需要|做|画|拍|生成|处理).{1,16}(?:时|的时候|场景|情况|的话)"
+    r"|针对.{1,12}(?:场景|图|海报)"
+    r"|\b(?:when|if|unless|only\s+for)\b",
     re.I,
 )
+
+
+def _is_conditional_memory(content: str) -> bool:
+    stripped = _GENERIC_IMAGE_CLAUSE_RE.sub("", content)
+    return bool(_CONDITIONAL_MODEL_RE.search(stripped))
 
 
 def _extract_clause_models(part: str) -> set[str]:
@@ -54,7 +62,7 @@ def explicit_models(text: str) -> set[str]:
 
 
 def memory_model_preferences(entries: list[dict]) -> tuple[str | None, set[str]]:
-    """从用户记忆条目中解析全局优先/默认模型与禁用模型；后更新的记忆优先级更高。"""
+    """从用户记忆条目中解析全局优先/默认模型与全局禁用模型；带场景条件的规则留给模型按语境判断。"""
     preferred: str | None = None
     forbidden: set[str] = set()
     ordered = sorted(
@@ -66,6 +74,9 @@ def memory_model_preferences(entries: list[dict]) -> tuple[str | None, set[str]]
             continue
         content = str(entry.get("content") or "").strip()
         if not content:
+            continue
+        # 带场景条件的记忆（无论正向偏好还是负向禁用）都不应扩大为全局规则
+        if _is_conditional_memory(content):
             continue
         parts = re.split(r"[，。；;\n]", content)
         neg_models: set[str] = set()
@@ -80,9 +91,6 @@ def memory_model_preferences(entries: list[dict]) -> tuple[str | None, set[str]]
         if len(pos_models) != 1:
             continue
         if not _PREFERENCE_MODEL_RE.search(content):
-            continue
-        stripped = _GENERIC_IMAGE_CLAUSE_RE.sub("", content)
-        if _CONDITIONAL_MODEL_RE.search(stripped):
             continue
         chosen = next(iter(pos_models))
         preferred = chosen
