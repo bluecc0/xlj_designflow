@@ -30,10 +30,15 @@ INTERNAL_STEP_TOOLS = frozenset({
     "read_table",
 })
 
-# 原始 Python 异常前缀（例如 ValueError: ... / KeyError: ...）
+# 原始 Python 异常前缀（例如 ValueError: ... / RuntimeError: ... / OSError: ...）
 _PY_EXCEPTION_PREFIX_RE = re.compile(
-    r"^(?:[A-Z][A-Za-z0-9_]*(?:Error|Exception))\s*:\s*"
+    r"^(?P<kind>[A-Z][A-Za-z0-9_]*(?:Error|Exception))\s*:\s*"
 )
+_BUG_EXCEPTION_KINDS = frozenset({
+    "KeyError", "AttributeError", "TypeError", "IndexError",
+    "NameError", "UnboundLocalError", "ZeroDivisionError",
+})
+_HAS_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 
 # 面向模型自纠、参数约束或暴露内部字段/工具名的提示
 _INTERNAL_ERROR_RE = re.compile(
@@ -64,8 +69,13 @@ _TURN_ERROR_REPLACEMENTS: list[tuple[re.Pattern[str], str]] = [
         "当前方案未能自动提交，原有素材和要求都已保留，请重试或补充说明。",
     ),
     (
-        re.compile(r"图片工具未返回成功结果|Agent\s*未实际执行本轮图片任务|模型未遵守工具调用约束"),
-        "本轮未能正常完成图片生成，请稍后重试。",
+        # 图片工具已实际提交但超时或未返回明确成功结果：后台任务可能仍在处理，不能引导用户重复提交
+        re.compile(r"图片工具未返回成功结果"),
+        "已有图片任务可能仍在后台处理，请等待结果补回或查看已有任务状态，暂无需重复提交。",
+    ),
+    (
+        re.compile(r"Agent\s*未实际执行本轮图片任务|模型未遵守工具调用约束"),
+        "本轮未能正常发起图片任务，请稍后重试。",
     ),
     (
         re.compile(r"未找到本轮执行证据"),
@@ -86,8 +96,27 @@ _TURN_ERROR_REPLACEMENTS: list[tuple[re.Pattern[str], str]] = [
 ]
 
 
+def sanitize_tool_error(message: Any) -> str:
+    """去掉技术性 Python 异常前缀，保留真实运行失败的可读原因；纯英文内部程序异常转成友好提示。"""
+    text = str(message or "").strip()
+    if not text:
+        return ""
+    match = _PY_EXCEPTION_PREFIX_RE.match(text)
+    if not match:
+        return text
+    kind = match.group("kind")
+    body = text[match.end():].strip()
+    if not body or (kind in _BUG_EXCEPTION_KINDS and not _HAS_CJK_RE.search(body)):
+        return "处理失败，请稍后重试。"
+    return body
+
+
 def is_internal_tool_error(tool: str, result: Any) -> bool:
-    """判断失败的工具结果是否属于仅给模型看的内部校验/自纠/策略提示。"""
+    """判断失败的工具结果是否属于仅给模型看的内部校验/自纠/策略提示。
+
+    注意：真实的运行期异常（如 RuntimeError: 抠图模型未就绪 / OSError: ...）不属于内部自纠，
+    应保留失败卡片并仅去掉技术前缀，让用户看到实际失败原因。
+    """
     if not isinstance(result, dict):
         return False
     # 已经交付了真实产物（图片、文件、打包链接）或非步骤工具的真实单张上游失败列表，不算纯内部拦截
@@ -108,9 +137,8 @@ def is_internal_tool_error(tool: str, result: Any) -> bool:
     err = str(result.get("error") or "").strip()
     if not err:
         return False
-    if _PY_EXCEPTION_PREFIX_RE.match(err):
-        return True
-    return bool(_INTERNAL_ERROR_RE.search(err))
+    body = _PY_EXCEPTION_PREFIX_RE.sub("", err).strip()
+    return bool(_INTERNAL_ERROR_RE.search(body))
 
 
 def sanitize_turn_error(message: Any) -> str:
@@ -154,7 +182,7 @@ def sanitize_event_for_client(event: dict) -> dict:
             if tool in INTERNAL_STEP_TOOLS and clean_result.get("failed"):
                 clean_result.pop("failed", None)
             if isinstance(clean_result.get("error"), str):
-                clean_result["error"] = _PY_EXCEPTION_PREFIX_RE.sub("", clean_result["error"]).strip()
+                clean_result["error"] = sanitize_tool_error(clean_result["error"])
             if clean_result != result:
                 return {**event, "payload": {**payload, "result": clean_result}}
         return event

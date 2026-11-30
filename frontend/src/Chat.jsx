@@ -1316,9 +1316,25 @@ const AGENT2_INTERNAL_TOOL_CODES = {
   internal_validation: true,
 };
 const AGENT2_INTERNAL_ERROR_RE = /尚未付费提交|尚未提交生图|尚未提交|请勿超量付费|不要追问|不得跳过|不要跳过|不要反复|请修正|请保留.{0,12}修正|请按.{0,14}修正|请重新核对|请重试核对|先不要核对|回复一句已收到|请向用户询问|问用户哪张|把它的\s*ID\s*填进|请使用对话里出现过的图片\s*ID|不得保存错误偏好|不要加载技能|未授权本轮使用该技能|请先抠图（remove_background）|请按模型分批生成|自动返修|已达到技能返修上限|技能参考图不能放在|这一轮要用技能参考图|技能套图每张输出|带编号的参考图必须保持|遗漏本轮用户明确指定的参考图|参考图\s*ID\s*重复|提示词引用了|这一轮指定了人物|返修对象或参考图不匹配|本轮只明确指定了一张参考图|参考图职责预检|提交内容与用户要求不一致|提交内容核对未得到有效结果|参考图用途需要用户确认|默认生图模型已被用户记忆禁用|所有可用生图模型均已被用户记忆禁用|用户明确指定\s+\w+=|用户指定的模型是|用户要求\s*\d+\s*张，本轮已提交|参数不是合法的\s*JSON|没有名为\s+.+\s+的工具|一次只能提一个问题|images\s*不能为空|一次最多生成|本轮最多生成|最多对照\s*\d+\s*张|只能是\s+|仅适用于\s+Seedream|Seedream\s*5\.5\s*仅支持|需要要核对的图片|请给出目标比例|颜色\s+.+\s+无法识别|原图已经是这个比例|需要服装图片|服装图最多|不是表格，也不是用户上传的表格截图|文件不存在或不在技能目录内|不是技能目录里的图片|记忆中的模型与用户|\b(?:reference_image_ids|reference_roles|repair_of|aspect_ratio|expand_percent|image_ids|remove_background|use_skill_image|generate_image|ask_user|img_[a-zA-Z0-9_]+)\b/i;
-const AGENT2_PY_EXCEPTION_RE = /^[A-Z][A-Za-z0-9_]*(?:Error|Exception)\s*:\s*/;
+const AGENT2_PY_EXCEPTION_RE = /^([A-Z][A-Za-z0-9_]*(?:Error|Exception))\s*:\s*/;
+const AGENT2_BUG_EXCEPTION_KINDS = {
+  KeyError: true, AttributeError: true, TypeError: true, IndexError: true,
+  NameError: true, UnboundLocalError: true, ZeroDivisionError: true,
+};
 
-// 判断工具报错是否属于仅给模型看的内部预检/参数校验/策略提示（前端同样兜底隐藏，不展示给用户）
+function sanitizeAgentToolError(message) {
+  var text = String(message || '').trim();
+  if (!text) return '';
+  var m = text.match(AGENT2_PY_EXCEPTION_RE);
+  if (!m) return text;
+  var body = text.slice(m[0].length).trim();
+  if (!body || (AGENT2_BUG_EXCEPTION_KINDS[m[1]] && !/[\u4e00-\u9fff]/.test(body))) {
+    return '处理失败，请稍后重试。';
+  }
+  return body;
+}
+
+// 判断工具报错是否属于仅给模型看的内部预检/参数校验/策略提示（前端同样兜底隐藏，真实运行异常保留并去掉技术前缀）
 function isInternalAgentToolError(tool, result) {
   if (!result || typeof result !== 'object') return false;
   if ((Array.isArray(result.images) && result.images.length) ||
@@ -1335,7 +1351,8 @@ function isInternalAgentToolError(tool, result) {
   if (isStepTool && (result.error || (Array.isArray(result.failed) && result.failed.length))) return true;
   var err = String(result.error || '').trim();
   if (!err) return false;
-  return AGENT2_PY_EXCEPTION_RE.test(err) || AGENT2_INTERNAL_ERROR_RE.test(err);
+  var body = err.replace(AGENT2_PY_EXCEPTION_RE, '').trim();
+  return AGENT2_INTERNAL_ERROR_RE.test(body);
 }
 
 // 准备类工具（加载技能、读资料、看图、记忆）连续出现时合并成一张步骤卡，避免一步占一行
@@ -1490,7 +1507,7 @@ const AgentStepsCard = ({ steps }) => {
           {steps.map(function(s) {
             var detail = agent2StepDetail(s);
             var secs = s.durationMs ? Math.max(1, Math.round(s.durationMs / 1000)) : 0;
-            var error = s.status === 'failed' && s.result && s.result.error && !isInternalAgentToolError(s.tool, s.result) ? s.result.error : '';
+            var error = s.status === 'failed' && s.result && s.result.error && !isInternalAgentToolError(s.tool, s.result) ? sanitizeAgentToolError(s.result.error) : '';
             return (
               <div key={s.callId} style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
@@ -1640,7 +1657,7 @@ const AgentToolCard = ({ m, msgIdx, openImage }) => {
         </div>
       ) : null}
       {m.status === 'failed' && result.error && !isInternalAgentToolError(m.tool, result) ? (
-        <div style={{ padding: '7px 10px', borderRadius: 8, border: '1px solid var(--warn-line)', background: 'var(--warn-soft)', fontSize: 11.5, color: 'var(--warn-ink)', lineHeight: 1.5, wordBreak: 'break-word' }}>{result.error}</div>
+        <div style={{ padding: '7px 10px', borderRadius: 8, border: '1px solid var(--warn-line)', background: 'var(--warn-soft)', fontSize: 11.5, color: 'var(--warn-ink)', lineHeight: 1.5, wordBreak: 'break-word' }}>{sanitizeAgentToolError(result.error)}</div>
       ) : null}
       {!(AGENT2_STEP_TOOLS[m.tool] || m.tool === 'run_skill_script') && failedItems.map(function(f, fi) {
         return <div key={'f' + fi} style={{ fontSize: 11, color: 'var(--warn-ink)', background: 'var(--warn-soft)', borderRadius: 6, padding: '5px 8px', lineHeight: 1.45 }}>{(f.label || ('第 ' + ((f.index || 0) + 1) + ' 张')) + ' 失败：' + (f.error || '')}</div>;
@@ -5146,10 +5163,13 @@ const agent2Reduce = function(msgs, ev) {
     case 'tool.finished': {
       var res = p.result || {};
       var hidden = Boolean(p.hidden || res.hidden || (!p.ok && isInternalAgentToolError(p.tool, res)));
+      var displayRes = (!hidden && !p.ok && typeof res.error === 'string')
+        ? Object.assign({}, res, { error: sanitizeAgentToolError(res.error) })
+        : res;
       var done = hidden
         ? list.filter(function(m) { return !(m.type === 'agent2-tool' && m.callId === p.call_id); })
         : updateCard(p.call_id, function(m) {
-            return Object.assign({}, m, { status: p.ok ? 'done' : 'failed', result: res, durationMs: p.duration_ms });
+            return Object.assign({}, m, { status: p.ok ? 'done' : 'failed', result: displayRes, durationMs: p.duration_ms });
           });
       var stillRunning = done.some(function(m) { return m.type === 'agent2-tool' && m.status === 'running'; });
       return stillRunning ? done : done.concat([thinking]);

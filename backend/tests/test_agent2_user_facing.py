@@ -142,6 +142,30 @@ class Agent2UserFacingSanitizationTest(unittest.TestCase):
                 self.assertFalse(clean["payload"].get("hidden", False))
                 self.assertEqual(clean["payload"]["result"], result)
 
+    def test_runtime_exceptions_keep_card_visible_and_strip_technical_prefix(self):
+        cases = [
+            ("remove_background", "RuntimeError: 抠图模型未就绪: 模型文件缺失", "抠图模型未就绪: 模型文件缺失"),
+            ("outpaint_image", "OSError: 磁盘空间不足", "磁盘空间不足"),
+            ("upscale_image", "KeyError: 'missing_key'", "处理失败，请稍后重试。"),
+        ]
+        for tool, raw_err, expected in cases:
+            with self.subTest(tool=tool, raw_err=raw_err):
+                ev = {
+                    "seq": 7,
+                    "type": "tool.finished",
+                    "payload": {
+                        "call_id": "c_err",
+                        "tool": tool,
+                        "ok": False,
+                        "result": {"error": raw_err},
+                        "duration_ms": 300,
+                    },
+                }
+                self.assertFalse(user_facing.is_internal_tool_error(tool, ev["payload"]["result"]))
+                clean = user_facing.sanitize_event_for_client(ev)
+                self.assertFalse(clean["payload"].get("hidden", False))
+                self.assertEqual(clean["payload"]["result"]["error"], expected)
+
     def test_turn_failed_internal_guardrail_messages_are_rewritten_cleanly(self):
         rewritten = [
             "提交前核对仍未通过，图片任务尚未提交；已保留材料和参数，请稍后续接，无需重新上传。",
@@ -157,6 +181,12 @@ class Agent2UserFacingSanitizationTest(unittest.TestCase):
             self.assertNotIn("提交前核对", msg)
             self.assertNotIn("执行证据", msg)
             self.assertNotIn("工具调用约束", msg)
+
+        # 后台任务可能仍在处理时，绝不能引导用户“重试”导致重复提交计费
+        uncertain = user_facing.sanitize_turn_error("图片工具未返回成功结果，不能报告已完成；请核对已有任务，不要重复提交。")
+        self.assertIn("后台处理", uncertain)
+        self.assertIn("无需重复提交", uncertain)
+        self.assertNotIn("重试", uncertain)
 
         # 正常的关服中断提示保持不变
         self.assertEqual(user_facing.sanitize_turn_error(service.INTERRUPTED_MESSAGE), service.INTERRUPTED_MESSAGE)

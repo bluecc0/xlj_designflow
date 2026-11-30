@@ -26,10 +26,10 @@ const ctx = {
   agent2UploadDisplay: () => ({ refPreviews: [], attachments: [] }),
 }
 vm.runInNewContext(
-  helperMatch[0] + '\n' + reduceMatch[0] + '\nthis._exports = { isInternalAgentToolError, agent2Reduce };',
+  helperMatch[0] + '\n' + reduceMatch[0] + '\nthis._exports = { isInternalAgentToolError, sanitizeAgentToolError, agent2Reduce };',
   ctx
 )
-const { isInternalAgentToolError, agent2Reduce } = ctx._exports
+const { isInternalAgentToolError, sanitizeAgentToolError, agent2Reduce } = ctx._exports
 
 test('后端标记 hidden 的内部预检失败会直接移除该工具卡片并保持思考态', () => {
   let msgs = []
@@ -88,4 +88,24 @@ test('真实上游运行失败仍正常保留给用户查看', () => {
   assert.ok(card, 'genuine failure card should remain visible')
   assert.equal(card.status, 'failed')
   assert.equal(card.result.error, '抠图失败：模型未加载')
+})
+
+test('带 RuntimeError/OSError 前缀的真实运行异常不会误删卡片，且去掉技术前缀', () => {
+  let msgs = []
+  msgs = agent2Reduce(msgs, { type: 'tool.started', payload: { call_id: 'c_rt', tool: 'remove_background', args: {} } })
+  msgs = agent2Reduce(msgs, {
+    type: 'tool.finished',
+    payload: {
+      call_id: 'c_rt',
+      tool: 'remove_background',
+      ok: false,
+      result: { error: 'RuntimeError: 抠图模型未就绪: 模型文件缺失' },
+      duration_ms: 800,
+    },
+  })
+  const card = msgs.find((m) => m.type === 'agent2-tool' && m.callId === 'c_rt')
+  assert.ok(card, 'runtime failure card must stay visible to user')
+  assert.equal(card.status, 'failed')
+  assert.equal(card.result.error, '抠图模型未就绪: 模型文件缺失')
+  assert.equal(sanitizeAgentToolError("KeyError: 'foo'"), '处理失败，请稍后重试。')
 })
