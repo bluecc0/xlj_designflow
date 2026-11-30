@@ -55,6 +55,10 @@ class Settings:
     # 导出结果目录
     output_path: Path = Path(os.getenv("OUTPUT_PATH", "./output"))
 
+    # Optional, independently deployed Photoshop expansion API launcher.
+    ps_expand_server_script: str = os.getenv("PS_EXPAND_SERVER_SCRIPT", "").strip()
+    ps_expand_server_port: int = int(os.getenv("PS_EXPAND_SERVER_PORT", "8035"))
+
     # AI 生图 API（订阅线路；CLIProxyAPI 优先，兼容旧 SUB2API_* 环境变量）
     sub2api_base_url: str = os.getenv("SUB2API_BASE_URL", "")
     sub2api_api_key: str = os.getenv("SUB2API_API_KEY", "")

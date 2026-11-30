@@ -42,6 +42,8 @@ DesignFlow 是面向电商设计生产的本地 Web 工具：通过对话、Penp
 
 Windows 推荐复制 `start.example.bat` 为本机的 `start.bat` 后启动。常用地址：`/ui`、`/docs`、`/health`、`/health/deep`，完整地址均以 `http://localhost:8000` 为前缀。
 
+本机使用独立 Photoshop 扩图接口时，在 `.env` 设置 `PS_EXPAND_SERVER_SCRIPT` 为该接口 Python 启动脚本的绝对路径，`PS_EXPAND_SERVER_PORT` 默认为 `8035`。主后端启动后每 15 秒检查接口，端口未监听时自动启动，接口进程退出后重新拉起；已有监听时不重复启动。扩图接口保留自己的数据库、Worker 和日志，主后端热重载或退出不会终止它或重启 Photoshop。启动日志保存在接口目录的 `.local-ps-expand/managed-server.log`。留空则不启用，其他机器无需部署扩图服务。
+
 8003 仅用于新画布或分支预览，使用 `start-preview-8003.ps1`。必须使用独立测试数据或只读数据，不能与 8000 共同写 `jobs.db`。正式迁移应合并源码到 `master`，在正式目录重建，停止旧服务后启动 8000，而不是长期维护两个正式项目。
 
 ## 构建规则

@@ -86,6 +86,7 @@ from . import outfit_change, view_angle
 from .bfl_vto import FLUX_VTO_MODEL, PROVIDER_BFL, generate_vto_async
 from .ai_job_recovery import execute_image_job
 from .task_checkpoint import checkpoint, execution_lock
+from .ps_expand_launcher import maintain_expand_server
 from .matting_service import matting_service
 from .bfl_outpainting import (
     BFL_ALLOWED_MODES,
@@ -449,6 +450,11 @@ async def lifespan(app: FastAPI):
             _outpainting_recovery_loop()
         )
     app.state.sub2api_monitor_task = None
+    app.state.ps_expand_server_task = None
+    if settings.ps_expand_server_script:
+        app.state.ps_expand_server_task = asyncio.create_task(
+            maintain_expand_server(settings.ps_expand_server_script, settings.ps_expand_server_port)
+        )
     if (
         settings.sub2api_monitor_enabled
         and settings.cliproxy_base_url
@@ -460,6 +466,11 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
+        expand_server_task = app.state.ps_expand_server_task
+        if expand_server_task:
+            # Keep the independent API alive across reloads and active PS jobs.
+            expand_server_task.cancel()
+            await asyncio.gather(expand_server_task, return_exceptions=True)
         app.state.job_recovery_task.cancel()
         await asyncio.gather(app.state.job_recovery_task, return_exceptions=True)
         image_tasks = list(app.state.ai_image_tasks)
