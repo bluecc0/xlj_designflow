@@ -168,18 +168,71 @@
     renderVariants();
   }
 
+  // ─── 用户侧错误脱敏（不在设计师端暴露内部错误详情） ───
+
+  function makeUserError(message, code) {
+    var err = new Error(message);
+    if (code) err.code = code;
+    err.userFacing = true;
+    return err;
+  }
+
+  function toUserFacingError(error, fallbackMessage) {
+    if (error && error.userFacing && error.message) {
+      return String(error.message);
+    }
+    var raw = (error && error.message) ? String(error.message) : String(error || "");
+    try { console.error("[Loom AI Internal Error]", error); } catch (_e) {}
+
+    // 仅放行明确由设计师本地画布状态导致的可操作提示
+    if (/请先在 Photoshop 中打开|请先打开/.test(raw)) return "请先在 Photoshop 中打开图片文档。";
+    if (/目标文档已关闭/.test(raw)) return "目标文档已关闭，请重新打开后再试。";
+    if (/扩展图层已不存在/.test(raw)) return "当前扩展图层已不存在，无法切换变体。";
+    if (/请先将模板副本另存为货号文件名/.test(raw)) return "请先将模板副本另存为货号文件名，例如 ABC-123.psd。";
+    if (/无法从当前文档名获取货号/.test(raw)) return "无法从当前文档名获取货号，请先保存为货号文件名。";
+    return fallbackMessage || "操作失败，请稍后重试。";
+  }
+
+  function mapRemoteTaskError(status, errorCode) {
+    if (status === "cancelled") {
+      return makeUserError("任务已取消。", "CANCELLED");
+    }
+    if (status === "timeout") {
+      return makeUserError("扩图超时，请稍后重试。", "TIMEOUT");
+    }
+    var code = String(errorCode || "").toUpperCase();
+    if (code === "PS_CONTENT_VIOLATION") {
+      return makeUserError("画面内容触发安全限制，请调整后重试。", code);
+    }
+    if (code === "INVALID_EXPAND_SPEC") {
+      return makeUserError("扩图参数不符合要求，请调整范围后重试。", code);
+    }
+    if (
+      code === "PS_AUTH_EXPIRED" ||
+      code === "PS_CREDITS_EXHAUSTED" ||
+      code === "PS_FIREFLY_UNAVAILABLE" ||
+      code === "PS_GENERATIVE_ABORTED" ||
+      code === "PS_EXPAND_DISABLED" ||
+      code === "PS_CEP_UNAVAILABLE" ||
+      code === "PS_HOST_SCRIPT_MISSING"
+    ) {
+      return makeUserError("扩图服务暂不可用，请联系管理员处理。", code);
+    }
+    return makeUserError("扩图失败，请稍后重试。", code || "EXPAND_FAILED");
+  }
+
   // ─── 前置校验 ─────────────────────────────────────────
 
   function ensureHostReady() {
     var cs = hostBridge.cs;
     if (!cs || typeof cs.evalScript !== "function") {
-      throw new Error("无法连接到 Photoshop，请确认面板是在 Photoshop 中打开的。");
+      throw makeUserError("无法连接到 Photoshop，请确认面板是在 Photoshop 中打开的。", "HOST_NOT_READY");
     }
     if (!fs || !os || !path) {
-      throw new Error("Node.js 运行时异常，请重新打开面板。");
+      throw makeUserError("面板运行异常，请重新打开面板。", "RUNTIME_NOT_READY");
     }
     if (!CONFIG.expandServerUrl) {
-      throw new Error("扩图服务地址未配置。");
+      throw makeUserError("扩图服务未配置，请联系管理员。", "SERVER_NOT_CONFIGURED");
     }
   }
 
@@ -308,8 +361,9 @@
       startCropFallbackPoll();
     } catch (error) {
       setPhase("idle");
-      setStatus(error.message || "进入裁剪状态失败。", "error");
-      appendLog(error.message || "进入裁剪状态失败。", "error");
+      var startErrMsg = toUserFacingError(error, "进入裁剪状态失败，请重试。");
+      setStatus(startErrMsg, "error");
+      appendLog(startErrMsg, "error");
       refreshWorkerStatus();
     }
   }
@@ -366,11 +420,11 @@
       var pad = prepared.padding || { top: 0, right: 0, bottom: 0, left: 0 };
       var totalPad = (pad.top || 0) + (pad.right || 0) + (pad.bottom || 0) + (pad.left || 0);
       if (totalPad <= 0) {
-        throw new Error("未检测到向外扩展区域（仅向内裁剪无需调用生成式扩展）。");
+        throw makeUserError("未检测到向外扩展区域（仅向内裁剪无需调用生成式扩展）。", "INVALID_EXPAND_SPEC");
       }
 
       if (prepared.targetWidth > CONFIG.maxOutputSidePx || prepared.targetHeight > CONFIG.maxOutputSidePx) {
-        throw new Error("扩展后目标尺寸 " + prepared.targetWidth + "x" + prepared.targetHeight + " 超过上限 " + CONFIG.maxOutputSidePx + "px。");
+        throw makeUserError("扩展后目标尺寸 " + prepared.targetWidth + "x" + prepared.targetHeight + " 超过上限 " + CONFIG.maxOutputSidePx + "px。", "INVALID_EXPAND_SPEC");
       }
 
       appendLog(
@@ -435,27 +489,26 @@
       setStatus("正在置入默认变体...", "default");
       var placeResult = await applyVariantByIndex(0, true);
       if (!placeResult || !placeResult.ok) {
-        var placeErr = (placeResult && placeResult.error) || "置入画布失败";
-        setStatus("成图已下载，但置入画布失败：" + placeErr, "error");
-        appendLog("默认变体写回画布失败：" + placeErr + "（已保留变体缩略图，可恢复文档后点击缩略图重试）。", "error");
+        var placeErr = (placeResult && placeResult.error) || "置入画布失败，请重试。";
+        setStatus(placeErr, "error");
+        appendLog(placeErr, "error");
         return;
       }
 
       var elapsed = utils.formatElapsed(activeTask.startedAt);
       var variantsComplete = finalResult.variants_complete !== false && downloaded.length >= expectedCount;
       if (!variantsComplete) {
-        var warnText = finalResult.variant_warning || ("仅返回 " + downloaded.length + "/" + expectedCount + " 个变体");
         setStatus("完成（仅 " + downloaded.length + "/" + expectedCount + " 变体）", "default");
-        appendLog("扩图完成但变体不足：" + warnText + "，总耗时 " + elapsed + "。", "error");
+        appendLog("扩图完成，共生成 " + downloaded.length + "/" + expectedCount + " 个变体，总耗时 " + elapsed + "。", "muted");
       } else {
         setStatus("完成 · " + downloaded.length + " 变体", "success");
         appendLog("扩图完成，共 " + downloaded.length + " 个变体，总耗时 " + elapsed + "。", "success");
       }
     } catch (error) {
       if (activeTask && activeTask.cancelled) return;
-      var msg = error && error.message ? error.message : String(error || "扩图失败");
+      var msg = toUserFacingError(error, "扩图失败，请稍后重试。");
       setStatus(msg, "error");
-      appendLog("扩图失败：" + msg, "error");
+      appendLog(msg, "error");
     } finally {
       utils.cleanupFile(session.preCropImagePath);
       if (preparedSourcePath && preparedSourcePath !== session.preCropImagePath) {
@@ -472,7 +525,7 @@
     var deadline = Date.now() + (CONFIG.taskTimeoutMs || 180000);
     while (activeTask && !activeTask.cancelled) {
       if (Date.now() > deadline) {
-        throw new Error("等待扩图结果超时，请稍后重试。");
+        throw makeUserError("扩图超时，请稍后重试。", "CLIENT_POLL_TIMEOUT");
       }
 
       var data = await api.getExpandTask(taskId);
@@ -502,13 +555,8 @@
         }
       } else if (st === "succeeded") {
         return data;
-      } else if (st === "cancelled") {
-        throw new Error("任务已取消。");
-      } else if (st === "timeout") {
-        throw new Error(data.error_message || "订阅机执行超时，已触发自动恢复，请重试。");
-      } else if (st === "failed") {
-        var errCode = data.error_code ? ("[" + data.error_code + "] ") : "";
-        throw new Error(errCode + (data.error_message || "扩图执行失败。"));
+      } else if (st === "cancelled" || st === "timeout" || st === "failed") {
+        throw mapRemoteTaskError(st, data.error_code);
       }
 
       updateExpandButtonLabel();
@@ -627,10 +675,10 @@
       }
       return { ok: true, created: Boolean(res && res.created) };
     } catch (error) {
-      var msg = error && error.message ? error.message : "切换变体失败";
+      var msg = toUserFacingError(error, isInitial ? "置入画布失败，请重试。" : "切换变体失败，请重试。");
       if (!isInitial) {
         setStatus(msg, "error");
-        appendLog("切换变体 " + (index + 1) + " 失败：" + msg, "error");
+        appendLog(msg, "error");
       }
       return { ok: false, error: msg };
     } finally {
@@ -672,8 +720,9 @@
       setStatus("模板副本已打开", "success");
       appendLog("打开模板：已打开 " + (result.documentName || "场景图-副本.psd"), "success");
     } catch (error) {
-      setStatus(error.message || "打开模板失败。", "error");
-      appendLog(error.message || "打开模板失败。", "error");
+      var openErrMsg = toUserFacingError(error, "打开模板失败，请联系管理员。");
+      setStatus(openErrMsg, "error");
+      appendLog(openErrMsg, "error");
     }
   }
 
@@ -756,8 +805,9 @@
       appendLog("导出素材：竖版 -> " + (result.posterPath || "完成"), "success");
       appendLog("导出素材：竖版(隐藏poster-1) -> " + (result.posterExtraPath || "完成"), "success");
     } catch (error) {
-      setStatus(error.message || "素材导出失败。", "error");
-      appendLog(error.message || "素材导出失败。", "error");
+      var exportErrMsg = toUserFacingError(error, "素材导出失败，请重试。");
+      setStatus(exportErrMsg, "error");
+      appendLog(exportErrMsg, "error");
     } finally {
       if (exportAssetsButton) {
         exportAssetsButton.disabled = phase !== "idle";
@@ -785,13 +835,18 @@
         ExtensionRoot: extensionRoot
       });
 
-      if (!result.ok) { appendLog("更新检查失败：" + (result.error || "未知错误"), "muted"); return; }
+      if (!result.ok) {
+        try { console.error("[Loom AI Update Error]", result.error); } catch (_e) {}
+        appendLog("更新检查未完成，稍后将自动重试。", "muted");
+        return;
+      }
       if (!result.updated) { appendLog("自动更新：当前已是最新版本。", "muted"); return; }
 
       setStatus("插件已自动更新，请重新打开面板", "success");
       appendLog("自动更新：已从 " + result.currentVersion + " 更新到 " + result.latestVersion + "。", "success");
     } catch (error) {
-      appendLog("自动更新检查异常：" + (error.message || "未知错误"), "muted");
+      try { console.error("[Loom AI Update Exception]", error); } catch (_e) {}
+      appendLog("更新检查未完成，稍后将自动重试。", "muted");
     }
   }
 

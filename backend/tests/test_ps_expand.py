@@ -678,6 +678,74 @@ class TestPsExpand(unittest.TestCase):
         self.assertEqual(r_file.status_code, 200)
         self.assertGreater(len(r_file.content), 0)
 
+    def test_worker_error_details_persisted_internally_and_sanitized_for_client(self) -> None:
+        """验证 Worker 真实错误完整落库与记入 operation_logs，但向客户端返回脱敏文案，绝不透出内部详情。"""
+        from backend import job_store
+
+        orig_store_db = job_store._DB_PATH
+        job_store._DB_PATH = ps_expand.DB_PATH
+        try:
+            job_store.init_db()
+            ps_expand.init_ps_expand_tables()
+            img = _make_png_bytes(200, 100)
+
+            # 1. 未配置 token 时 503 不向客户端泄露环境变量名
+            orig_token = settings.ps_expand_client_token
+            settings.ps_expand_client_token = ""
+            r_503 = self.client.get("/api/v1/expand/worker/status")
+            settings.ps_expand_client_token = orig_token
+            self.assertEqual(r_503.status_code, 503)
+            self.assertNotIn("PS_EXPAND_CLIENT_TOKEN", r_503.text)
+
+            # 2. Worker 上报 PS_AUTH_EXPIRED（含原始诊断信息），DB 与 operation_logs 保留全量详情，客户端响应脱敏
+            r_sub = self.client.post(
+                "/api/v1/expand/tasks",
+                headers=self.CLIENT_HEADERS,
+                files={"image": ("demo.png", img, "image/png")},
+                data={"spec": json.dumps({"mode": "padding", "padding": {"top": 40, "right": 0, "bottom": 0, "left": 0}, "client_id": "design-mac:xuduo"})},
+            )
+            task_id = r_sub.json()["task_id"]
+            raw_internal_msg = "订阅机 Adobe 账号未登录或登录已失效（IMS=ims_user_empty；PS #8007 用户取消了操作）"
+
+            with self.client.websocket_connect("/api/v1/expand/worker?worker_id=win-ps-01&token=test-worker-secret") as ws:
+                ws.send_json({"type": "worker.hello", "ps_version": "26.0.0", "worker_version": "1.0.0"})
+                assigned = ws.receive_json()
+                self.assertEqual(assigned["task_id"], task_id)
+                ws.send_json({
+                    "type": "task.error",
+                    "task_id": task_id,
+                    "error_code": "PS_AUTH_EXPIRED",
+                    "error_message": raw_internal_msg,
+                })
+                ack = ws.receive_json()
+                self.assertTrue(ack["accepted"])
+                self.assertEqual(ack["status"], "failed")
+
+            # 客户端查询：脱敏，不泄露任何内部/PS 原始错误
+            client_res = self.client.get(f"/api/v1/expand/tasks/{task_id}", headers=self.CLIENT_HEADERS).json()
+            self.assertEqual(client_res["status"], "failed")
+            self.assertEqual(client_res["error_code"], "PS_AUTH_EXPIRED")
+            self.assertEqual(client_res["error_message"], "扩图服务暂不可用，请联系管理员处理。")
+            for leaked in ("Adobe", "IMS", "8007", "用户取消"):
+                self.assertNotIn(leaked, client_res["error_message"])
+
+            # 内部存储（expand_tasks & operation_logs）：完整保留真实原因供排查
+            with ps_expand._get_conn() as conn:
+                db_row = conn.execute(
+                    "SELECT error_code, error_message FROM expand_tasks WHERE task_id = ?",
+                    (task_id,),
+                ).fetchone()
+                log_row = conn.execute(
+                    "SELECT payload FROM operation_logs WHERE action = 'ps_expand' ORDER BY rowid DESC LIMIT 1"
+                ).fetchone()
+            self.assertEqual(db_row["error_code"], "PS_AUTH_EXPIRED")
+            self.assertEqual(db_row["error_message"], raw_internal_msg)
+            log_payload = json.loads(log_row["payload"])
+            self.assertEqual(log_payload["error_code"], "PS_AUTH_EXPIRED")
+            self.assertEqual(log_payload["error_message"], raw_internal_msg)
+        finally:
+            job_store._DB_PATH = orig_store_db
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -110,15 +110,17 @@
           cs.evalScript(callScript, function (result) {
             u.cleanupFile(payloadFilePath);
             if (!result || result === "EvalScript error.") {
-              reject(new Error("Photoshop 宿主脚本执行失败：" + methodName + "。请查看日志：" + HOST_LOG_PATH));
+              try { console.error("[Loom AI Host EvalScript Error]", methodName, HOST_LOG_PATH); } catch (_e) {}
+              reject(new Error("HOST_EVALSCRIPT_ERROR:" + methodName));
               return;
             }
             try {
               var parsed = JSON.parse(result);
-              if (!parsed.ok) { reject(new Error((parsed && parsed.error) || "Photoshop 操作失败。")); return; }
+              if (!parsed.ok) { reject(new Error((parsed && parsed.error) || "HOST_OPERATION_FAILED")); return; }
               resolve(parsed.data);
             } catch (error) {
-              reject(new Error("无法解析 Photoshop 返回值：" + result));
+              try { console.error("[Loom AI Host Parse Error]", result); } catch (_e) {}
+              reject(new Error("HOST_PARSE_ERROR:" + methodName));
             }
           });
         });

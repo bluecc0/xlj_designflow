@@ -115,6 +115,7 @@ def _record_ps_expand_operation_log(
     outputs_count: int = 0,
     requested_variants: int = 3,
     error_code: Optional[str] = None,
+    error_message: Optional[str] = None,
 ) -> None:
     """将 PS 原生扩图任务同步记录到 XLJ Studio 的 operation_logs（供管理后台查询）。"""
     try:
@@ -155,6 +156,7 @@ def _record_ps_expand_operation_log(
                 "requested_variants": requested_variants,
                 "duration_ms": duration_ms,
                 "error_code": error_code,
+                "error_message": error_message,
             },
             ensure_ascii=False,
         )
@@ -224,18 +226,19 @@ def init_ps_expand_tables() -> None:
             "SELECT task_id, requested_variants FROM expand_tasks WHERE status = 'processing'"
         ).fetchall()
         for r in stale_rows:
+            restart_msg = "服务端重启，处理中的任务已中断。"
             cur = conn.execute(
                 """
                 UPDATE expand_tasks
                 SET status = 'timeout',
                     stage = '',
-                    error_code = 'PS_EXEC_TIMEOUT',
-                    error_message = '服务端重启，处理中的任务已中断，请重新提交。',
+                    error_code = 'SERVER_RESTART_INTERRUPTED',
+                    error_message = ?,
                     finished_at = ?,
                     updated_ts = ?
                 WHERE task_id = ? AND status = 'processing'
                 """,
-                (now_iso, now_ts, r["task_id"]),
+                (restart_msg, now_iso, now_ts, r["task_id"]),
             )
             if cur.rowcount == 1:
                 _record_ps_expand_operation_log(
@@ -243,7 +246,8 @@ def init_ps_expand_tables() -> None:
                     task_id=r["task_id"],
                     status="timeout",
                     requested_variants=int(r["requested_variants"] or 3),
-                    error_code="PS_EXEC_TIMEOUT",
+                    error_code="SERVER_RESTART_INTERRUPTED",
+                    error_message=restart_msg,
                 )
         conn.commit()
 
@@ -634,20 +638,20 @@ class ExpandCoordinator:
             )
             conn.commit()
 
-    def _mark_task_timeout(self, task_id: str, message: str) -> None:
+    def _mark_task_timeout(self, task_id: str, message: str, error_code: str = "PS_EXEC_TIMEOUT") -> None:
         with _get_conn() as conn:
             cur = conn.execute(
                 """
                 UPDATE expand_tasks
                 SET status = 'timeout',
                     stage = '',
-                    error_code = 'PS_EXEC_TIMEOUT',
+                    error_code = ?,
                     error_message = ?,
                     finished_at = ?,
                     updated_ts = ?
                 WHERE task_id = ? AND status = 'processing'
                 """,
-                (message, _now_iso(), _now_ts(), task_id),
+                (error_code, message, _now_iso(), _now_ts(), task_id),
             )
             if cur.rowcount == 1:
                 row = conn.execute(
@@ -659,11 +663,17 @@ class ExpandCoordinator:
                     task_id=task_id,
                     status="timeout",
                     requested_variants=int((row["requested_variants"] if row else 3) or 3),
-                    error_code="PS_EXEC_TIMEOUT",
+                    error_code=error_code,
+                    error_message=message,
                 )
             conn.commit()
 
-    def _mark_worker_stale_processing_timeout(self, worker_id: str, message: str) -> None:
+    def _mark_worker_stale_processing_timeout(
+        self,
+        worker_id: str,
+        message: str,
+        error_code: str = "WORKER_RESTART_INTERRUPTED",
+    ) -> None:
         with _get_conn() as conn:
             stale_rows = conn.execute(
                 "SELECT task_id, requested_variants FROM expand_tasks WHERE worker_id = ? AND status = 'processing'",
@@ -677,13 +687,13 @@ class ExpandCoordinator:
                     UPDATE expand_tasks
                     SET status = 'timeout',
                         stage = '',
-                        error_code = 'PS_EXEC_TIMEOUT',
+                        error_code = ?,
                         error_message = ?,
                         finished_at = ?,
                         updated_ts = ?
                     WHERE task_id = ? AND status = 'processing'
                     """,
-                    (message, now_iso, now_ts, r["task_id"]),
+                    (error_code, message, now_iso, now_ts, r["task_id"]),
                 )
                 if cur.rowcount == 1:
                     _record_ps_expand_operation_log(
@@ -691,7 +701,8 @@ class ExpandCoordinator:
                         task_id=r["task_id"],
                         status="timeout",
                         requested_variants=int(r["requested_variants"] or 3),
-                        error_code="PS_EXEC_TIMEOUT",
+                        error_code=error_code,
+                        error_message=message,
                     )
             conn.commit()
 
@@ -764,7 +775,7 @@ class ExpandCoordinator:
                     stale_id = worker.current_task_id
                     worker.busy = False
                     worker.current_task_id = None
-                    self._mark_task_timeout(stale_id, "订阅机状态重置，任务已超时，请重试。")
+                    self._mark_task_timeout(stale_id, "订阅机状态重置，任务已中断。", error_code="WORKER_STATE_RESET")
                 else:
                     worker.busy = False
                     worker.current_task_id = None
@@ -905,6 +916,14 @@ class ExpandCoordinator:
             error_message = str(data.get("error_message") or "Photoshop 执行失败。")
             next_status = "timeout" if error_code == "PS_EXEC_TIMEOUT" else "failed"
             should_quarantine = (error_code == "PS_EXEC_TIMEOUT") or bool(data.get("quarantined", False))
+            logger.error(
+                "[ps_expand] task %s %s on worker %s [%s]: %s",
+                task_id,
+                next_status,
+                worker.worker_id,
+                error_code,
+                error_message,
+            )
             err_ack_payload: dict[str, Any] = {
                 "type": "task.ack",
                 "task_id": task_id,
@@ -933,6 +952,7 @@ class ExpandCoordinator:
                             task_id=task_id,
                             status=next_status,
                             error_code=error_code,
+                            error_message=error_message,
                         )
                         conn.commit()
                         err_ack_payload = {
@@ -1015,14 +1035,18 @@ class ExpandCoordinator:
         for w in stale_workers:
             logger.warning("[ps_expand] worker heartbeat timeout, dropping: %s", w.worker_id)
             if w.current_task_id:
-                self._mark_task_timeout(w.current_task_id, "订阅机心跳超时，任务已自动终止，请重试。")
+                self._mark_task_timeout(
+                    w.current_task_id,
+                    "订阅机心跳超时，任务已自动终止。",
+                    error_code="WORKER_HEARTBEAT_TIMEOUT",
+                )
             try:
                 await w.websocket.close(code=4002, reason="Heartbeat timeout")
             except Exception:
                 pass
 
         # 2. 扫描执行超时或断线超过宽限期的孤儿 processing 任务
-        timed_out_ids: list[str] = []
+        timed_out_entries: list[tuple[str, str, str]] = []
         async with self._lock:
             connected_ids = set(self._workers.keys())
             disconnected_snapshot = dict(self._disconnected_at)
@@ -1034,22 +1058,22 @@ class ExpandCoordinator:
                 started = float(r["started_at"] or 0.0)
                 wid = str(r["worker_id"] or "")
                 if started and (now - started) > timeout_limit:
-                    timed_out_ids.append(r["task_id"])
+                    timed_out_entries.append((r["task_id"], "PS_EXEC_TIMEOUT", "任务执行超时，订阅机正在恢复。"))
                 elif wid and wid not in connected_ids:
                     disc_ts = disconnected_snapshot.get(wid, started)
                     if disc_ts and (now - disc_ts) > _DISCONNECT_GRACE_SEC:
-                        timed_out_ids.append(r["task_id"])
+                        timed_out_entries.append((r["task_id"], "WORKER_DISCONNECT_TIMEOUT", "订阅机断线超过宽限期，任务已中断。"))
 
-        for tid in timed_out_ids:
-            logger.warning("[ps_expand] task %s exceeded processing timeout, marking timeout and quarantining worker", tid)
-            self._mark_task_timeout(tid, "任务执行超时，订阅机正在恢复，请稍后重试。")
+        for tid, err_code, err_msg in timed_out_entries:
+            logger.warning("[ps_expand] task %s timed out (%s), marking timeout and quarantining worker", tid, err_code)
+            self._mark_task_timeout(tid, err_msg, error_code=err_code)
             async with self._lock:
                 for w in self._workers.values():
                     if w.current_task_id == tid:
                         w.quarantined = True
                         w.busy = True
 
-        if timed_out_ids:
+        if timed_out_entries:
             await self.dispatch_next()
 
         # 3. 清理过期临时目录
@@ -1075,11 +1099,12 @@ coordinator = ExpandCoordinator()
 def _verify_client_auth(authorization: Optional[str]) -> None:
     expected = settings.ps_expand_client_token
     if not expected:
+        logger.warning("[ps_expand] client request rejected: PS_EXPAND_CLIENT_TOKEN not configured")
         raise HTTPException(
             status_code=503,
             detail={
                 "error_code": "PS_EXPAND_DISABLED",
-                "error_message": "PS 扩图服务未配置 PS_EXPAND_CLIENT_TOKEN，默认已禁用。",
+                "error_message": "扩图服务暂未启用，请联系管理员处理。",
             },
         )
     token = ""
@@ -1088,7 +1113,7 @@ def _verify_client_auth(authorization: Optional[str]) -> None:
     if not token or not secrets.compare_digest(token, expected):
         raise HTTPException(
             status_code=401,
-            detail={"error_code": "UNAUTHORIZED", "error_message": "无效的客户端访问令牌。"},
+            detail={"error_code": "UNAUTHORIZED", "error_message": "扩图服务鉴权失败，请联系管理员处理。"},
         )
 
 
@@ -1128,6 +1153,40 @@ def _queue_position_for_task(conn: sqlite3.Connection, task_id: str) -> int:
     return int(cnt["cnt"]) if cnt else 1
 
 
+_SERVICE_UNAVAILABLE_CODES = {
+    "PS_AUTH_EXPIRED",
+    "PS_CREDITS_EXHAUSTED",
+    "PS_FIREFLY_UNAVAILABLE",
+    "PS_GENERATIVE_ABORTED",
+    "PS_EXPAND_DISABLED",
+    "PS_CEP_UNAVAILABLE",
+    "PS_HOST_SCRIPT_MISSING",
+}
+
+
+def _to_client_error_message(status: str, error_code: Optional[str]) -> Optional[str]:
+    """面向设计师客户端的脱敏错误提示：绝不透出订阅机/PS 内部报错详情。"""
+    st = str(status or "").strip().lower()
+    if st in ("queued", "processing", "succeeded"):
+        return None
+    if st == "cancelled":
+        return "任务已取消。"
+    if st == "timeout":
+        return "扩图超时，请稍后重试。"
+    code = str(error_code or "").strip().upper()
+    if code == "PS_CONTENT_VIOLATION":
+        return "画面内容触发安全限制，请调整后重试。"
+    if code == "INVALID_EXPAND_SPEC":
+        return "扩图参数不符合要求，请调整范围后重试。"
+    if code == "CLIENT_TASK_ACTIVE":
+        return "当前已有扩图任务正在进行中，请稍候。"
+    if code == "QUEUE_FULL":
+        return "当前排队人数较多，请稍后再试。"
+    if code in _SERVICE_UNAVAILABLE_CODES:
+        return "扩图服务暂不可用，请联系管理员处理。"
+    return "扩图失败，请稍后重试。"
+
+
 def _row_to_task_response(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
     outputs = []
     try:
@@ -1136,7 +1195,7 @@ def _row_to_task_response(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[st
         outputs = []
     requested_variants = int(row["requested_variants"] or 3)
     variants_complete = bool(row["variants_complete"]) if row["variants_complete"] is not None else True
-    variant_warning = str(row["variant_warning"] or "")
+    client_variant_warning = "" if variants_complete else f"仅生成 {len(outputs)}/{requested_variants} 个变体。"
     return {
         "task_id": row["task_id"],
         "status": row["status"],
@@ -1145,10 +1204,10 @@ def _row_to_task_response(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[st
         "outputs": outputs,
         "requested_variants": requested_variants,
         "variants_complete": variants_complete,
-        "variant_warning": variant_warning,
+        "variant_warning": client_variant_warning,
         "duration_ms": row["duration_ms"],
         "error_code": row["error_code"],
-        "error_message": row["error_message"],
+        "error_message": _to_client_error_message(row["status"], row["error_code"]),
         "created_at": row["created_at"],
         "finished_at": row["finished_at"],
     }

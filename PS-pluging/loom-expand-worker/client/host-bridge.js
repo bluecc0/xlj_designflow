@@ -14,12 +14,16 @@
         ? csInterface.evalScript.bind(csInterface)
         : (cep && cep.evalScript ? cep.evalScript.bind(cep) : null);
       if (!fn) {
-        reject(new Error("无法访问 Photoshop CEP 接口。"));
+        var cepErr = new Error("无法访问 Photoshop CEP 接口。");
+        cepErr.code = "PS_CEP_UNAVAILABLE";
+        reject(cepErr);
         return;
       }
       fn(script, function (res) {
         if (!res || res === "EvalScript error.") {
-          reject(new Error("EvalScript error."));
+          var evalErr = new Error("EvalScript error.");
+          evalErr.code = "PS_EVALSCRIPT_ERROR";
+          reject(evalErr);
           return;
         }
         resolve(res);
@@ -38,7 +42,9 @@
   function readHostScriptBody() {
     var hostPath = path.join(getExtensionRootPath(), "host", "main.jsx");
     if (!fs.existsSync(hostPath)) {
-      throw new Error("宿主脚本不存在：" + hostPath);
+      var missingErr = new Error("宿主脚本不存在：" + hostPath);
+      missingErr.code = "PS_HOST_SCRIPT_MISSING";
+      throw missingErr;
     }
     var raw = fs.readFileSync(hostPath, "utf8");
     // 去掉首行 #target photoshop 与 BOM，确保在单次 evalScript 内联执行时语法合法
@@ -109,13 +115,18 @@
           var parsed = JSON.parse(raw);
           if (!parsed.ok) {
             var err = new Error(parsed.error || "Photoshop 执行失败");
-            if (parsed.errorCode) err.code = parsed.errorCode;
+            err.code = parsed.errorCode || "PS_EXEC_FAILED";
+            if (parsed.step) err.step = parsed.step;
+            if (typeof parsed.psErrorNumber !== "undefined") err.psErrorNumber = parsed.psErrorNumber;
+            if (parsed.rawError) err.rawError = parsed.rawError;
             reject(err);
             return;
           }
           resolve(parsed.data);
         } catch (_parseErr) {
-          reject(new Error("无法解析 JSX 返回值：" + String(raw).slice(0, 200)));
+          var parseErr = new Error("无法解析 JSX 返回值：" + String(raw).slice(0, 200));
+          parseErr.code = "PS_HOST_PARSE_ERROR";
+          reject(parseErr);
         }
       }, function (err) {
         cleanupPayload();
@@ -128,7 +139,9 @@
         if (settled) return;
         settled = true;
         if (timer) clearTimeout(timer);
-        reject(new Error("宿主调用 [" + methodName + "] 失败：" + (err && err.message ? err.message : String(err))));
+        var hostErr = new Error("宿主调用 [" + methodName + "] 失败：" + (err && err.message ? err.message : String(err)));
+        hostErr.code = (err && err.code) || "PS_EVALSCRIPT_ERROR";
+        reject(hostErr);
       });
     });
   }

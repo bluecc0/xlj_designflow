@@ -117,6 +117,53 @@
     } catch (_e) {}
   }
 
+  // ─── Adobe IMS 登录态探测（用于精准识别账号掉登录） ──
+
+  function probeAdobeImsAuth() {
+    var cep = window.__adobe_cep__;
+    if (!cep) {
+      return { signedIn: null, detail: "cep_unavailable" };
+    }
+    try {
+      if (typeof cep.getCurrentImsUserId === "function") {
+        var uid = String(cep.getCurrentImsUserId() || "").trim();
+        if (uid) {
+          return { signedIn: true, detail: "ims_user_present" };
+        }
+        return { signedIn: false, detail: "ims_user_empty" };
+      }
+    } catch (e1) {
+      return { signedIn: false, detail: "ims_query_error:" + String((e1 && e1.message) || e1) };
+    }
+    try {
+      if (typeof cep.imsConnect === "function" && typeof cep.imsFetchAccounts === "function") {
+        var ref = cep.imsConnect();
+        if (!ref) {
+          return { signedIn: false, detail: "ims_connect_empty" };
+        }
+        var accountsRaw = "";
+        try {
+          accountsRaw = String(cep.imsFetchAccounts(ref, "AdobeID") || "").trim();
+        } finally {
+          try { if (typeof cep.imsDisconnect === "function") cep.imsDisconnect(ref); } catch (_dcErr) {}
+        }
+        if (!accountsRaw || accountsRaw === "<UserAccounts/>" || accountsRaw === "{}") {
+          return { signedIn: false, detail: "ims_accounts_empty" };
+        }
+        return { signedIn: true, detail: "ims_accounts_present" };
+      }
+    } catch (e2) {
+      return { signedIn: null, detail: "ims_probe_exception:" + String((e2 && e2.message) || e2) };
+    }
+    return { signedIn: null, detail: "ims_api_not_exposed" };
+  }
+
+  function makeCodedError(message, code) {
+    var err = new Error(message);
+    err.code = code;
+    return err;
+  }
+
   // ─── HTTP 文件下载与上传 ─────────────────────────────
 
   function resolveServerUrl(relOrAbs) {
@@ -143,7 +190,7 @@
         function (res) {
           if (res.statusCode < 200 || res.statusCode >= 300) {
             res.resume();
-            reject(new Error("下载原图失败 HTTP " + res.statusCode));
+            reject(makeCodedError("下载原图失败 HTTP " + res.statusCode, "WORKER_DOWNLOAD_FAILED"));
             return;
           }
           var chunks = [];
@@ -154,8 +201,10 @@
           });
         }
       );
-      req.on("error", reject);
-      req.setTimeout(60000, function () { req.destroy(new Error("下载原图超时")); });
+      req.on("error", function (netErr) {
+        reject(makeCodedError("下载原图网络异常：" + (netErr && netErr.message ? netErr.message : String(netErr)), "WORKER_DOWNLOAD_FAILED"));
+      });
+      req.setTimeout(60000, function () { req.destroy(makeCodedError("下载原图超时", "WORKER_DOWNLOAD_FAILED")); });
       req.end();
     });
   }
@@ -196,16 +245,18 @@
           res.on("end", function () {
             var text = Buffer.concat(resChunks).toString("utf8");
             if (res.statusCode < 200 || res.statusCode >= 300) {
-              reject(new Error("上传工件(" + kind + ")失败 HTTP " + res.statusCode + ": " + text.slice(0, 160)));
+              reject(makeCodedError("上传工件(" + kind + ")失败 HTTP " + res.statusCode + ": " + text.slice(0, 160), "WORKER_UPLOAD_FAILED"));
               return;
             }
             try { resolve(JSON.parse(text)); }
-            catch (_e) { reject(new Error("上传返回非 JSON")); }
+            catch (_e) { reject(makeCodedError("上传返回非 JSON", "WORKER_UPLOAD_FAILED")); }
           });
         }
       );
-      req.on("error", reject);
-      req.setTimeout(120000, function () { req.destroy(new Error("上传工件(" + kind + ")超时")); });
+      req.on("error", function (netErr) {
+        reject(makeCodedError("上传工件(" + kind + ")网络异常：" + (netErr && netErr.message ? netErr.message : String(netErr)), "WORKER_UPLOAD_FAILED"));
+      });
+      req.setTimeout(120000, function () { req.destroy(makeCodedError("上传工件(" + kind + ")超时", "WORKER_UPLOAD_FAILED")); });
       req.write(body);
       req.end();
     });
@@ -358,7 +409,7 @@
 
       var exportedVariants = (jsxRes && jsxRes.variants) || [];
       if (!exportedVariants.length) {
-        throw new Error("Photoshop 未导出任何变体图片。");
+        throw makeCodedError("Photoshop 未导出任何变体图片。", "PS_NO_OUTPUT");
       }
 
       sendWsJson({ type: "task.progress", task_id: taskId, stage: "uploading" });
@@ -411,7 +462,16 @@
       return;
     } catch (err) {
       var code = (err && err.code) || "PS_EXEC_FAILED";
-      var message = (err && err.message) || String(err || "未知错误");
+      var message = (err && err.message) || String(err || "Photoshop 执行失败");
+      if (code === "PS_GENERATIVE_ABORTED" || code === "PS_FIREFLY_UNAVAILABLE") {
+        var ims = probeAdobeImsAuth();
+        if (ims.signedIn === false) {
+          code = "PS_AUTH_EXPIRED";
+          message = "订阅机 Adobe 账号未登录或登录已失效（IMS=" + ims.detail + "；" + message + "）";
+        } else if (ims.signedIn === true) {
+          message = message + "（IMS 登录态正常：" + ims.detail + "）";
+        }
+      }
       if (code === "PS_EXEC_TIMEOUT") {
         // 软超时不代表 PS 原生执行已退出：保持 isBusy/currentTaskId/task_started_at 与工作目录，等待原生完成或 Watchdog 重启恢复
         enteredQuarantine = true;
@@ -602,7 +662,12 @@
         var info = await hostBridge.evalHost("getHostInfo", {}, 15000);
         psVersion = info.psVersion || psVersion;
         if (psVersionText) psVersionText.textContent = "PS: " + psVersion;
-        appendLog("宿主自检通过：PS " + psVersion + "，已打开文档数=" + info.openDocuments + "。", "success");
+        var imsSelfTest = probeAdobeImsAuth();
+        var imsLabel = imsSelfTest.signedIn === true ? "Adobe 账号已登录" : (imsSelfTest.signedIn === false ? "Adobe 账号未登录（请重新登录 Creative Cloud）" : "Adobe 登录态未知(" + imsSelfTest.detail + ")");
+        appendLog(
+          "宿主自检通过：PS " + psVersion + "，已打开文档数=" + info.openDocuments + "，" + imsLabel + "。",
+          imsSelfTest.signedIn === false ? "error" : "success"
+        );
       } catch (err) {
         appendLog("本地自检失败：" + (err.message || err), "error");
       }
@@ -623,7 +688,12 @@
   hostBridge.evalHost("getHostInfo", {}, 15000).then(function (info) {
     psVersion = info.psVersion || "unknown";
     if (psVersionText) psVersionText.textContent = "PS: " + psVersion;
-    appendLog("宿主就绪：Photoshop " + psVersion + "。", "muted");
+    var imsBoot = probeAdobeImsAuth();
+    if (imsBoot.signedIn === false) {
+      appendLog("宿主就绪：Photoshop " + psVersion + "，警告：检测到 Adobe 账号未登录（" + imsBoot.detail + "），请先登录 Creative Cloud！", "error");
+    } else {
+      appendLog("宿主就绪：Photoshop " + psVersion + "。", "muted");
+    }
     writeHeartbeatFile();
     connectWebSocket();
   }).catch(function (err) {

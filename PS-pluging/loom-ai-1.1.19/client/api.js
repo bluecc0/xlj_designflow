@@ -49,6 +49,39 @@
     return headers;
   }
 
+  function makeUserError(message, code, status) {
+    var err = new Error(message);
+    if (code) err.code = code;
+    if (typeof status !== "undefined") err.status = status;
+    err.userFacing = true;
+    return err;
+  }
+
+  function createApiError(response, fallbackMessage) {
+    var status = response ? Number(response.status || 0) : 0;
+    var payload = response && response.json;
+    var code = u.extractApiCode(payload);
+    var detail = u.formatApiDetails(payload, status, response && response.text);
+    try { console.error("[Loom AI API Error]", detail); } catch (_e) {}
+
+    if (status === 401 || status === 403 || status === 503 || code === "PS_EXPAND_DISABLED" || code === "UNAUTHORIZED") {
+      return makeUserError("扩图服务暂不可用，请联系管理员处理。", code || "SERVICE_UNAVAILABLE", status);
+    }
+    if (status === 409 || code === "CLIENT_TASK_ACTIVE") {
+      return makeUserError("当前已有扩图任务进行中，请稍候。", "CLIENT_TASK_ACTIVE", status);
+    }
+    if (status === 429 || code === "QUEUE_FULL") {
+      return makeUserError("当前排队人数较多，请稍后再试。", "QUEUE_FULL", status);
+    }
+    if (status === 413) {
+      return makeUserError("原图文件过大，请缩小后重试。", "INVALID_EXPAND_SPEC", status);
+    }
+    if (status === 400 || code === "INVALID_EXPAND_SPEC") {
+      return makeUserError("扩图参数不符合要求，请调整范围后重试。", "INVALID_EXPAND_SPEC", status);
+    }
+    return makeUserError(fallbackMessage || "扩图服务异常，请稍后重试。", code || "SERVER_ERROR", status);
+  }
+
   // ─── 底层 HTTP 传输 ──────────────────────────────────
 
   function requestRawNative(options, redirectCount) {
@@ -114,9 +147,12 @@
         });
       });
 
-      req.on("error", reject);
+      req.on("error", function (netErr) {
+        try { console.error("[Loom AI Network Error]", netErr); } catch (_e) {}
+        reject(makeUserError("无法连接扩图服务，请检查网络或联系管理员。", "NETWORK_ERROR"));
+      });
       req.setTimeout(options.timeoutMs || 30000, function () {
-        req.destroy(new Error("网络请求超时。"));
+        req.destroy(makeUserError("网络请求超时，请稍后重试。", "NETWORK_TIMEOUT"));
       });
 
       if (body) {
@@ -155,7 +191,8 @@
       0
     ).then(function (response) {
       if (response.status < 200 || response.status >= 300) {
-        throw new Error("下载变体图片失败，HTTP " + response.status);
+        try { console.error("[Loom AI Download Error] HTTP " + response.status + " " + targetUrl); } catch (_e) {}
+        throw makeUserError("下载扩展结果失败，请稍后重试。", "DOWNLOAD_FAILED", response.status);
       }
       var dir = path.dirname(destinationPath);
       if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
@@ -245,12 +282,12 @@
   function submitExpandTask(params) {
     var imagePath = params && params.imagePath;
     if (!imagePath || !fs.existsSync(imagePath)) {
-      return Promise.reject(new Error("原图临时文件不存在，无法提交扩图任务。"));
+      return Promise.reject(makeUserError("未找到待扩展的原图，请重新发起扩展。", "LOCAL_SOURCE_MISSING"));
     }
 
     var fileBytes = u.getFileSize(imagePath);
     if (fileBytes > CONFIG.maxUploadBytes) {
-      return Promise.reject(new Error("原图大小超过限制：" + u.formatBytes(fileBytes) + " / " + u.formatBytes(CONFIG.maxUploadBytes)));
+      return Promise.reject(makeUserError("原图文件过大，请缩小后重试。", "FILE_TOO_LARGE"));
     }
 
     var spec = {
@@ -290,7 +327,7 @@
       timeoutMs: 60000
     }).then(function (response) {
       if (!response.ok || !response.json) {
-        throw new Error(u.formatApiDetails(response.json, response.status, response.text));
+        throw createApiError(response, "提交扩图任务失败，请稍后重试。");
       }
       return response.json;
     });
@@ -305,7 +342,7 @@
       timeoutMs: 15000
     }).then(function (response) {
       if (!response.ok || !response.json) {
-        throw new Error(u.formatApiDetails(response.json, response.status, response.text));
+        throw createApiError(response, "查询扩图进度失败，请稍后重试。");
       }
       return response.json;
     });
