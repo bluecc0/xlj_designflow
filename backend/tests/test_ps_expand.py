@@ -747,5 +747,140 @@ class TestPsExpand(unittest.TestCase):
             job_store._DB_PATH = orig_store_db
 
 
+    def test_cross_db_stats_sync_retry_backfill_idempotency_and_overview_filtering(self) -> None:
+        """验收测试：8035 独立库 -> 8000 主库同步、断线补传、历史回填、幂等去重、重启持久、业务/探测/测试分离及时间筛选。"""
+        import httpx
+        from backend import job_store
+
+        orig_store_db = job_store._DB_PATH
+        orig_sync_url = settings.ps_expand_stats_sync_url
+        orig_sync_secret = settings.ps_expand_stats_sync_secret
+        main_db = Path(self._tmpdir.name) / "main_8000.db"
+        expand_db = Path(self._tmpdir.name) / "expand_8035.db"
+        try:
+            # 8035 与 8000 使用完全独立的 SQLite 数据库
+            ps_expand.DB_PATH = expand_db
+            job_store._DB_PATH = main_db
+            ps_expand.init_ps_expand_tables()
+            job_store.init_db()
+
+            now = time.time()
+            old_ts = now - 10 * 86400
+            old_iso = time.strftime("%Y-%m-%dT%H:%M:%S+08:00", time.localtime(old_ts))
+            now_iso = ps_expand._now_iso()
+
+            seed_rows = [
+                ("exp_biz_ok_1", "succeeded", "design-mac:alice", "req-1", 12000, None, None, now_iso, now),
+                ("exp_biz_fail_2", "failed", "design-win:bob", "req-2", 0, "PS_AUTH_EXPIRED", "订阅机 Adobe 账号掉登录（IMS=empty）", now_iso, now),
+                ("exp_biz_old_3", "succeeded", "design-mac:alice", "req-3", 18000, None, None, old_iso, old_ts),
+                ("exp_probe_4", "succeeded", "hourly-probe:monitor", "probe-1", 8000, None, None, now_iso, now),
+                ("exp_test_5", "timeout", "mac-dev:smoke-test", "test-1", 0, "PS_EXEC_TIMEOUT", "test timeout", now_iso, now),
+            ]
+            with ps_expand._get_conn() as conn:
+                for tid, st, cid, req_id, dur, ecode, emsg, c_iso, u_ts in seed_rows:
+                    conn.execute(
+                        """
+                        INSERT INTO expand_tasks (
+                            task_id, status, stage, client_id, client_request_id, worker_id,
+                            input_filename, spec_json, outputs_json, requested_variants,
+                            variants_complete, duration_ms, error_code, error_message,
+                            created_at, finished_at, updated_ts
+                        ) VALUES (?, ?, 'done', ?, ?, 'win-ps-01', 'input.png', ?, '[{"variant_index":0}]', 3, 1, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            tid, st, cid, req_id,
+                            json.dumps({"source_width": 800, "source_height": 800, "target_width": 1200, "target_height": 800}),
+                            dur, ecode, emsg, c_iso, c_iso, u_ts,
+                        ),
+                    )
+                conn.commit()
+
+            settings.ps_expand_stats_sync_url = "http://main-8000.local"
+            settings.ps_expand_stats_sync_secret = "sync-secret-123"
+
+            # 1) 模拟 8000 断线：同步失败不抛异常、不影响业务、保留待补传
+            def _failing_handler(request: httpx.Request) -> httpx.Response:
+                return httpx.Response(503, text="main server down")
+
+            fail_res = asyncio.run(
+                ps_expand.sync_pending_expand_stats(http_transport=httpx.MockTransport(_failing_handler))
+            )
+            self.assertEqual(fail_res["synced"], 0)
+            self.assertEqual(fail_res["failed"], 5)
+            self.assertEqual(fail_res["remaining"], 5)
+
+            # 2) 8000 恢复后自动断线补传 + 历史回填
+            def _live_main_handler(request: httpx.Request) -> httpx.Response:
+                r = self.client.post(
+                    request.url.path,
+                    content=request.content,
+                    headers={
+                        "Content-Type": "application/json",
+                        "X-Expand-Sync-Token": request.headers.get("X-Expand-Sync-Token", ""),
+                    },
+                )
+                return httpx.Response(r.status_code, content=r.content, headers={"content-type": "application/json"})
+
+            ok_res = asyncio.run(
+                ps_expand.sync_pending_expand_stats(http_transport=httpx.MockTransport(_live_main_handler))
+            )
+            self.assertEqual(ok_res["synced"], 5)
+            self.assertEqual(ok_res["remaining"], 0)
+
+            # 3) 强制重复回填（幂等去重）：主库不重复计数、operation_logs 不重复写入
+            dup_res = asyncio.run(
+                ps_expand.sync_pending_expand_stats(
+                    force_backfill=True,
+                    http_transport=httpx.MockTransport(_live_main_handler),
+                )
+            )
+            self.assertEqual(dup_res["synced"], 5)
+            with job_store._connect() as conn:
+                rec_cnt = conn.execute("SELECT COUNT(*) AS c FROM ps_expand_stats_records").fetchone()["c"]
+                op_cnt = conn.execute("SELECT COUNT(*) AS c FROM operation_logs WHERE action = 'ps_expand'").fetchone()["c"]
+            self.assertEqual(rec_cnt, 5)
+            self.assertEqual(op_cnt, 3)
+
+            # 4) 模拟主服务重启（重新执行 init_db）后不丢记录
+            job_store.init_db()
+
+            # 5) 校验 24h 时间筛选：只含今天的 2 条业务任务（1 成功 1 失败），不含 10 天前记录、不含探测/测试
+            ov_24h = job_store.load_admin_overview(hours=24)
+            self.assertEqual(ov_24h["summary"]["total"], 2)
+            self.assertEqual(ov_24h["summary"]["done"], 1)
+            self.assertEqual(ov_24h["summary"]["failed"], 1)
+            self.assertEqual(ov_24h["ps_expand"]["total"], 2)
+            self.assertEqual(ov_24h["ps_expand"]["succeeded"], 1)
+            self.assertEqual(ov_24h["ps_expand"]["failed"], 1)
+            self.assertEqual(ov_24h["ps_expand"]["timeout"], 0)
+            self.assertEqual(ov_24h["ps_expand"]["success_rate"], 50.0)
+            self.assertEqual(ov_24h["ps_expand"]["avg_duration_ms"], 12000)
+            self.assertEqual(ov_24h["ps_expand"]["probe"]["total"], 1)
+            self.assertEqual(ov_24h["ps_expand"]["probe"]["succeeded"], 1)
+            self.assertEqual(ov_24h["ps_expand"]["test"]["total"], 1)
+            self.assertEqual(ov_24h["ps_expand"]["test"]["timeout"], 1)
+            self.assertEqual(len(ov_24h["ps_expand"]["recent_failures"]), 1)
+            f0 = ov_24h["ps_expand"]["recent_failures"][0]
+            self.assertEqual(f0["task_id"], "exp_biz_fail_2")
+            self.assertEqual(f0["error_code"], "PS_AUTH_EXPIRED")
+            self.assertIn("Adobe 账号掉登录", f0["error_message"])
+            bk_map = {item["type"]: item["total"] for item in ov_24h["breakdown"]}
+            self.assertEqual(bk_map["ps_expand"], 2)
+
+            # 6) 校验「所有时间」(hours=0)：包含 10 天前的第 3 条业务记录，平均耗时 (12000+18000)/2 = 15000
+            ov_all = job_store.load_admin_overview(hours=0)
+            self.assertEqual(ov_all["summary"]["total"], 3)
+            self.assertEqual(ov_all["ps_expand"]["total"], 3)
+            self.assertEqual(ov_all["ps_expand"]["succeeded"], 2)
+            self.assertEqual(ov_all["ps_expand"]["avg_duration_ms"], 15000)
+            by_client = {c["client_id"]: c for c in ov_all["ps_expand"]["by_client"]}
+            self.assertEqual(by_client["design-mac:alice"]["total"], 2)
+            self.assertEqual(by_client["design-win:bob"]["failed"], 1)
+        finally:
+            job_store._DB_PATH = orig_store_db
+            settings.ps_expand_stats_sync_url = orig_sync_url
+            settings.ps_expand_stats_sync_secret = orig_sync_secret
+
+
 if __name__ == "__main__":
     unittest.main()

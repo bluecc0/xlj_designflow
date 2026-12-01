@@ -5,6 +5,7 @@ const ADMIN_ACTIONS = {
   compose: ['模板合成', '#4f5ee8'],
   special_compose: ['特殊品合成', '#4f5ee8'],
   ai_image: ['AI 生图', '#db7b20'],
+  ps_expand: ['Loom AI 扩图', '#0d9488'],
   agent_chat: ['Agent 对话', '#2878d0'],
   inspiration_publish: ['发布灵感', '#0f8b78'],
   inspiration_unpublish: ['下架灵感', '#d64545'],
@@ -42,11 +43,99 @@ function AdminAgentUsage({ usage }) {
   );
 }
 
+function AdminPsExpandUsage({ data, hours }) {
+  if (!data) return null;
+  var formatDuration = function(ms) {
+    var v = Number(ms || 0);
+    if (!v || v <= 0) return '-';
+    return (v / 1000).toFixed(1) + 's';
+  };
+  var formatRate = function(rate) {
+    return rate == null ? '-' : (rate + '%');
+  };
+  var items = [
+    ['总次数', data.total || 0],
+    ['成功率', formatRate(data.success_rate)],
+    ['失败 / 超时', (data.failed || 0) + ' / ' + (data.timeout || 0)],
+    ['平均耗时', formatDuration(data.avg_duration_ms)],
+  ];
+  var probe = data.probe || {};
+  var testStats = data.test || {};
+  var clients = data.by_client || [];
+  var failures = data.recent_failures || [];
+  return (
+    <section className="df-admin-card df-admin-section">
+      <div className="df-admin-cardhead">
+        <span className="df-admin-cardtitle">Loom AI 扩图</span>
+        <span className="df-admin-cardmeta">{adminRangeLabel(hours)} · 用户扩图已计入业务任务总量；探测与测试单独统计</span>
+      </div>
+      <div className="df-admin-agentstats">
+        {items.map(function(item) {
+          return <div className="df-admin-detailcard" key={item[0]}><span>{item[0]}</span><strong>{item[1]}</strong></div>;
+        })}
+      </div>
+      <div className="df-admin-expandsub">
+        <span>每小时探测（不计入业务）：<strong>{probe.total || 0}</strong> 次 · 成功 {probe.succeeded || 0} · 失败/超时 {(probe.failed || 0) + '/' + (probe.timeout || 0)} · 成功率 {formatRate(probe.success_rate)}</span>
+        <span>测试任务（不计入业务）：<strong>{testStats.total || 0}</strong> 次 · 成功 {testStats.succeeded || 0} · 失败/超时 {(testStats.failed || 0) + '/' + (testStats.timeout || 0)}</span>
+      </div>
+      {clients.length ? (
+        <div className="df-admin-tablewrap" style={{ borderTop: '1px solid #eff0ec' }}>
+          <table className="df-admin-table">
+            <thead>
+              <tr><th>人员 / 设备</th><th>总次数</th><th>成功</th><th>失败 / 超时</th><th>成功率</th><th>平均耗时</th><th>最近使用</th></tr>
+            </thead>
+            <tbody>
+              {clients.map(function(row) {
+                return (
+                  <tr key={row.client_id}>
+                    <td className="df-admin-nowrap">{row.client_id}</td>
+                    <td className="df-admin-breakvalue">{row.total || 0}</td>
+                    <td>{row.succeeded || 0}</td>
+                    <td>{(row.failed || 0) + ' / ' + (row.timeout || 0)}</td>
+                    <td>{formatRate(row.success_rate)}</td>
+                    <td>{formatDuration(row.avg_duration_ms)}</td>
+                    <td className="df-admin-faint">{row.last_used_at ? adminFormatTime(row.last_used_at) : '-'}</td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      ) : (
+        <div className="df-admin-expandempty">当前周期暂无用户扩图记录</div>
+      )}
+      {failures.length ? (
+        <div className="df-admin-tablewrap" style={{ borderTop: '1px solid #eff0ec' }}>
+          <table className="df-admin-table">
+            <thead>
+              <tr><th>失败任务 ID</th><th>人员 / 设备</th><th>错误码</th><th>失败原因（内部排查）</th><th>时间</th></tr>
+            </thead>
+            <tbody>
+              {failures.slice(0, 6).map(function(f) {
+                return (
+                  <tr key={f.task_id}>
+                    <td className="df-admin-mono">{f.task_id}</td>
+                    <td className="df-admin-nowrap">{f.client_id}</td>
+                    <td className="df-admin-mono">{f.error_code || (f.status === 'timeout' ? 'TIMEOUT' : 'FAILED')}</td>
+                    <td className="df-admin-ellipsis df-admin-muted" title={f.error_message}>{f.error_message}</td>
+                    <td className="df-admin-faint">{f.created_at ? adminFormatTime(f.created_at) : '-'}</td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      ) : null}
+    </section>
+  );
+}
+
 const ADMIN_TASK_TYPES = {
   ai_image: 'AI 生图',
   agent_image: '旧版 Agent 生图',
   compose: '模板合成',
   special: '特殊品',
+  ps_expand: 'Loom AI 扩图',
 };
 
 const ADMIN_PROVIDERS = {
@@ -240,14 +329,19 @@ const ADMIN_CSS = `
   .df-admin-bar.is-agent { background: #5f6fe8; }
   .df-admin-bar.is-compose { background: #55bc91; }
   .df-admin-bar.is-special { background: #e7ad42; }
+  .df-admin-bar.is-expand { background: #0d9488; }
   .df-admin-barlabel { color: var(--admin-faint); text-align: center; font-size: 11px; white-space: nowrap; }
-  .df-admin-legend { display: inline-flex; align-items: center; gap: 9px; }
+  .df-admin-legend { display: inline-flex; align-items: center; gap: 9px; flex-wrap: wrap; }
   .df-admin-legend span { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
   .df-admin-legend i { width: 5px; height: 5px; border-radius: 50%; background: #2563eb; }
   .df-admin-legend .is-ai i { background: #2563eb; }
   .df-admin-legend .is-agent i { background: #5f6fe8; }
   .df-admin-legend .is-compose i { background: #55bc91; }
   .df-admin-legend .is-special i { background: #e7ad42; }
+  .df-admin-legend .is-expand i { background: #0d9488; }
+  .df-admin-expandsub { display: flex; flex-wrap: wrap; gap: 8px 18px; padding: 0 16px 12px; font-size: 11px; color: var(--admin-muted); font-variant-numeric: tabular-nums; }
+  .df-admin-expandsub strong { color: var(--admin-ink); font-weight: 640; }
+  .df-admin-expandempty { padding: 12px 16px 16px; border-top: 1px solid #eff0ec; font-size: 11px; color: var(--admin-faint); }
   .df-admin-breakdown { padding: 7px 16px 13px; }
   .df-admin-breakrow { padding: 11px 0; border-bottom: 1px solid #eff0ec; }
   .df-admin-breakrow:last-child { border-bottom: 0; }
@@ -543,13 +637,15 @@ function AdminTrendChart({ series, hours }) {
         var agentHeight = Math.max(item.agent_image ? 3 : 0, Math.round((item.agent_image || 0) * 142 / max));
         var composeHeight = Math.max(item.compose ? 3 : 0, Math.round((item.compose || 0) * 142 / max));
         var specialHeight = Math.max(item.special ? 3 : 0, Math.round((item.special || 0) * 142 / max));
+        var expandHeight = Math.max(item.ps_expand ? 3 : 0, Math.round((item.ps_expand || 0) * 142 / max));
         var d = new Date(item.timestamp * 1000);
         var label = hours !== 0 && hours <= 48
           ? String(d.getHours()).padStart(2, '0') + ':00'
           : (d.getMonth() + 1) + '/' + d.getDate();
         return (
-          <div className="df-admin-baritem" key={index} title={'共 ' + item.total + ' · AI 生图 ' + item.ai_image + ' · 旧版 Agent ' + item.agent_image + ' · 模板合成 ' + item.compose + ' · 特殊品 ' + item.special}>
+          <div className="df-admin-baritem" key={index} title={'共 ' + item.total + ' · AI 生图 ' + item.ai_image + ' · 旧版 Agent ' + item.agent_image + ' · 模板合成 ' + item.compose + ' · 特殊品 ' + item.special + ' · Loom AI 扩图 ' + (item.ps_expand || 0)}>
             <div className="df-admin-bartrack">
+              <span className="df-admin-bar is-expand" style={{ height: expandHeight }} />
               <span className="df-admin-bar is-special" style={{ height: specialHeight }} />
               <span className="df-admin-bar is-compose" style={{ height: composeHeight }} />
               <span className="df-admin-bar is-agent" style={{ height: agentHeight }} />
@@ -1442,7 +1538,7 @@ function AdminPage({ user, onBack }) {
             <div className="df-admin-cardhead">
               <span className="df-admin-cardtitle">使用趋势</span>
               <span className="df-admin-cardmeta df-admin-legend">
-                <span className="is-ai"><i />AI 生图</span><span className="is-agent"><i />旧版 Agent</span><span className="is-compose"><i />模板合成</span><span className="is-special"><i />特殊品</span>
+                <span className="is-ai"><i />AI 生图</span><span className="is-agent"><i />旧版 Agent</span><span className="is-compose"><i />模板合成</span><span className="is-special"><i />特殊品</span><span className="is-expand"><i />Loom AI 扩图</span>
               </span>
             </div>
             <AdminTrendChart series={overview.series} hours={overview.range_hours} />
@@ -1454,7 +1550,7 @@ function AdminPage({ user, onBack }) {
             </div>
             <div className="df-admin-breakdown">
               {(overview.breakdown || []).map(function(item) {
-                var barColor = item.type === 'agent_image' ? '#5f6fe8' : (item.type === 'compose' ? '#55bc91' : (item.type === 'special' ? '#e7ad42' : '#2563eb'));
+                var barColor = item.type === 'ps_expand' ? '#0d9488' : (item.type === 'agent_image' ? '#5f6fe8' : (item.type === 'compose' ? '#55bc91' : (item.type === 'special' ? '#e7ad42' : '#2563eb')));
                 return (
                   <div className="df-admin-breakrow" key={item.type}>
                     <div className="df-admin-breaktop">
@@ -1469,6 +1565,7 @@ function AdminPage({ user, onBack }) {
           </section>
         </div>
         <AdminAgentUsage usage={overview.agent} />
+        <AdminPsExpandUsage data={overview.ps_expand} hours={overview.range_hours} />
         <div className="df-admin-overviewtriple">
           <AdminUserRanking items={overview.user_ranking} hours={overview.range_hours} />
           <section className="df-admin-card">

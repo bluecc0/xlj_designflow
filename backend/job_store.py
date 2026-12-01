@@ -12,6 +12,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import secrets
 import sqlite3
 import threading
@@ -604,6 +605,39 @@ def init_db() -> None:
                 price_4k = COALESCE(price_4k, ROUND(COALESCE(unit_price, 0.04) * COALESCE(resolution_4k_mult, 2.0), 6))
             WHERE category = 'image' AND (price_1k IS NULL OR price_1_5k IS NULL OR price_2k IS NULL OR price_4k IS NULL)
             """
+        )
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS ps_expand_stats_records (
+                task_id            TEXT PRIMARY KEY,
+                status             TEXT NOT NULL,
+                record_kind        TEXT NOT NULL DEFAULT 'business',
+                client_id          TEXT NOT NULL DEFAULT '',
+                client_request_id  TEXT NOT NULL DEFAULT '',
+                worker_id          TEXT NOT NULL DEFAULT '',
+                source_width       INTEGER NOT NULL DEFAULT 0,
+                source_height      INTEGER NOT NULL DEFAULT 0,
+                target_width       INTEGER NOT NULL DEFAULT 0,
+                target_height      INTEGER NOT NULL DEFAULT 0,
+                requested_variants INTEGER NOT NULL DEFAULT 3,
+                outputs_count      INTEGER NOT NULL DEFAULT 0,
+                variants_complete  INTEGER NOT NULL DEFAULT 1,
+                variant_warning    TEXT NOT NULL DEFAULT '',
+                duration_ms        INTEGER NOT NULL DEFAULT 0,
+                error_code         TEXT NOT NULL DEFAULT '',
+                error_message      TEXT NOT NULL DEFAULT '',
+                created_at         TEXT NOT NULL DEFAULT '',
+                created_ts         REAL NOT NULL,
+                finished_at        TEXT NOT NULL DEFAULT '',
+                finished_ts        REAL NOT NULL DEFAULT 0,
+                updated_ts         REAL NOT NULL,
+                synced_at          REAL NOT NULL
+            )
+        """)
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_ps_expand_stats_kind_created ON ps_expand_stats_records(record_kind, created_ts)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_ps_expand_stats_status_created ON ps_expand_stats_records(status, created_ts)"
         )
         _seed_default_model_pricing(conn)
         _backfill_ai_image_costs(conn)
@@ -2321,6 +2355,400 @@ def count_operation_logs(
     return int(row["c"]) if row else 0
 
 
+_PS_EXPAND_PROBE_RE = re.compile(
+    r"(?:^|[:_\-./\s])(probe|hourly|health|healthcheck|canary|heartbeat|watchdog|monitor)(?:$|[:_\-./\s0-9])|探测|巡检",
+    re.IGNORECASE,
+)
+_PS_EXPAND_TEST_RE = re.compile(
+    r"(?:^|[:_\-./\s])(test|tests|testing|smoke|selftest|self\-test|debug|devtest|localtest|local\-test|qa|bench|verify)(?:$|[:_\-./\s0-9])|测试|验证",
+    re.IGNORECASE,
+)
+_PS_EXPAND_TERMINAL_STATUSES = {"succeeded", "failed", "timeout", "cancelled"}
+
+
+def _parse_iso_ts(raw_iso: str, fallback: float) -> float:
+    text = str(raw_iso or "").strip()
+    if not text:
+        return fallback
+    try:
+        return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+    except Exception:
+        return fallback
+
+
+def classify_ps_expand_record_kind(
+    client_id: str = "",
+    client_request_id: str = "",
+    spec: Optional[dict] = None,
+    explicit_kind: str = "",
+) -> str:
+    """将扩图任务归类为 business（真实用户业务）/ probe（每小时探测）/ test（测试任务）。"""
+    kind = str(explicit_kind or "").strip().lower()
+    if kind in {"business", "probe", "test"}:
+        return kind
+
+    spec_dict = spec if isinstance(spec, dict) else {}
+    spec_kind = str(spec_dict.get("task_kind") or spec_dict.get("record_kind") or "").strip().lower()
+    if spec_kind in {"business", "probe", "test"}:
+        return spec_kind
+    if spec_dict.get("is_probe"):
+        return "probe"
+    if spec_dict.get("is_test"):
+        return "test"
+
+    cid = str(client_id or "").strip()
+    req_id = str(client_request_id or "").strip()
+    combined = f"{cid} {req_id}".strip()
+
+    if combined and _PS_EXPAND_PROBE_RE.search(combined):
+        return "probe"
+    if combined and _PS_EXPAND_TEST_RE.search(combined):
+        return "test"
+
+    # 若 client_id 形式为 host:username，检查 username 是否属于测试账号
+    if cid:
+        test_uids = _test_user_ids_set()
+        test_usernames = {
+            str(u.get("username") or "").strip().lower()
+            for u in settings.allowed_login_users
+            if u.get("is_test") and str(u.get("username") or "").strip()
+        }
+        parts = [p.strip().lower() for p in cid.split(":") if p.strip()]
+        if any(p in test_uids or p in test_usernames for p in parts):
+            return "test"
+
+    return "business"
+
+
+def _normalize_ps_expand_stat_record(raw: dict, now_ts: Optional[float] = None) -> Optional[dict]:
+    if not isinstance(raw, dict):
+        return None
+    task_id = str(raw.get("task_id") or "").strip()
+    status = str(raw.get("status") or "").strip().lower()
+    if not task_id or status not in _PS_EXPAND_TERMINAL_STATUSES:
+        return None
+
+    now = float(now_ts if now_ts is not None else time.time())
+    client_id = str(raw.get("client_id") or "").strip()[:128]
+    client_request_id = str(raw.get("client_request_id") or "").strip()[:128]
+    worker_id = str(raw.get("worker_id") or "").strip()[:64]
+    spec = raw.get("spec") if isinstance(raw.get("spec"), dict) else None
+    record_kind = classify_ps_expand_record_kind(
+        client_id=client_id,
+        client_request_id=client_request_id,
+        spec=spec,
+        explicit_kind=str(raw.get("record_kind") or ""),
+    )
+
+    created_at = str(raw.get("created_at") or "").strip()
+    finished_at = str(raw.get("finished_at") or "").strip()
+    updated_ts = float(raw.get("updated_ts") or 0) or now
+    created_ts = float(raw.get("created_ts") or 0) or _parse_iso_ts(created_at, updated_ts)
+    finished_ts = float(raw.get("finished_ts") or 0) or (_parse_iso_ts(finished_at, updated_ts) if finished_at else updated_ts)
+
+    return {
+        "task_id": task_id,
+        "status": status,
+        "record_kind": record_kind,
+        "client_id": client_id,
+        "client_request_id": client_request_id,
+        "worker_id": worker_id,
+        "source_width": int(raw.get("source_width") or 0),
+        "source_height": int(raw.get("source_height") or 0),
+        "target_width": int(raw.get("target_width") or 0),
+        "target_height": int(raw.get("target_height") or 0),
+        "requested_variants": max(1, int(raw.get("requested_variants") or 3)),
+        "outputs_count": max(0, int(raw.get("outputs_count") or 0)),
+        "variants_complete": 1 if raw.get("variants_complete", True) else 0,
+        "variant_warning": str(raw.get("variant_warning") or "")[:500],
+        "duration_ms": max(0, int(raw.get("duration_ms") or 0)),
+        "error_code": str(raw.get("error_code") or "")[:128],
+        "error_message": str(raw.get("error_message") or "")[:2000],
+        "created_at": created_at,
+        "created_ts": created_ts,
+        "finished_at": finished_at,
+        "finished_ts": finished_ts,
+        "updated_ts": updated_ts,
+        "synced_at": now,
+    }
+
+
+def upsert_ps_expand_stats_records(records: list[dict]) -> dict:
+    """幂等写入（按 task_id 去重）来自 8035 或本机 PS 扩图服务的统计记录，持久化到主库。"""
+    now = time.time()
+    normalized = []
+    for raw in records or []:
+        rec = _normalize_ps_expand_stat_record(raw, now_ts=now)
+        if rec is not None:
+            normalized.append(rec)
+    if not normalized:
+        return {"accepted_ids": [], "inserted": 0, "updated": 0}
+
+    accepted_ids: list[str] = []
+    inserted = 0
+    updated = 0
+    with _lock, _connect() as conn:
+        has_op_logs = bool(
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='operation_logs'"
+            ).fetchone()
+        )
+        for rec in normalized:
+            existing = conn.execute(
+                "SELECT 1 FROM ps_expand_stats_records WHERE task_id = ?",
+                (rec["task_id"],),
+            ).fetchone()
+            conn.execute(
+                """
+                INSERT INTO ps_expand_stats_records (
+                    task_id, status, record_kind, client_id, client_request_id, worker_id,
+                    source_width, source_height, target_width, target_height,
+                    requested_variants, outputs_count, variants_complete, variant_warning,
+                    duration_ms, error_code, error_message,
+                    created_at, created_ts, finished_at, finished_ts, updated_ts, synced_at
+                ) VALUES (
+                    :task_id, :status, :record_kind, :client_id, :client_request_id, :worker_id,
+                    :source_width, :source_height, :target_width, :target_height,
+                    :requested_variants, :outputs_count, :variants_complete, :variant_warning,
+                    :duration_ms, :error_code, :error_message,
+                    :created_at, :created_ts, :finished_at, :finished_ts, :updated_ts, :synced_at
+                )
+                ON CONFLICT(task_id) DO UPDATE SET
+                    status = excluded.status,
+                    record_kind = excluded.record_kind,
+                    client_id = excluded.client_id,
+                    client_request_id = excluded.client_request_id,
+                    worker_id = excluded.worker_id,
+                    source_width = excluded.source_width,
+                    source_height = excluded.source_height,
+                    target_width = excluded.target_width,
+                    target_height = excluded.target_height,
+                    requested_variants = excluded.requested_variants,
+                    outputs_count = excluded.outputs_count,
+                    variants_complete = excluded.variants_complete,
+                    variant_warning = excluded.variant_warning,
+                    duration_ms = excluded.duration_ms,
+                    error_code = excluded.error_code,
+                    error_message = excluded.error_message,
+                    created_at = excluded.created_at,
+                    created_ts = excluded.created_ts,
+                    finished_at = excluded.finished_at,
+                    finished_ts = excluded.finished_ts,
+                    updated_ts = excluded.updated_ts,
+                    synced_at = excluded.synced_at
+                """,
+                rec,
+            )
+            accepted_ids.append(rec["task_id"])
+            if existing:
+                updated += 1
+            else:
+                inserted += 1
+                if has_op_logs and rec["record_kind"] == "business":
+                    size_part = (
+                        f"{rec['source_width']}x{rec['source_height']}->{rec['target_width']}x{rec['target_height']}"
+                        if rec["source_width"] and rec["target_width"]
+                        else "unknown"
+                    )
+                    dur_part = f" duration={rec['duration_ms']}ms" if rec["duration_ms"] else ""
+                    err_part = f" error={rec['error_code']}" if rec["error_code"] else ""
+                    detail = (
+                        f"task={rec['task_id']} status={rec['status']} size={size_part} "
+                        f"variants={rec['outputs_count']}/{rec['requested_variants']}{dur_part}{err_part}"
+                    )
+                    payload = json.dumps(
+                        {
+                            "task_id": rec["task_id"],
+                            "status": rec["status"],
+                            "record_kind": rec["record_kind"],
+                            "client_id": rec["client_id"],
+                            "source_width": rec["source_width"],
+                            "source_height": rec["source_height"],
+                            "target_width": rec["target_width"],
+                            "target_height": rec["target_height"],
+                            "outputs_count": rec["outputs_count"],
+                            "requested_variants": rec["requested_variants"],
+                            "duration_ms": rec["duration_ms"],
+                            "error_code": rec["error_code"] or None,
+                            "error_message": rec["error_message"] or None,
+                        },
+                        ensure_ascii=False,
+                    )
+                    already_logged = conn.execute(
+                        "SELECT 1 FROM operation_logs WHERE action = 'ps_expand' AND detail LIKE ? LIMIT 1",
+                        (f"task={rec['task_id']} %",),
+                    ).fetchone()
+                    if not already_logged:
+                        cid = rec["client_id"]
+                        conn.execute(
+                            "INSERT INTO operation_logs (user_id, username, action, detail, payload, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                            (
+                                f"ps:{cid}" if cid else "ps:plugin",
+                                cid or "ps-plugin",
+                                "ps_expand",
+                                detail,
+                                payload,
+                                rec["created_ts"],
+                            ),
+                        )
+        conn.commit()
+    return {"accepted_ids": accepted_ids, "inserted": inserted, "updated": updated}
+
+
+def _load_merged_ps_expand_records(conn: sqlite3.Connection) -> list[dict]:
+    """读取主库 ps_expand_stats_records，并自动合并同库中尚未同步的本地 expand_tasks 终态记录（按 task_id 去重）。"""
+    by_id: dict[str, dict] = {}
+    has_stats_table = bool(
+        conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ps_expand_stats_records'"
+        ).fetchone()
+    )
+    if has_stats_table:
+        for row in conn.execute("SELECT * FROM ps_expand_stats_records").fetchall():
+            d = dict(row)
+            by_id[str(d["task_id"])] = d
+
+    has_local_expand = bool(
+        conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='expand_tasks'"
+        ).fetchone()
+    )
+    if has_local_expand:
+        for row in conn.execute(
+            "SELECT * FROM expand_tasks WHERE status IN ('succeeded', 'failed', 'timeout', 'cancelled')"
+        ).fetchall():
+            tid = str(row["task_id"])
+            if tid in by_id:
+                continue
+            spec = {}
+            try:
+                spec = json.loads(row["spec_json"] or "{}")
+            except Exception:
+                spec = {}
+            outputs = []
+            try:
+                outputs = json.loads(row["outputs_json"] or "[]")
+            except Exception:
+                outputs = []
+            updated_ts = float(row["updated_ts"] or time.time())
+            created_at = str(row["created_at"] or "")
+            finished_at = str(row["finished_at"] or "")
+            rec = _normalize_ps_expand_stat_record(
+                {
+                    "task_id": tid,
+                    "status": row["status"],
+                    "client_id": row["client_id"] or "",
+                    "client_request_id": row["client_request_id"] or "",
+                    "worker_id": row["worker_id"] or "",
+                    "spec": spec,
+                    "source_width": spec.get("source_width") or 0,
+                    "source_height": spec.get("source_height") or 0,
+                    "target_width": spec.get("target_width") or 0,
+                    "target_height": spec.get("target_height") or 0,
+                    "requested_variants": row["requested_variants"] or 3,
+                    "outputs_count": len(outputs),
+                    "variants_complete": bool(row["variants_complete"]) if row["variants_complete"] is not None else True,
+                    "variant_warning": row["variant_warning"] or "",
+                    "duration_ms": row["duration_ms"] or 0,
+                    "error_code": row["error_code"] or "",
+                    "error_message": row["error_message"] or "",
+                    "created_at": created_at,
+                    "created_ts": _parse_iso_ts(created_at, updated_ts),
+                    "finished_at": finished_at,
+                    "finished_ts": _parse_iso_ts(finished_at, updated_ts) if finished_at else updated_ts,
+                    "updated_ts": updated_ts,
+                },
+                now_ts=updated_ts,
+            )
+            if rec is not None:
+                by_id[tid] = rec
+    return list(by_id.values())
+
+
+def _summarize_ps_expand_records(
+    conn: sqlite3.Connection,
+    *,
+    since: Optional[float] = None,
+    all_records: Optional[list[dict]] = None,
+) -> dict:
+    """按时间窗口聚合 Loom AI 扩图数据：业务数据与探测/测试数据严格分离。"""
+    records = all_records if all_records is not None else _load_merged_ps_expand_records(conn)
+    if since is not None:
+        filtered = [r for r in records if float(r.get("created_ts") or 0) >= since]
+    else:
+        filtered = list(records)
+
+    def _agg_bucket(items: list[dict]) -> dict:
+        total = len(items)
+        succeeded = sum(1 for r in items if r["status"] == "succeeded")
+        failed = sum(1 for r in items if r["status"] == "failed")
+        timeout = sum(1 for r in items if r["status"] == "timeout")
+        cancelled = sum(1 for r in items if r["status"] == "cancelled")
+        terminal = succeeded + failed + timeout
+        durations = [int(r.get("duration_ms") or 0) for r in items if r["status"] == "succeeded" and int(r.get("duration_ms") or 0) > 0]
+        avg_ms = int(round(sum(durations) / len(durations))) if durations else 0
+        return {
+            "total": total,
+            "succeeded": succeeded,
+            "failed": failed,
+            "timeout": timeout,
+            "cancelled": cancelled,
+            "success_rate": round(succeeded * 100 / terminal, 1) if terminal else None,
+            "avg_duration_ms": avg_ms,
+        }
+
+    business_items = [r for r in filtered if r.get("record_kind") == "business"]
+    probe_items = [r for r in filtered if r.get("record_kind") == "probe"]
+    test_items = [r for r in filtered if r.get("record_kind") == "test"]
+
+    biz = _agg_bucket(business_items)
+
+    by_client_map: dict[str, list[dict]] = {}
+    for r in business_items:
+        cid = str(r.get("client_id") or "").strip() or "unknown"
+        by_client_map.setdefault(cid, []).append(r)
+
+    by_client = []
+    for cid, items in by_client_map.items():
+        agg = _agg_bucket(items)
+        last_ts = max((float(i.get("created_ts") or 0) for i in items), default=0.0)
+        by_client.append(
+            {
+                "client_id": cid,
+                "total": agg["total"],
+                "succeeded": agg["succeeded"],
+                "failed": agg["failed"],
+                "timeout": agg["timeout"],
+                "success_rate": agg["success_rate"],
+                "avg_duration_ms": agg["avg_duration_ms"],
+                "last_used_at": last_ts,
+            }
+        )
+    by_client.sort(key=lambda x: (-x["total"], -x["succeeded"], x["client_id"]))
+
+    recent_failures = [
+        {
+            "task_id": r["task_id"],
+            "client_id": str(r.get("client_id") or "").strip() or "unknown",
+            "status": r["status"],
+            "error_code": str(r.get("error_code") or ""),
+            "error_message": str(r.get("error_message") or "未记录失败原因"),
+            "created_at": float(r.get("created_ts") or 0),
+        }
+        for r in business_items
+        if r["status"] in ("failed", "timeout")
+    ]
+    recent_failures.sort(key=lambda x: x["created_at"], reverse=True)
+
+    return {
+        **biz,
+        "by_client": by_client[:50],
+        "recent_failures": recent_failures[:10],
+        "probe": _agg_bucket(probe_items),
+        "test": _agg_bucket(test_items),
+    }
+
+
 def load_admin_stats() -> dict:
     """聚合统计信息（合成任务 = 普通合成 + 特殊品合成，自动排除测试账号）"""
     test_uids = _test_user_ids_set()
@@ -2363,55 +2791,7 @@ def load_admin_stats() -> dict:
         active_sessions = _count("sessions")
         op_total = _count("operation_logs")
 
-        ps_expand_stats = {
-            "total": 0,
-            "succeeded": 0,
-            "failed": 0,
-            "timeout": 0,
-            "avg_duration_ms": 0,
-            "by_client": [],
-        }
-        has_expand = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='expand_tasks'"
-        ).fetchone()
-        if has_expand:
-            summary = conn.execute(
-                """
-                SELECT
-                    COUNT(*) AS total,
-                    SUM(CASE WHEN status = 'succeeded' THEN 1 ELSE 0 END) AS succeeded,
-                    SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed,
-                    SUM(CASE WHEN status = 'timeout' THEN 1 ELSE 0 END) AS timeout,
-                    AVG(CASE WHEN status = 'succeeded' AND duration_ms > 0 THEN duration_ms END) AS avg_ms
-                FROM expand_tasks
-                """
-            ).fetchone()
-            client_rows = conn.execute(
-                """
-                SELECT COALESCE(NULLIF(TRIM(client_id), ''), 'unknown') AS client_id,
-                       COUNT(*) AS total,
-                       SUM(CASE WHEN status = 'succeeded' THEN 1 ELSE 0 END) AS succeeded
-                FROM expand_tasks
-                GROUP BY COALESCE(NULLIF(TRIM(client_id), ''), 'unknown')
-                ORDER BY total DESC
-                LIMIT 20
-                """
-            ).fetchall()
-            ps_expand_stats = {
-                "total": int(summary["total"] or 0),
-                "succeeded": int(summary["succeeded"] or 0),
-                "failed": int(summary["failed"] or 0),
-                "timeout": int(summary["timeout"] or 0),
-                "avg_duration_ms": int(round(float(summary["avg_ms"] or 0))),
-                "by_client": [
-                    {
-                        "client_id": r["client_id"],
-                        "total": int(r["total"] or 0),
-                        "succeeded": int(r["succeeded"] or 0),
-                    }
-                    for r in client_rows
-                ],
-            }
+        ps_expand_stats = _summarize_ps_expand_records(conn, since=None)
     return {
         "users": user_count,
         "jobs": {
@@ -2704,6 +3084,29 @@ def load_admin_overview(hours: int = 24) -> dict:
 
     with _connect() as conn:
         rows = [dict(row) for row in _admin_task_rows(conn)]
+        expand_records = _load_merged_ps_expand_records(conn)
+        # 仅将真实用户业务扩图纳入运营总览业务任务总数；探测/测试任务单独统计
+        for rec in expand_records:
+            if rec.get("record_kind") != "business":
+                continue
+            raw_st = str(rec.get("status") or "")
+            mapped_st = "done" if raw_st == "succeeded" else ("cancelled" if raw_st == "cancelled" else "failed")
+            err_code = str(rec.get("error_code") or "").strip()
+            err_msg = str(rec.get("error_message") or "").strip()
+            err_full = f"[{err_code}] {err_msg}".strip() if err_code else err_msg
+            rows.append(
+                {
+                    "task_type": "ps_expand",
+                    "id": rec["task_id"],
+                    "user_id": rec.get("client_id") or "ps-plugin",
+                    "status": mapped_st,
+                    "created_at": float(rec.get("created_ts") or now),
+                    "updated_at": float(rec.get("updated_ts") or now),
+                    "error": err_full,
+                    "model": "Photoshop Generative Expand",
+                    "source": "loom_ai",
+                }
+            )
         test_uids = _test_user_ids_set()
         if all_time:
             if test_uids:
@@ -2790,13 +3193,18 @@ def load_admin_overview(hours: int = 24) -> dict:
     )
 
     breakdown = []
-    for task_type in ("ai_image", "agent_image", "compose", "special"):
+    for task_type in ("ai_image", "agent_image", "compose", "special", "ps_expand"):
         items = [item for item in current if item["task_type"] == task_type]
         summary = summarize(items)
         summary["type"] = task_type
         summary["agent"] = sum(1 for item in items if item.get("source") == "agent")  # 其中由 Agent 模式发起
         breakdown.append(summary)
     agent_usage = _agent_usage(since, test_uids, [item for item in current if item.get("source") == "agent"])
+    ps_expand_overview = _summarize_ps_expand_records(
+        None,
+        since=None if all_time else since,
+        all_records=expand_records,
+    )
 
     # 趋势图按整点 / 整天分桶，标签与时间段对齐
     if all_time:
@@ -2820,6 +3228,7 @@ def load_admin_overview(hours: int = 24) -> dict:
                 "agent_image": 0,
                 "compose": 0,
                 "special": 0,
+                "ps_expand": 0,
             }
         )
     for item in current:
@@ -2827,7 +3236,7 @@ def load_admin_overview(hours: int = 24) -> dict:
         index = max(0, min(bucket_count - 1, index))
         bucket = series[index]
         bucket["total"] += 1
-        if item["task_type"] in {"ai_image", "agent_image", "compose", "special"}:
+        if item["task_type"] in {"ai_image", "agent_image", "compose", "special", "ps_expand"}:
             bucket[item["task_type"]] += 1
         if item["status"] == "done":
             bucket["done"] += 1
@@ -2955,6 +3364,7 @@ def load_admin_overview(hours: int = 24) -> dict:
         "previous_summary": previous_summary,
         "breakdown": breakdown,
         "agent": agent_usage,
+        "ps_expand": ps_expand_overview,
         "series": series,
         "health_timeline": health_timeline,
         "active_users": int(active_user_rows["c"] if active_user_rows else 0),

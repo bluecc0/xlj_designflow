@@ -24,6 +24,7 @@ from typing import Any, Iterator, Optional
 
 from fastapi import (
     APIRouter,
+    Body,
     File,
     Form,
     Header,
@@ -34,11 +35,13 @@ from fastapi import (
     WebSocketDisconnect,
 )
 from fastapi.responses import FileResponse, JSONResponse
+import httpx
 from PIL import Image, UnidentifiedImageError
 
 from .config import settings
+from . import job_store
 
-DB_PATH = settings.root_dir / "jobs.db"
+DB_PATH = Path(settings.ps_expand_db_path) if settings.ps_expand_db_path else (settings.root_dir / "jobs.db")
 
 logger = logging.getLogger("ps_expand")
 
@@ -219,6 +222,17 @@ def init_ps_expand_tables() -> None:
             conn.execute("ALTER TABLE expand_tasks ADD COLUMN variants_complete INTEGER DEFAULT 1")
         if "variant_warning" not in existing_cols:
             conn.execute("ALTER TABLE expand_tasks ADD COLUMN variant_warning TEXT DEFAULT ''")
+        if "stats_synced" not in existing_cols:
+            conn.execute("ALTER TABLE expand_tasks ADD COLUMN stats_synced INTEGER DEFAULT 0")
+        if "stats_sync_attempts" not in existing_cols:
+            conn.execute("ALTER TABLE expand_tasks ADD COLUMN stats_sync_attempts INTEGER DEFAULT 0")
+        if "stats_synced_at" not in existing_cols:
+            conn.execute("ALTER TABLE expand_tasks ADD COLUMN stats_synced_at REAL")
+        if "stats_sync_error" not in existing_cols:
+            conn.execute("ALTER TABLE expand_tasks ADD COLUMN stats_sync_error TEXT DEFAULT ''")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_expand_tasks_stats_sync ON expand_tasks(stats_synced, status, updated_ts)"
+        )
         # 服务重启时，之前处于 processing 的任务视为中断超时，逐条更新并补写操作日志（幂等防重复）
         now_iso = _now_iso()
         now_ts = _now_ts()
@@ -461,6 +475,7 @@ class ExpandCoordinator:
     def start(self) -> None:
         if self._sweeper_task is None or self._sweeper_task.done():
             self._sweeper_task = asyncio.create_task(self._sweeper_loop())
+        _schedule_stats_sync()
 
     async def stop(self) -> None:
         if self._sweeper_task and not self._sweeper_task.done():
@@ -907,6 +922,7 @@ class ExpandCoordinator:
                 await worker.websocket.send_json(ack_payload)
             except Exception:
                 pass
+            _schedule_stats_sync()
             await self.dispatch_next()
             return
 
@@ -994,6 +1010,7 @@ class ExpandCoordinator:
                 await worker.websocket.send_json(err_ack_payload)
             except Exception:
                 pass
+            _schedule_stats_sync()
             if should_quarantine:
                 # 软超时不代表 Photoshop 原生动作已退出：隔离 Worker，禁止继续派单，等待原生完成或 Watchdog 重启恢复
                 worker.quarantined = True
@@ -1074,9 +1091,13 @@ class ExpandCoordinator:
                         w.busy = True
 
         if timed_out_entries:
+            _schedule_stats_sync()
             await self.dispatch_next()
 
-        # 3. 清理过期临时目录
+        # 3. 补传未同步到主服务（8000）的终态统计记录（断线补传 + 历史回填）
+        await sync_pending_expand_stats()
+
+        # 4. 清理过期临时目录
         retention_sec = max(1, int(settings.ps_expand_file_retention_hours or 24)) * 3600
         root = _expand_storage_root()
         for entry in root.iterdir():
@@ -1091,6 +1112,278 @@ class ExpandCoordinator:
 
 
 coordinator = ExpandCoordinator()
+
+
+# ─── 跨进程统计同步（8035 独立库 -> 8000 主库，断线补传 + 历史回填 + 幂等去重） ──
+
+_stats_sync_lock: Optional[asyncio.Lock] = None
+_stats_sync_lock_loop: Optional[asyncio.AbstractEventLoop] = None
+_stats_sync_task: Optional[asyncio.Task] = None
+
+
+def _get_stats_sync_lock() -> asyncio.Lock:
+    global _stats_sync_lock, _stats_sync_lock_loop
+    loop = asyncio.get_running_loop()
+    if _stats_sync_lock is None or _stats_sync_lock_loop is not loop:
+        _stats_sync_lock = asyncio.Lock()
+        _stats_sync_lock_loop = loop
+    return _stats_sync_lock
+
+
+def _resolve_stats_sync_url() -> str:
+    raw = str(settings.ps_expand_stats_sync_url or "").strip().rstrip("/")
+    if not raw:
+        return ""
+    if raw.endswith("/stats-sync"):
+        return raw
+    if raw.endswith("/api/v1/expand/internal"):
+        return f"{raw}/stats-sync"
+    if raw.endswith("/api/v1/expand"):
+        return f"{raw}/internal/stats-sync"
+    return f"{raw}/api/v1/expand/internal/stats-sync"
+
+
+def _resolve_stats_sync_secret() -> str:
+    return str(settings.ps_expand_stats_sync_secret or settings.ps_expand_worker_secret or "").strip()
+
+
+def _verify_stats_sync_secret(token: Optional[str]) -> None:
+    expected = _resolve_stats_sync_secret()
+    if not expected:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "error_code": "PS_EXPAND_SYNC_DISABLED",
+                "error_message": "未配置 PS_EXPAND_STATS_SYNC_SECRET（或 PS_EXPAND_WORKER_SECRET），统计同步接口已禁用。",
+            },
+        )
+    if not token or not secrets.compare_digest(token.strip(), expected):
+        raise HTTPException(
+            status_code=401,
+            detail={"error_code": "UNAUTHORIZED", "error_message": "无效的统计同步令牌。"},
+        )
+
+
+def _row_to_stats_sync_record(row: sqlite3.Row) -> dict[str, Any]:
+    spec: dict[str, Any] = {}
+    if row["spec_json"]:
+        try:
+            spec = json.loads(row["spec_json"])
+        except Exception:
+            spec = {}
+    outputs: list[Any] = []
+    if row["outputs_json"]:
+        try:
+            outputs = json.loads(row["outputs_json"])
+        except Exception:
+            outputs = []
+    updated_ts = float(row["updated_ts"] or _now_ts())
+    created_at = str(row["created_at"] or "")
+    finished_at = str(row["finished_at"] or "")
+    created_ts = job_store._parse_iso_ts(created_at, updated_ts)
+    finished_ts = job_store._parse_iso_ts(finished_at, updated_ts) if finished_at else updated_ts
+    client_id = str(row["client_id"] or "").strip()
+    client_request_id = str(row["client_request_id"] or "").strip()
+    record_kind = job_store.classify_ps_expand_record_kind(
+        client_id=client_id,
+        client_request_id=client_request_id,
+        spec=spec,
+    )
+    return {
+        "task_id": str(row["task_id"]),
+        "status": str(row["status"]),
+        "record_kind": record_kind,
+        "client_id": client_id,
+        "client_request_id": client_request_id,
+        "worker_id": str(row["worker_id"] or ""),
+        "source_width": int(spec.get("source_width") or 0),
+        "source_height": int(spec.get("source_height") or 0),
+        "target_width": int(spec.get("target_width") or 0),
+        "target_height": int(spec.get("target_height") or 0),
+        "requested_variants": int(row["requested_variants"] or 3),
+        "outputs_count": len(outputs),
+        "variants_complete": bool(row["variants_complete"]) if row["variants_complete"] is not None else True,
+        "variant_warning": str(row["variant_warning"] or ""),
+        "duration_ms": int(row["duration_ms"] or 0),
+        "error_code": str(row["error_code"] or ""),
+        "error_message": str(row["error_message"] or ""),
+        "created_at": created_at,
+        "created_ts": created_ts,
+        "finished_at": finished_at,
+        "finished_ts": finished_ts,
+        "updated_ts": updated_ts,
+    }
+
+
+async def sync_pending_expand_stats(
+    *,
+    batch_size: int = 100,
+    max_batches: int = 10,
+    force_backfill: bool = False,
+    http_transport: Optional[httpx.AsyncBaseTransport] = None,
+) -> dict[str, Any]:
+    """将本库未同步的终态扩图记录批量推送到主服务（8000）；任何失败均吞掉并保留待重试，绝不影响扩图主流程。"""
+    sync_url = _resolve_stats_sync_url()
+    if not sync_url:
+        return {"synced": 0, "failed": 0, "remaining": 0, "skipped": True}
+
+    sync_secret = _resolve_stats_sync_secret()
+    if not sync_secret:
+        logger.warning("[ps_expand] stats sync skipped: PS_EXPAND_STATS_SYNC_SECRET not configured")
+        return {"synced": 0, "failed": 0, "remaining": 0, "skipped": True, "reason": "missing_secret"}
+
+    if force_backfill:
+        try:
+            with _get_conn() as conn:
+                conn.execute(
+                    """
+                    UPDATE expand_tasks
+                    SET stats_synced = 0
+                    WHERE status IN ('succeeded', 'failed', 'timeout', 'cancelled')
+                    """
+                )
+                conn.commit()
+        except Exception as exc:
+            logger.warning("[ps_expand] stats force backfill reset failed: %s", exc)
+            return {"synced": 0, "failed": 0, "remaining": 0, "error": str(exc)}
+
+    total_synced = 0
+    total_failed = 0
+    last_error = ""
+
+    lock = _get_stats_sync_lock()
+    async with lock:
+        client_kwargs: dict[str, Any] = {"timeout": 10.0}
+        if http_transport is not None:
+            client_kwargs["transport"] = http_transport
+        try:
+            async with httpx.AsyncClient(**client_kwargs) as client:
+                for _ in range(max(1, int(max_batches))):
+                    with _get_conn() as conn:
+                        rows = conn.execute(
+                            """
+                            SELECT * FROM expand_tasks
+                            WHERE status IN ('succeeded', 'failed', 'timeout', 'cancelled')
+                              AND COALESCE(stats_synced, 0) = 0
+                            ORDER BY updated_ts ASC, rowid ASC
+                            LIMIT ?
+                            """,
+                            (max(1, min(500, int(batch_size))),),
+                        ).fetchall()
+                    if not rows:
+                        break
+
+                    records = [_row_to_stats_sync_record(r) for r in rows]
+                    task_ids = [rec["task_id"] for rec in records]
+                    try:
+                        resp = await client.post(
+                            sync_url,
+                            json={"records": records},
+                            headers={"X-Expand-Sync-Token": sync_secret},
+                        )
+                        if resp.status_code != 200:
+                            last_error = f"HTTP {resp.status_code}: {resp.text[:200]}"
+                            raise RuntimeError(last_error)
+                        body = resp.json()
+                        accepted = set(body.get("accepted_ids") or [])
+                        if not accepted:
+                            accepted = set(task_ids)
+                        now_ts = _now_ts()
+                        with _get_conn() as conn:
+                            for tid in task_ids:
+                                if tid in accepted:
+                                    conn.execute(
+                                        """
+                                        UPDATE expand_tasks
+                                        SET stats_synced = 1,
+                                            stats_synced_at = ?,
+                                            stats_sync_attempts = COALESCE(stats_sync_attempts, 0) + 1,
+                                            stats_sync_error = ''
+                                        WHERE task_id = ?
+                                        """,
+                                        (now_ts, tid),
+                                    )
+                                    total_synced += 1
+                                else:
+                                    conn.execute(
+                                        """
+                                        UPDATE expand_tasks
+                                        SET stats_sync_attempts = COALESCE(stats_sync_attempts, 0) + 1,
+                                            stats_sync_error = 'not_accepted_by_main'
+                                        WHERE task_id = ?
+                                        """,
+                                        (tid,),
+                                    )
+                                    total_failed += 1
+                            conn.commit()
+                    except Exception as exc:
+                        err_text = str(exc)[:300]
+                        last_error = err_text
+                        logger.warning("[ps_expand] stats sync batch failed (%d records): %s", len(task_ids), err_text)
+                        try:
+                            with _get_conn() as conn:
+                                for tid in task_ids:
+                                    conn.execute(
+                                        """
+                                        UPDATE expand_tasks
+                                        SET stats_sync_attempts = COALESCE(stats_sync_attempts, 0) + 1,
+                                            stats_sync_error = ?
+                                        WHERE task_id = ?
+                                        """,
+                                        (err_text, tid),
+                                    )
+                                conn.commit()
+                        except Exception:
+                            pass
+                        total_failed += len(task_ids)
+                        break
+        except Exception as exc:
+            last_error = str(exc)[:300]
+            logger.warning("[ps_expand] stats sync client error: %s", last_error)
+
+    remaining = 0
+    try:
+        with _get_conn() as conn:
+            rem_row = conn.execute(
+                """
+                SELECT COUNT(*) AS cnt FROM expand_tasks
+                WHERE status IN ('succeeded', 'failed', 'timeout', 'cancelled')
+                  AND COALESCE(stats_synced, 0) = 0
+                """
+            ).fetchone()
+            remaining = int(rem_row["cnt"]) if rem_row else 0
+    except Exception:
+        pass
+
+    result: dict[str, Any] = {
+        "synced": total_synced,
+        "failed": total_failed,
+        "remaining": remaining,
+    }
+    if last_error:
+        result["error"] = last_error
+    return result
+
+
+def _schedule_stats_sync() -> None:
+    """非阻塞触发一次后台统计同步；无事件循环或未配置同步地址时静默跳过。"""
+    global _stats_sync_task
+    if not _resolve_stats_sync_url():
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    if _stats_sync_task is not None and not _stats_sync_task.done():
+        return
+
+    async def _runner() -> None:
+        try:
+            await sync_pending_expand_stats()
+        except Exception as exc:
+            logger.warning("[ps_expand] background stats sync error: %s", exc)
+
+    _stats_sync_task = loop.create_task(_runner())
 
 
 # ─── 鉴权辅助 ────────────────────────────────────────────
@@ -1386,6 +1679,7 @@ async def cancel_expand_task(task_id: str, authorization: Optional[str] = Header
             (_now_iso(), _now_ts(), task_id),
         )
         conn.commit()
+    _schedule_stats_sync()
     return {"task_id": task_id, "status": "cancelled"}
 
 
@@ -1406,7 +1700,42 @@ async def get_expand_output_file(
     return FileResponse(path=str(target))
 
 
-# ─── Worker 内部文件接口与反向 WebSocket ─────────────────
+# ─── Worker 内部文件接口、统计同步接口与反向 WebSocket ─────
+
+
+@router.post("/internal/stats-sync")
+async def receive_expand_stats_sync(
+    payload: dict[str, Any] = Body(...),
+    x_expand_sync_token: Optional[str] = Header(default=None, alias="X-Expand-Sync-Token"),
+    x_worker_token: Optional[str] = Header(default=None, alias="X-Worker-Token"),
+):
+    """主服务（8000）接收来自 8035 扩图服务的统计批次，幂等落库（按 task_id 去重）。"""
+    _verify_stats_sync_secret(x_expand_sync_token or x_worker_token)
+    raw_records = payload.get("records") if isinstance(payload, dict) else None
+    if not isinstance(raw_records, list):
+        raise HTTPException(
+            status_code=400,
+            detail={"error_code": "INVALID_PAYLOAD", "error_message": "records 必须为数组。"},
+        )
+    if len(raw_records) > 500:
+        raise HTTPException(
+            status_code=400,
+            detail={"error_code": "INVALID_PAYLOAD", "error_message": "单批同步记录数不能超过 500 条。"},
+        )
+    result = job_store.upsert_ps_expand_stats_records(raw_records)
+    return {"ok": True, **result}
+
+
+@router.post("/internal/stats-backfill")
+async def trigger_expand_stats_backfill(
+    force: bool = Query(default=False),
+    x_expand_sync_token: Optional[str] = Header(default=None, alias="X-Expand-Sync-Token"),
+    x_worker_token: Optional[str] = Header(default=None, alias="X-Worker-Token"),
+):
+    """8035 侧手动触发历史记录回填（force=true 可重推全部历史终态任务，主服务按 task_id 幂等去重）。"""
+    _verify_stats_sync_secret(x_expand_sync_token or x_worker_token)
+    result = await sync_pending_expand_stats(batch_size=200, max_batches=50, force_backfill=force)
+    return {"ok": True, **result}
 
 
 @router.get("/internal/input/{task_id}/{filename}")
