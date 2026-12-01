@@ -882,5 +882,126 @@ class TestPsExpand(unittest.TestCase):
             settings.ps_expand_stats_sync_secret = orig_sync_secret
 
 
+    def test_empty_or_malformed_sync_ack_keeps_records_unsynced(self) -> None:
+        """回归测试：主服务返回空 accepted_ids 或非法响应格式时绝不标为已同步，仅确认明确返回的 task_id。"""
+        import httpx
+
+        orig_sync_url = settings.ps_expand_stats_sync_url
+        orig_sync_secret = settings.ps_expand_stats_sync_secret
+        try:
+            now = time.time()
+            now_iso = ps_expand._now_iso()
+            with ps_expand._get_conn() as conn:
+                for tid in ("exp_ack_1", "exp_ack_2"):
+                    conn.execute(
+                        """
+                        INSERT INTO expand_tasks (
+                            task_id, status, stage, client_id, client_request_id, worker_id,
+                            input_filename, spec_json, outputs_json, requested_variants,
+                            variants_complete, duration_ms, created_at, finished_at, updated_ts
+                        ) VALUES (?, 'succeeded', 'done', 'design-mac:alice', 'r', 'win-ps-01', 'in.png', '{}', '[]', 3, 1, 5000, ?, ?, ?)
+                        """,
+                        (tid, now_iso, now_iso, now),
+                    )
+                conn.commit()
+
+            settings.ps_expand_stats_sync_url = "http://main-8000.local"
+            settings.ps_expand_stats_sync_secret = "sync-secret-123"
+
+            # 1) 空 accepted_ids：必须全部保留 stats_synced=0，不标成功
+            res_empty = asyncio.run(
+                ps_expand.sync_pending_expand_stats(
+                    http_transport=httpx.MockTransport(
+                        lambda req: httpx.Response(200, json={"ok": True, "accepted_ids": [], "inserted": 0})
+                    )
+                )
+            )
+            self.assertEqual(res_empty["synced"], 0)
+            self.assertEqual(res_empty["failed"], 2)
+            self.assertEqual(res_empty["remaining"], 2)
+
+            # 2) 响应格式错误（缺少 accepted_ids 数组）：必须全部保留 stats_synced=0
+            res_bad = asyncio.run(
+                ps_expand.sync_pending_expand_stats(
+                    http_transport=httpx.MockTransport(
+                        lambda req: httpx.Response(200, json={"ok": True})
+                    )
+                )
+            )
+            self.assertEqual(res_bad["synced"], 0)
+            self.assertEqual(res_bad["remaining"], 2)
+
+            # 3) 仅部分确认：只把明确返回的 exp_ack_1 标为已同步，exp_ack_2 继续待补传
+            res_partial = asyncio.run(
+                ps_expand.sync_pending_expand_stats(
+                    max_batches=1,
+                    http_transport=httpx.MockTransport(
+                        lambda req: httpx.Response(200, json={"ok": True, "accepted_ids": ["exp_ack_1"]})
+                    ),
+                )
+            )
+            self.assertEqual(res_partial["synced"], 1)
+            self.assertEqual(res_partial["failed"], 1)
+            self.assertEqual(res_partial["remaining"], 1)
+            with ps_expand._get_conn() as conn:
+                rows = {
+                    r["task_id"]: int(r["stats_synced"] or 0)
+                    for r in conn.execute("SELECT task_id, stats_synced FROM expand_tasks").fetchall()
+                }
+            self.assertEqual(rows["exp_ack_1"], 1)
+            self.assertEqual(rows["exp_ack_2"], 0)
+        finally:
+            settings.ps_expand_stats_sync_url = orig_sync_url
+            settings.ps_expand_stats_sync_secret = orig_sync_secret
+
+    def test_sweep_once_does_not_block_on_slow_stats_sync(self) -> None:
+        """回归测试：即使统计同步锁被长时间占用，sweep_once() 超时巡检也不得被阻塞。"""
+        orig_sync_url = settings.ps_expand_stats_sync_url
+        orig_sync_secret = settings.ps_expand_stats_sync_secret
+        try:
+            settings.ps_expand_stats_sync_url = "http://main-8000.local"
+            settings.ps_expand_stats_sync_secret = "sync-secret-123"
+
+            now = time.time()
+            now_iso = ps_expand._now_iso()
+            with ps_expand._get_conn() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO expand_tasks (
+                        task_id, status, stage, client_id, client_request_id, worker_id,
+                        input_filename, spec_json, outputs_json, requested_variants,
+                        variants_complete, duration_ms, created_at, started_at, updated_ts
+                    ) VALUES ('exp_stale_proc', 'processing', 'expanding', 'design-mac:alice', 'r', 'win-ps-01', 'in.png', '{}', '[]', 3, 1, 0, ?, ?, ?)
+                    """,
+                    (now_iso, now - 600, now - 600),
+                )
+                conn.commit()
+
+            async def _run_check() -> float:
+                # 模拟后台统计同步正持有锁且长时间阻塞
+                lock = ps_expand._get_stats_sync_lock()
+                await lock.acquire()
+                try:
+                    t0 = time.monotonic()
+                    await asyncio.wait_for(ps_expand.coordinator.sweep_once(), timeout=1.0)
+                    elapsed = time.monotonic() - t0
+                finally:
+                    lock.release()
+                # 等待任何非阻塞触发的后台同步任务取消/清理，避免残留 pending task
+                if ps_expand._stats_sync_task and not ps_expand._stats_sync_task.done():
+                    ps_expand._stats_sync_task.cancel()
+                    await asyncio.gather(ps_expand._stats_sync_task, return_exceptions=True)
+                return elapsed
+
+            elapsed = asyncio.run(_run_check())
+            self.assertLess(elapsed, 0.5)
+            with ps_expand._get_conn() as conn:
+                st = conn.execute("SELECT status FROM expand_tasks WHERE task_id = 'exp_stale_proc'").fetchone()["status"]
+            self.assertEqual(st, "timeout")
+        finally:
+            settings.ps_expand_stats_sync_url = orig_sync_url
+            settings.ps_expand_stats_sync_secret = orig_sync_secret
+
+
 if __name__ == "__main__":
     unittest.main()

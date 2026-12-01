@@ -471,17 +471,25 @@ class ExpandCoordinator:
         self._disconnected_at: dict[str, float] = {}
         self._lock = asyncio.Lock()
         self._sweeper_task: Optional[asyncio.Task] = None
+        self._stats_sync_loop_task: Optional[asyncio.Task] = None
 
     def start(self) -> None:
         if self._sweeper_task is None or self._sweeper_task.done():
             self._sweeper_task = asyncio.create_task(self._sweeper_loop())
-        _schedule_stats_sync()
+        if self._stats_sync_loop_task is None or self._stats_sync_loop_task.done():
+            self._stats_sync_loop_task = asyncio.create_task(self._stats_sync_loop())
 
     async def stop(self) -> None:
-        if self._sweeper_task and not self._sweeper_task.done():
-            self._sweeper_task.cancel()
-            await asyncio.gather(self._sweeper_task, return_exceptions=True)
+        bg_tasks = [
+            t for t in (self._sweeper_task, self._stats_sync_loop_task)
+            if t is not None and not t.done()
+        ]
+        for t in bg_tasks:
+            t.cancel()
+        if bg_tasks:
+            await asyncio.gather(*bg_tasks, return_exceptions=True)
         self._sweeper_task = None
+        self._stats_sync_loop_task = None
         async with self._lock:
             workers = list(self._workers.values())
             self._workers.clear()
@@ -1038,6 +1046,23 @@ class ExpandCoordinator:
             except Exception as exc:
                 logger.warning("[ps_expand] sweeper error: %s", exc)
 
+    async def _stats_sync_loop(self) -> None:
+        """独立后台统计同步循环：断线补传与历史回填均在此执行，绝不阻塞超时巡检循环。"""
+        interval = max(5.0, float(settings.ps_expand_stats_sync_interval_seconds or 30))
+        while True:
+            try:
+                if _resolve_stats_sync_url():
+                    await sync_pending_expand_stats()
+                await asyncio.sleep(interval)
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                logger.warning("[ps_expand] stats sync loop error: %s", exc)
+                try:
+                    await asyncio.sleep(interval)
+                except asyncio.CancelledError:
+                    break
+
     async def sweep_once(self) -> None:
         now = _now_ts()
         timeout_limit = max(30, int(settings.ps_expand_task_timeout_seconds or 90)) + _PROCESSING_GRACE_SEC
@@ -1094,10 +1119,7 @@ class ExpandCoordinator:
             _schedule_stats_sync()
             await self.dispatch_next()
 
-        # 3. 补传未同步到主服务（8000）的终态统计记录（断线补传 + 历史回填）
-        await sync_pending_expand_stats()
-
-        # 4. 清理过期临时目录
+        # 3. 清理过期临时目录
         retention_sec = max(1, int(settings.ps_expand_file_retention_hours or 24)) * 3600
         root = _expand_storage_root()
         for entry in root.iterdir():
@@ -1285,10 +1307,16 @@ async def sync_pending_expand_stats(
                             last_error = f"HTTP {resp.status_code}: {resp.text[:200]}"
                             raise RuntimeError(last_error)
                         body = resp.json()
-                        accepted = set(body.get("accepted_ids") or [])
-                        if not accepted:
-                            accepted = set(task_ids)
+                        if not isinstance(body, dict) or not isinstance(body.get("accepted_ids"), list):
+                            last_error = "invalid_stats_sync_response: missing accepted_ids list"
+                            raise RuntimeError(last_error)
+                        accepted = {
+                            str(item).strip()
+                            for item in body["accepted_ids"]
+                            if isinstance(item, str) and item.strip()
+                        }
                         now_ts = _now_ts()
+                        batch_synced = 0
                         with _get_conn() as conn:
                             for tid in task_ids:
                                 if tid in accepted:
@@ -1304,6 +1332,7 @@ async def sync_pending_expand_stats(
                                         (now_ts, tid),
                                     )
                                     total_synced += 1
+                                    batch_synced += 1
                                 else:
                                     conn.execute(
                                         """
@@ -1316,6 +1345,9 @@ async def sync_pending_expand_stats(
                                     )
                                     total_failed += 1
                             conn.commit()
+                        if batch_synced == 0:
+                            last_error = "not_accepted_by_main"
+                            break
                     except Exception as exc:
                         err_text = str(exc)[:300]
                         last_error = err_text
