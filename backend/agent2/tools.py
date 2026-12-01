@@ -498,7 +498,7 @@ async def _generate_image(ctx: ToolContext, args: dict, release) -> dict:
         category_error = _action_category_error(ctx, ids)
         if category_error:
             return {"error": category_error, "clarification": {
-                "question": category_error + " 是否允许放宽动作库年龄分类？",
+                "question": _action_category_question(category_error),
                 "options": ["保持原分类，重新选择", "允许放宽动作库年龄分类"]}}
     # 这一轮选了人物时，每一张都要真的带上全部人物参考图；用户明确说不要人物的那一张除外
     character_ids = [rid for person in store.turn_characters(ctx.turn_id) for rid in person["artifact_ids"]]
@@ -619,6 +619,15 @@ def _action_category_error(ctx, ids):
         if actual and actual != {expected}:
             return f"用户指定{expected}动作包，但 {rid} 来自{'/'.join(sorted(actual))}分类。尚未付费提交。"
     return None
+
+
+def _action_category_question(category_error: str) -> str:
+    """将内部动作分类校验错误转成面向用户的自然语言提问（不含内部图片 ID 和计费护栏措辞）。"""
+    match = re.search(r"用户指定(大童|中童|小童|幼童)动作包，但\s+\S+\s+来自([^。]+)分类", category_error)
+    if match:
+        expected, actual = match.group(1), match.group(2)
+        return f"当前匹配到的动作参考来自{actual}分类，与你指定的{expected}动作包不一致。是否允许放宽动作库年龄分类？"
+    return "当前匹配到的动作参考年龄分类与指定条件不一致，是否允许放宽动作库年龄分类？"
 
 
 # ── analyze_image ─────────────────────────────────────────────────────────────
@@ -788,8 +797,8 @@ def _whitelisted_platform_note(skill) -> str:
             "这是技能要求的检查返修，不算通用规则里的自动重试。"
             "只有analyze_image返回status=fail且issues明确引用本图要求并提供证据时才可自动返修，uncertain不可。"
             "返修填写repair_of为对应输出img_ ID，保留原label、参考图及职责；不得把某张专属道具扩展到其他图。"
-            "原图尺寸以original_size为准，不能用缩略图猜像素。最终按逐输出ID、检查与实际返修记录汇总，不得凭第几张记忆编写。"
-            "回复里一句话说明检查和返修结果，不贴检查明细。")
+            "原图尺寸以original_size为准，不能用缩略图猜像素。内部核对时以各输出实际检查与返修记录为准，不得凭第几张记忆编造。"
+            "回复用户时用自然语言一句话说明结果即可，不要展示图片ID、返修次数清单或检查明细。")
     return "\n".join(lines + extra) + "\n"
 
 
@@ -919,7 +928,8 @@ async def special_compose(ctx: ToolContext, args: dict) -> dict:
     try:
         group = await asyncio.to_thread(_pick_special_group, full)
     except Exception as exc:
-        return {"error": f"读取模板失败（Penpot 可能不可用）：{exc}"}
+        logger.warning("[agent2] special_compose failed to read template: %s", exc)
+        return {"error": "读取模板服务失败，请稍后重试或联系管理员。"}
     if not group:
         return {"error": f"没有找到{'特殊品（完整）' if full else '特殊品'}模板"}
     req_cls, job_cls, runner = ((SpecialFullComposeRequest, SpecialFullComposeJob, run_special_full_compose) if full

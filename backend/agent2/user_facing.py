@@ -149,9 +149,36 @@ def sanitize_turn_error(message: Any) -> str:
     for pattern, friendly in _TURN_ERROR_REPLACEMENTS:
         if pattern.search(text):
             return friendly
-    if _PY_EXCEPTION_PREFIX_RE.match(text) or _INTERNAL_ERROR_RE.search(text):
+    if _PY_EXCEPTION_PREFIX_RE.match(text) or _INTERNAL_ERROR_RE.search(text) or not _HAS_CJK_RE.search(text):
         return "处理时遇到异常，请稍后重试。"
     return text
+
+
+# 历史会话或内部回执格式（例如：方案一 [img_xxx]：已生成，返修 0 次，尚未完成检查。）
+_INTERNAL_RECEIPT_LINE_RE = re.compile(
+    r"^.+?\s*\[img_[a-zA-Z0-9_]+\]\s*[：:]\s*已生成，返修\s*\d+\s*次，.+。$"
+)
+
+
+def sanitize_assistant_text(text: Any) -> str:
+    """过滤历史或误输出的内部逐图回执文本，转换为简洁的自然语言说明。"""
+    if not isinstance(text, str) or not text.strip():
+        return text if isinstance(text, str) else ""
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if not lines or not all(_INTERNAL_RECEIPT_LINE_RE.match(line) for line in lines):
+        return text
+    total = len(lines)
+    if any("待确认：" in line for line in lines):
+        return f"已为你生成 {total} 张图片，部分细节仍有待确认，请查看上方结果。"
+    return f"已为你生成 {total} 张图片，请查看上方结果。"
+
+
+# 内部步骤工具成功结果中仅供模型/排障使用、无需下发给浏览器的字段（保留 name 等技能名标识）
+_INTERNAL_STEP_STRIP_KEYS = frozenset({
+    "content", "references", "stdout", "stderr", "queries", "analysis",
+    "issues", "original_size", "raw", "nearby", "note", "rows", "preview",
+    "entries", "failed", "status", "single_image_only", "comparison_mode",
+})
 
 
 def sanitize_event_for_client(event: dict) -> dict:
@@ -178,9 +205,23 @@ def sanitize_event_for_client(event: dict) -> dict:
             return {**event, "payload": clean_payload}
         if isinstance(result, dict):
             clean_result = dict(result)
-            # use_skill_image 等步骤工具里的 failed 列表仅含技能目录路径/nearby 提示，不暴露给用户
-            if tool in INTERNAL_STEP_TOOLS and clean_result.get("failed"):
-                clean_result.pop("failed", None)
+            # 内部步骤工具不向浏览器下发技能全文、脚本原始输出、看图内部验收 JSON 或路径 nearby 提示；保留技能名等基础信息
+            if tool in INTERNAL_STEP_TOOLS:
+                for key in _INTERNAL_STEP_STRIP_KEYS:
+                    clean_result.pop(key, None)
+            elif isinstance(clean_result.get("failed"), list):
+                clean_failed = []
+                changed_failed = False
+                for item in clean_result["failed"]:
+                    if isinstance(item, dict) and isinstance(item.get("error"), str):
+                        sanitized_err = sanitize_tool_error(item["error"])
+                        if sanitized_err != item["error"]:
+                            changed_failed = True
+                            clean_failed.append({**item, "error": sanitized_err})
+                            continue
+                    clean_failed.append(item)
+                if changed_failed:
+                    clean_result["failed"] = clean_failed
             if isinstance(clean_result.get("error"), str):
                 clean_result["error"] = sanitize_tool_error(clean_result["error"])
             if clean_result != result:
@@ -192,6 +233,14 @@ def sanitize_event_for_client(event: dict) -> dict:
         clean_msg = sanitize_turn_error(raw_msg)
         if clean_msg != raw_msg:
             return {**event, "payload": {**payload, "message": clean_msg}}
+        return event
+
+    if ev_type in {"message.delta", "turn.finished"}:
+        raw_text = payload.get("text")
+        if isinstance(raw_text, str):
+            clean_text = sanitize_assistant_text(raw_text)
+            if clean_text != raw_text:
+                return {**event, "payload": {**payload, "text": clean_text}}
         return event
 
     return event

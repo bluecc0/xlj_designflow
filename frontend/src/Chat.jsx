@@ -1355,8 +1355,8 @@ function isInternalAgentToolError(tool, result) {
   return AGENT2_INTERNAL_ERROR_RE.test(body);
 }
 
-// 准备类工具（加载技能、读资料、看图、记忆）连续出现时合并成一张步骤卡，避免一步占一行
-const AGENT2_STEP_TOOLS = { analyze_image: true, load_skill: true, read_skill_file: true, use_skill_image: true, remember: true,
+// 准备类工具（加载技能、读资料、运行脚本、看图、记忆）连续出现时合并成一张步骤卡，避免一步占一行
+const AGENT2_STEP_TOOLS = { analyze_image: true, load_skill: true, read_skill_file: true, use_skill_image: true, run_skill_script: true, remember: true,
   list_shared_folder: true, read_table: true };
 const groupAgentSteps = function(messages) {
   var out = [];
@@ -1444,12 +1444,18 @@ function collectSessionLightboxItems(groupedMessages, apiBase) {
 
 const agent2StepDetail = function(m) {
   var args = m.args || {};
-  if (m.tool === 'read_skill_file') return args.path || '';
-  if (m.tool === 'use_skill_image' || m.tool === 'use_shared_images') return (args.paths || []).length + ' 张';
+  if (m.tool === 'read_skill_file' || m.tool === 'run_skill_script') return args.name || '';
+  if (m.tool === 'use_skill_image' || m.tool === 'use_shared_images') {
+    var countText = (args.paths || []).length + ' 张';
+    return m.tool === 'use_skill_image' && args.name ? (args.name + ' · ' + countText) : countText;
+  }
   if (m.tool === 'remember') return args.content || '';
   if (m.tool === 'find_product_images') return (args.sku || '') + ' · 仅作参考';
   if (m.tool === 'list_shared_folder') return args.path || '';
-  if (m.tool === 'read_table') return args.source || '';
+  if (m.tool === 'read_table') {
+    var src = String(args.source || '').trim();
+    return /^img_[a-zA-Z0-9_]+$/i.test(src) ? '上传的表格截图' : src;
+  }
   return args.name || '';
 };
 
@@ -1552,12 +1558,12 @@ const AgentToolCard = ({ m, msgIdx, openImage }) => {
     priceCounts = result.counts || null;
   } else if (m.tool === 'special_compose') {
     summary = [args.sku, args.name].filter(Boolean).join(' · ');
-  } else if (m.tool === 'load_skill' || m.tool === 'read_skill_file' || m.tool === 'use_skill_image') {
+  } else if (m.tool === 'load_skill' || m.tool === 'read_skill_file' || m.tool === 'use_skill_image' || m.tool === 'run_skill_script') {
     summary = args.name || '';
   } else if (m.tool === 'remember') {
     summary = args.content || '';
   }
-  var compact = m.tool === 'analyze_image' || m.tool === 'load_skill' || m.tool === 'read_skill_file' || m.tool === 'use_skill_image' || m.tool === 'remember';
+  var compact = m.tool === 'analyze_image' || m.tool === 'load_skill' || m.tool === 'read_skill_file' || m.tool === 'use_skill_image' || m.tool === 'run_skill_script' || m.tool === 'remember';
   var AGENT2_SINGLE_IMAGE_TOOLS = {
     outfit_change: true, outpaint_image: true, upscale_image: true,
     remove_background: true, fill_background: true, special_compose: true,
@@ -1660,7 +1666,7 @@ const AgentToolCard = ({ m, msgIdx, openImage }) => {
         <div style={{ padding: '7px 10px', borderRadius: 8, border: '1px solid var(--warn-line)', background: 'var(--warn-soft)', fontSize: 11.5, color: 'var(--warn-ink)', lineHeight: 1.5, wordBreak: 'break-word' }}>{sanitizeAgentToolError(result.error)}</div>
       ) : null}
       {!(AGENT2_STEP_TOOLS[m.tool] || m.tool === 'run_skill_script') && failedItems.map(function(f, fi) {
-        return <div key={'f' + fi} style={{ fontSize: 11, color: 'var(--warn-ink)', background: 'var(--warn-soft)', borderRadius: 6, padding: '5px 8px', lineHeight: 1.45 }}>{(f.label || ('第 ' + ((f.index || 0) + 1) + ' 张')) + ' 失败：' + (f.error || '')}</div>;
+        return <div key={'f' + fi} style={{ fontSize: 11, color: 'var(--warn-ink)', background: 'var(--warn-soft)', borderRadius: 6, padding: '5px 8px', lineHeight: 1.45 }}>{(f.label || ('第 ' + ((f.index || 0) + 1) + ' 张')) + ' 失败：' + sanitizeAgentToolError(f.error || '')}</div>;
       })}
       {files.length ? (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
@@ -5076,7 +5082,7 @@ const AGENT_MODE_KEY = 'designflow_agent_mode_enabled';
 const AGENT2_SESSION_KEY = 'designflow_agent2_session_id';
 const AGENT2_TOOL_LABELS = {
   generate_image: '生成图片', analyze_image: '看图', load_skill: '加载技能',
-  read_skill_file: '读取技能资料', use_skill_image: '读取技能参考图', list_shared_folder: '查看共享文件夹',
+  read_skill_file: '读取技能资料', use_skill_image: '读取技能参考图', run_skill_script: '运行技能脚本', list_shared_folder: '查看共享文件夹',
   use_shared_images: '共享盘取图', read_table: '读取表格', check_prices: '价格文案核对', special_compose: '特殊品合成', remember: '记忆',
   remove_background: '抠图', find_product_images: '素材库取图', fill_background: '换底色', upscale_image: '高清放大', vectorize_image: '转矢量图',
   split_layers: '拆分 PSD 图层', outpaint_image: '扩图', outfit_change: 'AI 换装',

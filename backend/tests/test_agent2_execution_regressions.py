@@ -70,6 +70,30 @@ class ExecutionStateTests(unittest.TestCase):
         self.assertIn("0007 [a]：已生成，返修 0 次", receipt)
         self.assertIn("0016 [b2]：已生成，返修 1 次", receipt)
 
+    def test_input_only_inspection_does_not_trigger_output_receipt_or_override(self):
+        state = {
+            "outputs": {
+                "img_1": {"label": "方案一"},
+                "img_2": {"label": "方案二"},
+            },
+            "inspections": {"img_user_ref": {"status": "pass"}},
+        }
+        self.assertEqual(execution_state.output_facts(state), "")
+        self.assertFalse(execution_state.contradicts_output_facts("已为你生成 2 张方案图，请查看。", state))
+        self.assertEqual(execution_state.user_facing_output_summary(state), "")
+
+    def test_normal_reply_after_output_inspection_is_not_overridden(self):
+        state = {
+            "outputs": {"img_1": {"label": "方案一"}},
+            "inspections": {"img_1": {"status": "pass"}},
+        }
+        self.assertFalse(execution_state.contradicts_output_facts("已为你生成方案一，请查看上方图片。", state))
+        self.assertTrue(execution_state.contradicts_output_facts("第1张返修三次失败，没有交付", state))
+        summary = execution_state.user_facing_output_summary(state)
+        self.assertNotIn("img_1", summary)
+        self.assertNotIn("返修", summary)
+        self.assertNotIn("尚未完成检查", summary)
+
     def test_short_clarification_answer_keeps_its_output_scope(self):
         history = execution_state.conversation_requirements([
             {"turn_id": "t", "type": "turn.started", "payload": {"text": "生成4张"}},
@@ -133,6 +157,11 @@ class SubmissionRegressionTests(unittest.IsolatedAsyncioTestCase):
              patch.object(tools, "_generate_one", AsyncMock()) as paid:
             result = await tools.generate_image(self.ctx, {"images": [{"prompt": "全身图", "reference_image_ids": ["pose"]}]})
             self.assertIn("clarification", result)
+            question = result["clarification"]["question"]
+            self.assertNotIn("pose", question)
+            self.assertNotIn("尚未付费提交", question)
+            self.assertIn("大童", question)
+            self.assertIn("中童", question)
             paid.assert_not_awaited()
             self.ctx.state["request"] += "\n允许放宽动作库年龄分类"
             self.assertIsNone(tools._action_category_error(self.ctx, ["pose"]))
@@ -240,9 +269,14 @@ class EngineContinuationRegressions(unittest.TestCase):
                 events = _events(asyncio.run(_collect(service.resume_turn(self.user, self.session, row, "同意加入普通竖板"))))
         self.assertEqual(len(executed), 2)
         self.assertEqual(events[-1]["type"], "turn.finished")
-        self.assertIn("返修 1 次", events[-1]["payload"]["text"])
-        self.assertIn("1086x1448", events[-1]["payload"]["text"])
-        self.assertNotIn("三次", events[-1]["payload"]["text"])
+        final_text = events[-1]["payload"]["text"]
+        self.assertIn("已为你生成 1 张图片", final_text)
+        self.assertIn("细节优化", final_text)
+        self.assertNotIn("三次", final_text)
+        self.assertNotIn("没有交付", final_text)
+        self.assertNotIn("img_", final_text)
+        self.assertNotIn("尚未完成检查", final_text)
+        self.assertNotIn("返修", final_text)
 
     def test_legacy_waiting_turn_recovers_skill_and_paid_counts_without_jobs(self):
         events = [

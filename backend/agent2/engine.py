@@ -29,7 +29,7 @@ from ..model_routing import (
     route_succeeded,
 )
 from .image_constraints import requested_image_count
-from .execution_state import output_facts
+from .execution_state import contradicts_output_facts, user_facing_output_summary
 
 logger = logging.getLogger(__name__)
 
@@ -458,10 +458,10 @@ async def run_loop(
         if step.text:
             final_text = step.text
         if not step.tool_calls:
-            receipt = output_facts(state)
-            if receipt:
-                # Replace unchecked ordinal/repair claims with an execution receipt.
-                final_text = receipt
+            if contradicts_output_facts(final_text, state):
+                # Only override when the model's reply contradicts actual inspected/repaired outputs,
+                # using a user-friendly summary without internal IDs or raw inspection receipts.
+                final_text = user_facing_output_summary(state)
                 assistant["content"] = final_text
                 await emit("message.reset", {})
                 await emit("message.delta", {"text": final_text})

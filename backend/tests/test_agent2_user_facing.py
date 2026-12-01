@@ -236,6 +236,93 @@ class Agent2UserFacingSanitizationTest(unittest.TestCase):
         parsed = json.loads(data_line[5:].strip())
         self.assertTrue(parsed["payload"]["hidden"])
 
+    def test_sanitize_event_hides_legacy_internal_output_receipts(self):
+        raw_receipt = "\n".join([
+            "方案一 [img_db64f50bd1]：已生成，返修 0 次，尚未完成检查。",
+            "方案二 [img_1e27d52ca3]：已生成，返修 0 次，尚未完成检查。",
+            "方案三 [img_0c23946188]：已生成，返修 0 次，尚未完成检查。",
+            "方案四 [img_003a1b71a6]：已生成，返修 0 次，尚未完成检查。",
+        ])
+        for ev_type in ("message.delta", "turn.finished"):
+            sanitized = user_facing.sanitize_event_for_client({
+                "seq": 9,
+                "type": ev_type,
+                "payload": {"text": raw_receipt},
+            })
+            text = sanitized["payload"]["text"]
+            self.assertEqual(text, "已为你生成 4 张图片，请查看上方结果。")
+            self.assertNotIn("img_", text)
+            self.assertNotIn("返修", text)
+            self.assertNotIn("尚未完成检查", text)
+
+        normal = user_facing.sanitize_event_for_client({
+            "seq": 10,
+            "type": "turn.finished",
+            "payload": {"text": "已为你生成 4 张海报，需要调整哪里可以随时告诉我。"},
+        })
+        self.assertEqual(normal["payload"]["text"], "已为你生成 4 张海报，需要调整哪里可以随时告诉我。")
+
+    def test_sanitize_turn_error_hides_raw_english_exceptions(self):
+        for raw in ("Expecting value: line 1 column 1 (char 0)", "Connection reset by peer", "HTTP 502 Bad Gateway"):
+            self.assertEqual(user_facing.sanitize_turn_error(raw), "处理时遇到异常，请稍后重试。")
+
+    def test_sanitize_event_cleans_batch_failed_items_and_preserves_skill_name(self):
+        gen_ev = user_facing.sanitize_event_for_client({
+            "seq": 11,
+            "type": "tool.finished",
+            "payload": {
+                "call_id": "c1",
+                "tool": "generate_image",
+                "ok": False,
+                "result": {
+                    "images": [],
+                    "failed": [
+                        {"index": 0, "label": "方案一", "error": "RuntimeError: 上游服务繁忙，请稍后重试"},
+                        {"index": 1, "label": "方案二", "error": "KeyError: 'data'"},
+                    ],
+                },
+            },
+        })
+        self.assertEqual(gen_ev["payload"]["result"]["failed"][0]["error"], "上游服务繁忙，请稍后重试")
+        self.assertEqual(gen_ev["payload"]["result"]["failed"][1]["error"], "处理失败，请稍后重试。")
+
+        skill_ev = user_facing.sanitize_event_for_client({
+            "seq": 12,
+            "type": "tool.finished",
+            "payload": {
+                "call_id": "c2",
+                "tool": "load_skill",
+                "ok": True,
+                "result": {
+                    "name": "kids-lookbook",
+                    "content": "# 内部 SKILL.md 提示词全文",
+                    "references": ["references/rules.md"],
+                },
+            },
+        })
+        self.assertEqual(skill_ev["payload"]["result"].get("name"), "kids-lookbook")
+        self.assertNotIn("content", skill_ev["payload"]["result"])
+        self.assertNotIn("references", skill_ev["payload"]["result"])
+
+        inspect_ev = user_facing.sanitize_event_for_client({
+            "seq": 13,
+            "type": "tool.finished",
+            "payload": {
+                "call_id": "c3",
+                "tool": "analyze_image",
+                "ok": True,
+                "result": {
+                    "status": "pass",
+                    "analysis": "内部验收分析",
+                    "issues": [],
+                    "original_size": {"width": 1086, "height": 1448},
+                },
+            },
+        })
+        self.assertNotIn("analysis", inspect_ev["payload"]["result"])
+        self.assertNotIn("issues", inspect_ev["payload"]["result"])
+        self.assertNotIn("original_size", inspect_ev["payload"]["result"])
+
 
 if __name__ == "__main__":
     unittest.main()

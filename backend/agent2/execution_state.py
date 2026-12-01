@@ -77,24 +77,92 @@ def scoped_requirements(history: list[dict], action_codes: set[str]) -> list[dic
     return result
 
 
-def output_facts(state: dict) -> str:
-    """A stable-ID receipt, not an LLM's recollection of 'the third image'."""
+_CN_DIGITS = {"零": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5,
+              "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
+_REPAIR_COUNT_RE = re.compile(r"返修\s*([0-9]+|[零一二两三四五六七八九十])\s*次")
+_FALSE_NO_DELIVERY_RE = re.compile(r"没有交付|未交付|未能交付|全部失败")
+
+
+def _parse_small_int(token: str) -> int | None:
+    if token.isdigit():
+        return int(token)
+    return _CN_DIGITS.get(token)
+
+
+def _output_summary_records(state: dict) -> list[dict]:
+    """Collect per-root-output version/repair/inspection facts when outputs were actually inspected or repaired."""
     outputs = state.get("outputs") or {}
-    if not outputs or not state.get("inspections"):
-        return ""
-    lines = []
+    inspections = state.get("inspections") or {}
+    if not outputs:
+        return []
+    has_output_inspection = any(vid in inspections for vid in outputs)
+    has_repair = any(bool(v.get("repair_of")) for v in outputs.values())
+    if not has_output_inspection and not has_repair:
+        return []
+    records = []
     for rid, output in outputs.items():
         if output.get("repair_of"):
             continue
         versions = [(vid, value) for vid, value in outputs.items()
                     if vid == rid or value.get("root_id") == rid]
         latest_id, _ = versions[-1]
-        check = (state.get("inspections") or {}).get(latest_id) or {}
+        check = inspections.get(latest_id) or {}
+        records.append({
+            "root_id": rid,
+            "latest_id": latest_id,
+            "label": str(output.get("label") or "").strip(),
+            "repairs": len(versions) - 1,
+            "check": check,
+        })
+    return records
+
+
+def output_facts(state: dict) -> str:
+    """Internal stable-ID receipt (for diagnostics/grounding, never shown directly to end users)."""
+    records = _output_summary_records(state)
+    if not records:
+        return ""
+    lines = []
+    for rec in records:
+        check = rec["check"]
         status = {"pass": "检查未发现明确偏差", "fail": "检查发现待确认偏差",
                   "uncertain": "检查无法确定"}.get(check.get("status"), "尚未完成检查")
         size = check.get("original_size")
         dimensions = f"，原图 {size['width']}x{size['height']}" if size else ""
         details = "；".join(str(issue["evidence"])[:120] for issue in check.get("issues", [])[:3])
-        lines.append(f"{output.get('label') or rid} [{latest_id}]：已生成，返修 {len(versions) - 1} 次，{status}{dimensions}。"
+        lines.append(f"{rec['label'] or rec['root_id']} [{rec['latest_id']}]：已生成，返修 {rec['repairs']} 次，{status}{dimensions}。"
                      + (f"待确认：{details}" if details and check.get("status") == "fail" else ""))
     return "\n".join(lines)
+
+
+def contradicts_output_facts(text: str, state: dict) -> bool:
+    """Return True when the model's final reply contradicts actual inspected/repaired output facts."""
+    records = _output_summary_records(state)
+    if not records or not text:
+        return False
+    if _FALSE_NO_DELIVERY_RE.search(text):
+        return True
+    actual_counts = {rec["repairs"] for rec in records} | {sum(rec["repairs"] for rec in records)}
+    for match in _REPAIR_COUNT_RE.finditer(text):
+        claimed = _parse_small_int(match.group(1))
+        if claimed is not None and claimed not in actual_counts:
+            return True
+    return False
+
+
+def user_facing_output_summary(state: dict) -> str:
+    """Natural, user-facing fallback summary without internal IDs or raw inspection receipts."""
+    records = _output_summary_records(state)
+    if not records:
+        return ""
+    total = len(records)
+    repaired = sum(1 for rec in records if rec["repairs"] > 0)
+    failed_labels = [rec["label"] for rec in records if rec["check"].get("status") == "fail"]
+    if failed_labels:
+        named = [lbl for lbl in failed_labels if lbl and not lbl.startswith("img_")]
+        if named:
+            return f"已为你生成 {total} 张图片，其中「{'、'.join(named[:3])}」仍有细节需要确认，请查看上方结果并告诉我是否继续调整。"
+        return f"已为你生成 {total} 张图片，部分细节仍有待确认，请查看上方结果并告诉我是否继续调整。"
+    if repaired:
+        return f"已为你生成 {total} 张图片，并已完成细节优化，请查看上方结果。"
+    return f"已为你生成 {total} 张图片，请查看上方结果。"
