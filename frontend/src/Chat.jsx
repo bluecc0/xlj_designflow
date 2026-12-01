@@ -1326,9 +1326,8 @@ function sanitizeAgentToolError(message) {
   var text = String(message || '').trim();
   if (!text) return '';
   var m = text.match(AGENT2_PY_EXCEPTION_RE);
-  if (!m) return text;
-  var body = text.slice(m[0].length).trim();
-  if (!body || (AGENT2_BUG_EXCEPTION_KINDS[m[1]] && !/[\u4e00-\u9fff]/.test(body))) {
+  var body = m ? text.slice(m[0].length).trim() : text;
+  if (!body || !/[\u4e00-\u9fff]/.test(body)) {
     return '处理失败，请稍后重试。';
   }
   return body;
@@ -1342,7 +1341,7 @@ function isInternalAgentToolError(tool, result) {
       result.zip_url) {
     return false;
   }
-  var isStepTool = Boolean(AGENT2_STEP_TOOLS[tool] || tool === 'run_skill_script');
+  var isStepTool = Boolean(AGENT2_STEP_TOOLS[tool]);
   if (!isStepTool && Array.isArray(result.failed) && result.failed.length) return false;
   if (result.hidden === true || result.internal === true) return true;
   if (result.submitted === false) return true;
@@ -1665,7 +1664,7 @@ const AgentToolCard = ({ m, msgIdx, openImage }) => {
       {m.status === 'failed' && result.error && !isInternalAgentToolError(m.tool, result) ? (
         <div style={{ padding: '7px 10px', borderRadius: 8, border: '1px solid var(--warn-line)', background: 'var(--warn-soft)', fontSize: 11.5, color: 'var(--warn-ink)', lineHeight: 1.5, wordBreak: 'break-word' }}>{sanitizeAgentToolError(result.error)}</div>
       ) : null}
-      {!(AGENT2_STEP_TOOLS[m.tool] || m.tool === 'run_skill_script') && failedItems.map(function(f, fi) {
+      {!AGENT2_STEP_TOOLS[m.tool] && failedItems.map(function(f, fi) {
         return <div key={'f' + fi} style={{ fontSize: 11, color: 'var(--warn-ink)', background: 'var(--warn-soft)', borderRadius: 6, padding: '5px 8px', lineHeight: 1.45 }}>{(f.label || ('第 ' + ((f.index || 0) + 1) + ' 张')) + ' 失败：' + sanitizeAgentToolError(f.error || '')}</div>;
       })}
       {files.length ? (

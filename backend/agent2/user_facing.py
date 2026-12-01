@@ -97,16 +97,13 @@ _TURN_ERROR_REPLACEMENTS: list[tuple[re.Pattern[str], str]] = [
 
 
 def sanitize_tool_error(message: Any) -> str:
-    """去掉技术性 Python 异常前缀，保留真实运行失败的可读原因；纯英文内部程序异常转成友好提示。"""
+    """去掉技术性 Python 异常前缀，保留真实运行失败的可读原因；纯英文底层异常转成友好提示。"""
     text = str(message or "").strip()
     if not text:
         return ""
     match = _PY_EXCEPTION_PREFIX_RE.match(text)
-    if not match:
-        return text
-    kind = match.group("kind")
-    body = text[match.end():].strip()
-    if not body or (kind in _BUG_EXCEPTION_KINDS and not _HAS_CJK_RE.search(body)):
+    body = text[match.end():].strip() if match else text
+    if not body or not _HAS_CJK_RE.search(body):
         return "处理失败，请稍后重试。"
     return body
 
@@ -154,9 +151,9 @@ def sanitize_turn_error(message: Any) -> str:
     return text
 
 
-# 历史会话或内部回执格式（例如：方案一 [img_xxx]：已生成，返修 0 次，尚未完成检查。）
+# 历史会话或内部回执格式（例如：方案一 [img_xxx]：已生成，返修 0 次，尚未完成检查。 / ...。待确认：背景为绿色）
 _INTERNAL_RECEIPT_LINE_RE = re.compile(
-    r"^.+?\s*\[img_[a-zA-Z0-9_]+\]\s*[：:]\s*已生成，返修\s*\d+\s*次，.+。$"
+    r"^.+?\s*\[img_[a-zA-Z0-9_]+\]\s*[：:]\s*已生成，返修\s*\d+\s*次，.+。(?:待确认：.+)?$"
 )
 
 
@@ -164,9 +161,17 @@ def sanitize_assistant_text(text: Any) -> str:
     """过滤历史或误输出的内部逐图回执文本，转换为简洁的自然语言说明。"""
     if not isinstance(text, str) or not text.strip():
         return text if isinstance(text, str) else ""
-    lines = [line.strip() for line in text.splitlines() if line.strip()]
-    if not lines or not all(_INTERNAL_RECEIPT_LINE_RE.match(line) for line in lines):
+    raw_lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if not raw_lines:
         return text
+    lines: list[str] = []
+    for line in raw_lines:
+        if _INTERNAL_RECEIPT_LINE_RE.match(line):
+            lines.append(line)
+        elif lines and "待确认：" in lines[-1]:
+            lines[-1] = lines[-1] + " " + line
+        else:
+            return text
     total = len(lines)
     if any("待确认：" in line for line in lines):
         return f"已为你生成 {total} 张图片，部分细节仍有待确认，请查看上方结果。"
@@ -178,7 +183,57 @@ _INTERNAL_STEP_STRIP_KEYS = frozenset({
     "content", "references", "stdout", "stderr", "queries", "analysis",
     "issues", "original_size", "raw", "nearby", "note", "rows", "preview",
     "entries", "failed", "status", "single_image_only", "comparison_mode",
+    "file", "sheets", "表格自身算不通的行", "images",
 })
+
+_IMG_ID_RE = re.compile(r"^img_[a-zA-Z0-9_]+$", re.I)
+
+
+def sanitize_tool_started_args(tool: str, args: Any) -> Any:
+    """裁剪 tool.started 下发给浏览器的参数，保留界面展示所需的技能名/数量/比例，不暴露内部路径、提示词或验收问题。"""
+    if not isinstance(args, dict):
+        return args
+    if tool == "generate_image":
+        clean: dict[str, Any] = {}
+        for key in ("aspect_ratio", "group_type"):
+            if key in args:
+                clean[key] = args[key]
+        if isinstance(args.get("images"), list):
+            clean["images"] = [
+                {"label": item.get("label") or ""} if isinstance(item, dict) else {}
+                for item in args["images"]
+            ]
+        return clean
+    if tool in {"load_skill", "read_skill_file", "run_skill_script"}:
+        return {"name": args["name"]} if "name" in args else {}
+    if tool == "use_skill_image":
+        clean = {"name": args["name"]} if "name" in args else {}
+        if isinstance(args.get("paths"), list):
+            clean["paths"] = [""] * len(args["paths"])
+        return clean
+    if tool == "use_shared_images":
+        clean = {}
+        if "show" in args:
+            clean["show"] = args["show"]
+        if isinstance(args.get("paths"), list):
+            clean["paths"] = [""] * len(args["paths"])
+        return clean
+    if tool == "analyze_image":
+        return {}
+    if tool == "read_table":
+        src = str(args.get("source") or "").strip()
+        return {"source": "上传的表格截图" if _IMG_ID_RE.match(src) else src} if src else {}
+    if tool == "find_product_images":
+        return {k: args[k] for k in ("sku", "show") if k in args}
+    if tool == "special_compose":
+        return {k: args[k] for k in ("sku", "name") if k in args}
+    if tool == "remember":
+        return {k: args[k] for k in ("action", "content") if k in args}
+    if tool == "list_shared_folder":
+        return {"path": args["path"]} if "path" in args else {}
+    if tool == "outpaint_image":
+        return {"aspect_ratio": args["aspect_ratio"]} if "aspect_ratio" in args else {}
+    return {}
 
 
 def sanitize_event_for_client(event: dict) -> dict:
@@ -188,6 +243,14 @@ def sanitize_event_for_client(event: dict) -> dict:
     ev_type = event.get("type")
     payload = event.get("payload")
     if not isinstance(payload, dict):
+        return event
+
+    if ev_type == "tool.started":
+        tool = str(payload.get("tool") or "")
+        args = payload.get("args")
+        clean_args = sanitize_tool_started_args(tool, args)
+        if clean_args != args:
+            return {**event, "payload": {**payload, "args": clean_args}}
         return event
 
     if ev_type == "tool.finished":

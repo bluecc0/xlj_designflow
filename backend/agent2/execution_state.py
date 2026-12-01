@@ -80,7 +80,14 @@ def scoped_requirements(history: list[dict], action_codes: set[str]) -> list[dic
 _CN_DIGITS = {"零": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5,
               "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
 _REPAIR_COUNT_RE = re.compile(r"返修\s*([0-9]+|[零一二两三四五六七八九十])\s*次")
-_FALSE_NO_DELIVERY_RE = re.compile(r"没有交付|未交付|未能交付|全部失败")
+_GLOBAL_NO_DELIVERY_RE = re.compile(
+    r"全部失败|均未交付|均没有交付|全部未交付|一张都没(?:有)?(?:生成|交付)|没有生成任何图片"
+)
+_LOCAL_NO_DELIVERY_RE = re.compile(r"(?<!没有)(?<!无)(?:没有交付|未交付|未能交付)")
+_PARTIAL_DELIVERY_RE = re.compile(r"已(?:为你)?生成\s*\d+\s*张|成功\s*\d+\s*张|交付(?:了)?\s*\d+\s*张|其余|另外|其中")
+_FALSE_ALL_PASS_RE = re.compile(
+    r"全部(?:检查)?(?:已)?通过|全部符合|均(?:已)?通过(?:检查|验收)|都(?:已)?(?:检查)?通过|无任何偏差|没有发现任何问题"
+)
 
 
 def _parse_small_int(token: str) -> int | None:
@@ -140,7 +147,12 @@ def contradicts_output_facts(text: str, state: dict) -> bool:
     records = _output_summary_records(state)
     if not records or not text:
         return False
-    if _FALSE_NO_DELIVERY_RE.search(text):
+    if _GLOBAL_NO_DELIVERY_RE.search(text):
+        return True
+    if _LOCAL_NO_DELIVERY_RE.search(text) and not _PARTIAL_DELIVERY_RE.search(text):
+        return True
+    has_fail = any(rec["check"].get("status") == "fail" for rec in records)
+    if has_fail and _FALSE_ALL_PASS_RE.search(text):
         return True
     actual_counts = {rec["repairs"] for rec in records} | {sum(rec["repairs"] for rec in records)}
     for match in _REPAIR_COUNT_RE.finditer(text):

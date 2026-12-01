@@ -6076,9 +6076,8 @@ function sanitizeAgentToolError(message) {
   var text = String(message || '').trim();
   if (!text) return '';
   var m = text.match(AGENT2_PY_EXCEPTION_RE);
-  if (!m) return text;
-  var body = text.slice(m[0].length).trim();
-  if (!body || AGENT2_BUG_EXCEPTION_KINDS[m[1]] && !/[\u4e00-\u9fff]/.test(body)) {
+  var body = m ? text.slice(m[0].length).trim() : text;
+  if (!body || !/[\u4e00-\u9fff]/.test(body)) {
     return '处理失败，请稍后重试。';
   }
   return body;
@@ -6090,7 +6089,7 @@ function isInternalAgentToolError(tool, result) {
   if (Array.isArray(result.images) && result.images.length || Array.isArray(result.files) && result.files.length || result.zip_url) {
     return false;
   }
-  var isStepTool = Boolean(AGENT2_STEP_TOOLS[tool] || tool === 'run_skill_script');
+  var isStepTool = Boolean(AGENT2_STEP_TOOLS[tool]);
   if (!isStepTool && Array.isArray(result.failed) && result.failed.length) return false;
   if (result.hidden === true || result.internal === true) return true;
   if (result.submitted === false) return true;
@@ -6713,7 +6712,7 @@ const AgentToolCard = ({
       lineHeight: 1.5,
       wordBreak: 'break-word'
     }
-  }, sanitizeAgentToolError(result.error)) : null, !(AGENT2_STEP_TOOLS[m.tool] || m.tool === 'run_skill_script') && failedItems.map(function (f, fi) {
+  }, sanitizeAgentToolError(result.error)) : null, !AGENT2_STEP_TOOLS[m.tool] && failedItems.map(function (f, fi) {
     return /*#__PURE__*/React.createElement("div", {
       key: 'f' + fi,
       style: {

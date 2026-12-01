@@ -262,6 +262,90 @@ class Agent2UserFacingSanitizationTest(unittest.TestCase):
         })
         self.assertEqual(normal["payload"]["text"], "已为你生成 4 张海报，需要调整哪里可以随时告诉我。")
 
+        fail_receipt = "\n".join([
+            "海报 [img_db64f50bd1]：已生成，返修 0 次，检查发现待确认偏差，原图 1086x1448。待确认：背景为绿色",
+            "换行的补充证据",
+            "方案二 [img_1e27d52ca3]：已生成，返修 1 次，检查未发现明确偏差，原图 1086x1448。",
+        ])
+        sanitized_fail = user_facing.sanitize_event_for_client({
+            "seq": 10,
+            "type": "turn.finished",
+            "payload": {"text": fail_receipt},
+        })
+        self.assertEqual(
+            sanitized_fail["payload"]["text"],
+            "已为你生成 2 张图片，部分细节仍有待确认，请查看上方结果。",
+        )
+
+    def test_sanitize_tool_started_and_step_results_strip_internal_payloads(self):
+        script_started = user_facing.sanitize_event_for_client({
+            "seq": 20,
+            "type": "tool.started",
+            "payload": {
+                "call_id": "s1",
+                "tool": "run_skill_script",
+                "args": {
+                    "name": "kids-lookbook",
+                    "script": "scripts/query_action_packs.py",
+                    "args": ["--age", "大童"],
+                    "input_text": "secret",
+                },
+            },
+        })
+        self.assertEqual(script_started["payload"]["args"], {"name": "kids-lookbook"})
+
+        analyze_started = user_facing.sanitize_event_for_client({
+            "seq": 21,
+            "type": "tool.started",
+            "payload": {
+                "call_id": "s2",
+                "tool": "analyze_image",
+                "args": {"image_id": "img_abc", "question": "检查人物和动作细节"},
+            },
+        })
+        self.assertEqual(analyze_started["payload"]["args"], {})
+
+        skill_img_started = user_facing.sanitize_event_for_client({
+            "seq": 22,
+            "type": "tool.started",
+            "payload": {
+                "call_id": "s3",
+                "tool": "use_skill_image",
+                "args": {"name": "kids-lookbook", "paths": ["assets/0001.jpg", "assets/0002.jpg"]},
+            },
+        })
+        self.assertEqual(skill_img_started["payload"]["args"]["name"], "kids-lookbook")
+        self.assertEqual(len(skill_img_started["payload"]["args"]["paths"]), 2)
+        self.assertNotIn("assets/0001.jpg", skill_img_started["payload"]["args"]["paths"])
+
+        table_finished = user_facing.sanitize_event_for_client({
+            "seq": 23,
+            "type": "tool.finished",
+            "payload": {
+                "call_id": "s4",
+                "tool": "read_table",
+                "ok": True,
+                "result": {"file": "price.xlsx", "sheets": [{"rows": []}], "表格自身算不通的行": [2]},
+            },
+        })
+        self.assertEqual(table_finished["payload"]["result"], {})
+
+        skill_img_finished = user_facing.sanitize_event_for_client({
+            "seq": 24,
+            "type": "tool.finished",
+            "payload": {
+                "call_id": "s5",
+                "tool": "use_skill_image",
+                "ok": True,
+                "result": {"images": [{"id": "img_1", "path": "assets/0001.jpg"}]},
+            },
+        })
+        self.assertNotIn("images", skill_img_finished["payload"]["result"])
+
+    def test_sanitize_tool_error_handles_raw_english_network_errors(self):
+        for raw in ("Connection reset by peer", "HTTP 502 Bad Gateway", "RuntimeError: upstream 503"):
+            self.assertEqual(user_facing.sanitize_tool_error(raw), "处理失败，请稍后重试。")
+
     def test_sanitize_turn_error_hides_raw_english_exceptions(self):
         for raw in ("Expecting value: line 1 column 1 (char 0)", "Connection reset by peer", "HTTP 502 Bad Gateway"):
             self.assertEqual(user_facing.sanitize_turn_error(raw), "处理时遇到异常，请稍后重试。")

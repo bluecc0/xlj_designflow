@@ -84,15 +84,24 @@ class ExecutionStateTests(unittest.TestCase):
 
     def test_normal_reply_after_output_inspection_is_not_overridden(self):
         state = {
-            "outputs": {"img_1": {"label": "方案一"}},
-            "inspections": {"img_1": {"status": "pass"}},
+            "outputs": {"img_1": {"label": "方案一"}, "img_2": {"label": "方案二"}},
+            "inspections": {"img_1": {"status": "pass"}, "img_2": {"status": "pass"}},
         }
         self.assertFalse(execution_state.contradicts_output_facts("已为你生成方案一，请查看上方图片。", state))
+        self.assertFalse(execution_state.contradicts_output_facts("已为你生成 2 张，第 3 张因超时未能交付。", state))
+        self.assertFalse(execution_state.contradicts_output_facts("已生成 2 张，没有未交付项。", state))
         self.assertTrue(execution_state.contradicts_output_facts("第1张返修三次失败，没有交付", state))
         summary = execution_state.user_facing_output_summary(state)
         self.assertNotIn("img_1", summary)
         self.assertNotIn("返修", summary)
         self.assertNotIn("尚未完成检查", summary)
+
+        fail_state = {
+            "outputs": {"img_1": {"label": "海报"}},
+            "inspections": {"img_1": {"status": "fail", "issues": [{"requirement": "红底", "evidence": "绿底"}]}},
+        }
+        self.assertTrue(execution_state.contradicts_output_facts("全部检查通过，请查看上方图片。", fail_state))
+        self.assertFalse(execution_state.contradicts_output_facts("海报已生成，但背景色与要求有偏差，请确认是否调整。", fail_state))
 
     def test_short_clarification_answer_keeps_its_output_scope(self):
         history = execution_state.conversation_requirements([
