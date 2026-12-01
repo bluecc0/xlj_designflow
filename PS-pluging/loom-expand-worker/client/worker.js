@@ -120,42 +120,10 @@
   // ─── Adobe IMS 登录态探测（用于精准识别账号掉登录） ──
 
   function probeAdobeImsAuth() {
-    var cep = window.__adobe_cep__;
-    if (!cep) {
-      return { signedIn: null, detail: "cep_unavailable" };
+    if ($W && $W.imsProbe && typeof $W.imsProbe.probeAdobeImsAuth === "function") {
+      return $W.imsProbe.probeAdobeImsAuth(window.__adobe_cep__);
     }
-    try {
-      if (typeof cep.getCurrentImsUserId === "function") {
-        var uid = String(cep.getCurrentImsUserId() || "").trim();
-        if (uid) {
-          return { signedIn: true, detail: "ims_user_present" };
-        }
-        return { signedIn: false, detail: "ims_user_empty" };
-      }
-    } catch (e1) {
-      return { signedIn: false, detail: "ims_query_error:" + String((e1 && e1.message) || e1) };
-    }
-    try {
-      if (typeof cep.imsConnect === "function" && typeof cep.imsFetchAccounts === "function") {
-        var ref = cep.imsConnect();
-        if (!ref) {
-          return { signedIn: false, detail: "ims_connect_empty" };
-        }
-        var accountsRaw = "";
-        try {
-          accountsRaw = String(cep.imsFetchAccounts(ref, "AdobeID") || "").trim();
-        } finally {
-          try { if (typeof cep.imsDisconnect === "function") cep.imsDisconnect(ref); } catch (_dcErr) {}
-        }
-        if (!accountsRaw || accountsRaw === "<UserAccounts/>" || accountsRaw === "{}") {
-          return { signedIn: false, detail: "ims_accounts_empty" };
-        }
-        return { signedIn: true, detail: "ims_accounts_present" };
-      }
-    } catch (e2) {
-      return { signedIn: null, detail: "ims_probe_exception:" + String((e2 && e2.message) || e2) };
-    }
-    return { signedIn: null, detail: "ims_api_not_exposed" };
+    return { signedIn: null, detail: "ims_probe_not_loaded" };
   }
 
   function makeCodedError(message, code) {
