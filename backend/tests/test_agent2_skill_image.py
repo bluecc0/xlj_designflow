@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from PIL import Image
 
@@ -94,7 +94,8 @@ class UseSkillImageTest(unittest.TestCase):
             return {"index": index, "id": f"img_{index}", "url": "/x"}
 
         per_item = [{"prompt": "a", "reference_image_ids": [ref_id]}, {"prompt": "b", "reference_image_ids": [ref_id]}]
-        with patch.object(a2tools, "_generate_one", fake_one):
+        with patch.object(a2tools, "_generate_one", fake_one), \
+             patch.object(a2tools, "check_submission", AsyncMock(return_value=None)):
             ok = asyncio.run(a2tools.generate_image(self.ctx, {"images": per_item}))
         self.assertEqual(len(ok["images"]), 2)
 

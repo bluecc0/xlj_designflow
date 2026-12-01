@@ -75,6 +75,15 @@ def pre_submission_result(result: dict) -> bool:
                     "submission_rejected", "submission_needs_confirmation"})))
 
 
+def _submission_stop_message(generated_ids: set[str], execution_attempted: bool) -> str:
+    if generated_ids:
+        return (f"本轮已生成 {len(generated_ids)} 张图片，后续请求未能提交；已有结果已保留，"
+                "请查看已有结果，避免重复提交整批任务。")
+    if execution_attempted:
+        return "本轮已有图片处理记录，后续请求未能提交；请先核对已有任务状态，避免重复提交。"
+    return "提交前核对仍未通过，图片任务尚未提交；已保留材料和参数，请稍后续接，无需重新上传。"
+
+
 def reconcile_submission_state(state: dict, events: list[dict], turn_id: str) -> None:
     """Repair old preflight-only checkpoints, never infer nonpayment from missing outputs."""
     if state.get("images") or state.get("generated_ids") or state.get("outputs"):
@@ -409,7 +418,7 @@ async def run_loop(
             await emit("message.reset", {})
             count = int(state.get("submission_corrections", 0))
             if count >= 2:
-                raise RuntimeError("提交前核对仍未通过，图片任务尚未提交；已保留材料和参数，请稍后续接，无需重新上传。")
+                raise RuntimeError(_submission_stop_message(generated_ids, execution_attempted))
             state["submission_corrections"] = count + 1
             note = {"role": "system", "content": "上一笔图片请求在付费前被参数/预检拒绝，尚未提交，不能结束成已完成。"
                     "依据工具的明确反馈修正后重新调用；不要更换用户素材、跳过预检或要求重传已有图片。"
@@ -505,7 +514,7 @@ async def run_loop(
                     if result.get("code") == "submission_rejected" and result.get("submitted") is False:
                         state["submission_rejections"] = int(state.get("submission_rejections", 0)) + 1
                         if state["submission_rejections"] >= 6:
-                            raise RuntimeError("提交前核对连续未通过，已停止纠错，未新增付费任务；材料仍保留在会话中。")
+                            raise RuntimeError(_submission_stop_message(generated_ids, execution_attempted))
                 if call["name"] == "generate_image" and isinstance(result, dict):
                     generated_ids.update(i["id"] for i in result.get("images", [])
                                          if isinstance(i, dict) and i.get("id"))
