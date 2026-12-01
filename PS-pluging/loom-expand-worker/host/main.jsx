@@ -1,0 +1,421 @@
+#target photoshop
+
+if (typeof $._loomExpandWorker === "undefined") {
+  $._loomExpandWorker = {};
+}
+
+$._loomExpandWorker._escape = function (v) {
+  return String(v).replace(/\\/g, "\\\\").replace(/"/g, "\\\"").replace(/\r/g, "\\r").replace(/\n/g, "\\n");
+};
+
+$._loomExpandWorker._stringify = function (val) {
+  if (val === null || typeof val === "undefined") return "null";
+  var t = typeof val;
+  if (t === "string") return "\"" + $._loomExpandWorker._escape(val) + "\"";
+  if (t === "number" || t === "boolean") return String(val);
+  if (val instanceof Array) {
+    var arr = [];
+    for (var i = 0; i < val.length; i += 1) arr.push($._loomExpandWorker._stringify(val[i]));
+    return "[" + arr.join(",") + "]";
+  }
+  var pairs = [];
+  for (var k in val) {
+    if (val.hasOwnProperty(k) && typeof val[k] !== "undefined") {
+      pairs.push("\"" + $._loomExpandWorker._escape(k) + "\":" + $._loomExpandWorker._stringify(val[k]));
+    }
+  }
+  return "{" + pairs.join(",") + "}";
+};
+
+$._loomExpandWorker._ok = function (data) {
+  return $._loomExpandWorker._stringify({ ok: true, data: data });
+};
+
+$._loomExpandWorker._err = function (message, code, extra) {
+  var payload = {
+    ok: false,
+    error: String(message || "Photoshop 执行失败"),
+    errorCode: code || "PS_EXEC_FAILED"
+  };
+  if (extra && typeof extra === "object") {
+    for (var k in extra) {
+      if (extra.hasOwnProperty(k) && typeof extra[k] !== "undefined") {
+        payload[k] = extra[k];
+      }
+    }
+  }
+  return $._loomExpandWorker._stringify(payload);
+};
+
+$._loomExpandWorker._classifyExpandError = function (step, e) {
+  var rawMsg = String((e && e.message) || e || "").replace(/\s+/g, " ").replace(/^\s+|\s+$/g, "");
+  var errNum = (e && typeof e.number !== "undefined" && e.number !== null) ? Number(e.number) : null;
+  var errLine = (e && typeof e.line !== "undefined" && e.line !== null) ? Number(e.line) : null;
+  var numTag = errNum !== null ? ("#" + errNum + " ") : "";
+  var detail = numTag + (rawMsg || "未返回错误详情");
+  var stepName = step || "unknown";
+
+  if (/sign\s*in|log\s*in|logged\s*out|adobe\s*id|ims|unauthoriz|auth|session\s*expir|未登录|掉登录|登录|账号|会话过期/i.test(rawMsg)) {
+    return {
+      code: "PS_AUTH_EXPIRED",
+      message: "Photoshop Adobe 账号未登录或登录已失效（step=" + stepName + ", " + detail + "）",
+      step: stepName,
+      psErrorNumber: errNum,
+      psErrorLine: errLine,
+      rawError: rawMsg
+    };
+  }
+  if (/credit|quota|subscription|license|entitlement|billing|plan|积分|额度|订阅|许可/i.test(rawMsg)) {
+    return {
+      code: "PS_CREDITS_EXHAUSTED",
+      message: "Photoshop 订阅或生成额度不足（step=" + stepName + ", " + detail + "）",
+      step: stepName,
+      psErrorNumber: errNum,
+      psErrorLine: errLine,
+      rawError: rawMsg
+    };
+  }
+  if (/guideline|violation|policy|safety|inappropriate|flagged|违反|准则|政策|安全/i.test(rawMsg)) {
+    return {
+      code: "PS_CONTENT_VIOLATION",
+      message: "触发 Adobe Firefly 内容安全限制（step=" + stepName + ", " + detail + "）",
+      step: stepName,
+      psErrorNumber: errNum,
+      psErrorLine: errLine,
+      rawError: rawMsg
+    };
+  }
+  if (/network|offline|internet|connect|timed?\s*out|service\s*unavailable|server\s*error|firefly|网络|连接|脱机|离线|服务器|超时/i.test(rawMsg)) {
+    return {
+      code: "PS_NETWORK_ERROR",
+      message: "Photoshop 无法连接 Adobe Firefly 服务（step=" + stepName + ", " + detail + "）",
+      step: stepName,
+      psErrorNumber: errNum,
+      psErrorLine: errLine,
+      rawError: rawMsg
+    };
+  }
+
+  // 在无界面 Worker（DialogModes.NO）下，syntheticFill 报 8007 / -128 / "用户取消了操作" 并非人工取消，
+  // 而是 Photoshop 试图弹出登录/授权/错误弹窗时被静默拦截中止。
+  var isSuppressedCancel = (errNum === 8007 || errNum === -128 || /user\s*cancell?ed|用户取消/i.test(rawMsg));
+  if (stepName === "synthetic_fill" && isSuppressedCancel) {
+    return {
+      code: "PS_GENERATIVE_ABORTED",
+      message: "Photoshop 静默中止了生成式扩展（常见原因：订阅机 Adobe 账号掉登录/未登录、授权弹窗被拦截或 Firefly 不可用；原始返回: " + detail + "）",
+      step: stepName,
+      psErrorNumber: errNum,
+      psErrorLine: errLine,
+      rawError: rawMsg
+    };
+  }
+  if (stepName === "synthetic_fill" && /not\s*currently\s*available|不可用|当前不可用/i.test(rawMsg)) {
+    return {
+      code: "PS_FIREFLY_UNAVAILABLE",
+      message: "Photoshop 生成式扩展命令当前不可用（常见原因：未登录 Adobe 账号、未联网或当前文档不支持；原始返回: " + detail + "）",
+      step: stepName,
+      psErrorNumber: errNum,
+      psErrorLine: errLine,
+      rawError: rawMsg
+    };
+  }
+  if (stepName === "synthetic_fill") {
+    return {
+      code: "PS_SYNTHETIC_FILL_FAILED",
+      message: "Photoshop 生成式扩展执行失败（" + detail + "）",
+      step: stepName,
+      psErrorNumber: errNum,
+      psErrorLine: errLine,
+      rawError: rawMsg
+    };
+  }
+  if (stepName === "open_input") {
+    return {
+      code: "PS_INPUT_OPEN_FAILED",
+      message: "打开待扩展原图失败（" + detail + "）",
+      step: stepName,
+      psErrorNumber: errNum,
+      psErrorLine: errLine,
+      rawError: rawMsg
+    };
+  }
+  if (stepName === "preprocess" || stepName === "expand_canvas" || stepName === "select_region") {
+    return {
+      code: "PS_CANVAS_PREP_FAILED",
+      message: "画布预处理失败（step=" + stepName + ", " + detail + "）",
+      step: stepName,
+      psErrorNumber: errNum,
+      psErrorLine: errLine,
+      rawError: rawMsg
+    };
+  }
+  if (stepName === "export_variants" || stepName === "export_psd") {
+    return {
+      code: "PS_EXPORT_FAILED",
+      message: "导出扩展结果失败（step=" + stepName + ", " + detail + "）",
+      step: stepName,
+      psErrorNumber: errNum,
+      psErrorLine: errLine,
+      rawError: rawMsg
+    };
+  }
+  return {
+    code: "PS_EXEC_FAILED",
+    message: "Photoshop 执行失败（step=" + stepName + ", " + detail + "）",
+    step: stepName,
+    psErrorNumber: errNum,
+    psErrorLine: errLine,
+    rawError: rawMsg
+  };
+};
+
+$._loomExpandWorker._readJsonFile = function (filePath) {
+  var f = new File(filePath);
+  if (!f.exists) throw new Error("Payload file not found: " + filePath);
+  f.encoding = "UTF8";
+  if (!f.open("r")) throw new Error("Unable to open payload file: " + filePath);
+  var raw = f.read();
+  f.close();
+  return raw ? eval("(" + raw + ")") : {};
+};
+
+$._loomExpandWorker._withPixels = function (fn) {
+  var prevUnits = app.preferences.rulerUnits;
+  var prevDialogs = app.displayDialogs;
+  app.preferences.rulerUnits = Units.PIXELS;
+  app.displayDialogs = DialogModes.NO;
+  try {
+    return fn();
+  } finally {
+    app.preferences.rulerUnits = prevUnits;
+    app.displayDialogs = prevDialogs;
+  }
+};
+
+$._loomExpandWorker.invokeFromPath = function (methodName, payloadPath) {
+  try {
+    var fn = $._loomExpandWorker[methodName];
+    if (typeof fn !== "function") throw new Error("Unknown host method: " + methodName);
+    var args = payloadPath ? $._loomExpandWorker._readJsonFile(payloadPath) : {};
+    return fn(args);
+  } catch (e) {
+    return $._loomExpandWorker._err(e.message || e.toString());
+  }
+};
+
+$._loomExpandWorker.getHostInfo = function () {
+  return $._loomExpandWorker._ok({
+    psVersion: String(app.version || "unknown"),
+    openDocuments: app.documents ? app.documents.length : 0
+  });
+};
+
+// ─── 原生 Generative Expand ActionManager 封装 ────────────
+// Phase 1 Spike 注意：不同 PS 25.x / 26.x 小版本的 Firefly 内部 descriptor
+// 可能有细微差异。若本机实测报错，请用 ScriptingListener 录制一次 Generative Expand
+// 并替换 _executeGenerativeFillDescriptor 中的 ActionDescriptor 即可。
+
+$._loomExpandWorker._unlockBackgroundLayer = function (doc) {
+  try {
+    if (doc.activeLayer && doc.activeLayer.isBackgroundLayer) {
+      doc.activeLayer.isBackgroundLayer = false;
+    }
+  } catch (_e) {}
+};
+
+$._loomExpandWorker._expandCanvasWithPadding = function (doc, pad) {
+  var w = Math.round(Number(doc.width.as("px")));
+  var h = Math.round(Number(doc.height.as("px")));
+  var top = Math.max(0, Math.round(Number(pad.top) || 0));
+  var right = Math.max(0, Math.round(Number(pad.right) || 0));
+  var bottom = Math.max(0, Math.round(Number(pad.bottom) || 0));
+  var left = Math.max(0, Math.round(Number(pad.left) || 0));
+
+  // 分步扩展画布以支持任意四边不对称 padding
+  if (left > 0) {
+    doc.resizeCanvas(UnitValue(w + left, "px"), UnitValue(h, "px"), AnchorPosition.MIDDLERIGHT);
+    w += left;
+  }
+  if (right > 0) {
+    doc.resizeCanvas(UnitValue(w + right, "px"), UnitValue(h, "px"), AnchorPosition.MIDDLELEFT);
+    w += right;
+  }
+  if (top > 0) {
+    doc.resizeCanvas(UnitValue(w, "px"), UnitValue(h + top, "px"), AnchorPosition.BOTTOMCENTER);
+    h += top;
+  }
+  if (bottom > 0) {
+    doc.resizeCanvas(UnitValue(w, "px"), UnitValue(h + bottom, "px"), AnchorPosition.TOPCENTER);
+    h += bottom;
+  }
+
+  return { width: w, height: h, origLeft: left, origTop: top, origRight: w - right, origBottom: h - bottom };
+};
+
+$._loomExpandWorker._selectExpandedRegion = function (doc, origRect) {
+  // 选中原图区域并反选 → 得到外扩的空白区域（向内略微羽化/重叠 2px 保证接缝无缝衔接）
+  var overlap = 2;
+  var l = Math.min(origRect.origRight - 1, origRect.origLeft + overlap);
+  var t = Math.min(origRect.origBottom - 1, origRect.origTop + overlap);
+  var r = Math.max(l + 1, origRect.origRight - overlap);
+  var b = Math.max(t + 1, origRect.origBottom - overlap);
+  doc.selection.select([[l, t], [r, t], [r, b], [l, b]]);
+  doc.selection.invert();
+};
+
+$._loomExpandWorker._executeGenerativeFillDescriptor = function (promptText) {
+  var desc = new ActionDescriptor();
+  var ref = new ActionReference();
+  ref.putEnumerated(charIDToTypeID("Dcmn"), charIDToTypeID("Ordn"), charIDToTypeID("Trgt"));
+  desc.putReference(charIDToTypeID("null"), ref);
+  desc.putString(stringIDToTypeID("prompt"), String(promptText || ""));
+  desc.putString(stringIDToTypeID("serviceID"), "clio");
+  desc.putString(stringIDToTypeID("workflow"), "out_painting");
+  desc.putEnumerated(
+    stringIDToTypeID("dualCrop"),
+    stringIDToTypeID("dualCrop"),
+    stringIDToTypeID("dualCrop")
+  );
+  executeAction(stringIDToTypeID("syntheticFill"), desc, DialogModes.NO);
+};
+
+$._loomExpandWorker._selectVariationIndex = function (index, totalCount) {
+  // 来自 PS 26.0.0 ScriptingListener 实测录制的精确 ActionDescriptor
+  var desc = new ActionDescriptor();
+  var ref = new ActionReference();
+  ref.putEnumerated(charIDToTypeID("Lyr "), charIDToTypeID("Ordn"), charIDToTypeID("Trgt"));
+  desc.putReference(charIDToTypeID("null"), ref);
+  desc.putInteger(stringIDToTypeID("index"), index);
+  desc.putInteger(stringIDToTypeID("remainingVariationsCount"), totalCount || 3);
+  executeAction(stringIDToTypeID("selectGeneratedVariation"), desc, DialogModes.NO);
+};
+
+$._loomExpandWorker._exportCurrentDocPreview = function (doc, outputPath, format, quality) {
+  var dup = doc.duplicate();
+  try {
+    dup.flatten();
+    var outFile = new File(outputPath);
+    if (format === "png") {
+      var pngOpt = new PNGSaveOptions();
+      pngOpt.compression = 6;
+      pngOpt.interlaced = false;
+      dup.saveAs(outFile, pngOpt, true, Extension.LOWERCASE);
+    } else {
+      var jpgOpt = new JPEGSaveOptions();
+      jpgOpt.quality = Math.max(1, Math.min(12, Math.round((Number(quality) || 92) / 100 * 12)));
+      jpgOpt.matte = MatteType.NONE;
+      dup.saveAs(outFile, jpgOpt, true, Extension.LOWERCASE);
+    }
+  } finally {
+    try { dup.close(SaveOptions.DONOTSAVECHANGES); } catch (_e) {}
+  }
+};
+
+$._loomExpandWorker._exportCurrentDocLayeredPsd = function (doc, psdPath) {
+  // 保留原生分层结构（hasUserMask=true, isSyntheticFill=true），使用 asCopy=true 不改变当前文档状态
+  var psdFile = new File(psdPath);
+  var psdOpt = new PhotoshopSaveOptions();
+  psdOpt.layers = true;
+  psdOpt.alphaChannels = true;
+  psdOpt.embedColorProfile = true;
+  psdOpt.maximizeCompatibility = true;
+  doc.saveAs(psdFile, psdOpt, true, Extension.LOWERCASE);
+};
+
+$._loomExpandWorker.runGenerativeExpand = function (args) {
+  var doc = null;
+  var step = "init";
+  try {
+    return $._loomExpandWorker._ok($._loomExpandWorker._withPixels(function () {
+      step = "open_input";
+      var inputFile = new File(args.inputPath);
+      if (!inputFile.exists) throw new Error("输入原图不存在: " + args.inputPath);
+
+      var spec = args.spec || {};
+      var pad = spec.padding || { top: 0, right: 0, bottom: 0, left: 0 };
+      var format = (spec.output_format === "png") ? "png" : "jpg";
+      var quality = Number(spec.quality || 92);
+      var returnAll = spec.return_all_variants !== false;
+
+      doc = app.open(inputFile);
+
+      // 1. 色彩与图层预处理（RGB 8-bit + sRGB + 解锁背景层）
+      step = "preprocess";
+      if (doc.mode !== DocumentMode.RGB) doc.changeMode(ChangeMode.RGB);
+      if (doc.bitsPerChannel !== BitsPerChannelType.EIGHT) doc.bitsPerChannel = BitsPerChannelType.EIGHT;
+      try { doc.convertProfile("sRGB IEC61966-2.1", Intent.RELATIVECOLORIMETRIC, true, false); } catch (_iccErr) {}
+      $._loomExpandWorker._unlockBackgroundLayer(doc);
+
+      // 2. 扩展画布并选中外扩空白区
+      step = "expand_canvas";
+      var expanded = $._loomExpandWorker._expandCanvasWithPadding(doc, pad);
+      step = "select_region";
+      $._loomExpandWorker._selectExpandedRegion(doc, expanded);
+
+      // 3. 执行 Adobe 原生 Generative Expand
+      step = "synthetic_fill";
+      $._loomExpandWorker._executeGenerativeFillDescriptor(spec.prompt || "");
+
+      // 4. 导出 1~3 个原生变体预览图，并只保存 1 份原生分层 PSD（内嵌全部 3 个变体 + 原生蒙版）
+      step = "export_variants";
+      var exported = [];
+      var maxVariants = returnAll ? 3 : 1;
+      var variantWarning = "";
+      for (var i = 0; i < maxVariants; i += 1) {
+        if (i > 0) {
+          try {
+            $._loomExpandWorker._selectVariationIndex(i, 3);
+          } catch (varErr) {
+            variantWarning = "PS " + app.version + " 变体切换不可用（" + (varErr.message || varErr.toString()) + "），仅导出 " + exported.length + "/" + maxVariants + " 个变体";
+            break;
+          }
+        }
+        var previewPath = args.outputDir + "/v" + i + "." + format;
+        $._loomExpandWorker._exportCurrentDocPreview(doc, previewPath, format, quality);
+        exported.push({
+          variantIndex: i,
+          previewPath: previewPath
+        });
+      }
+
+      // 切回默认变体 0 后只保存 1 份分层 PSD，避免传输 3 份重复 PSD
+      step = "export_psd";
+      if (exported.length > 1) {
+        try {
+          $._loomExpandWorker._selectVariationIndex(0, 3);
+        } catch (_resetVarErr) {}
+      }
+      var resultPsdPath = args.outputDir + "/result.psd";
+      $._loomExpandWorker._exportCurrentDocLayeredPsd(doc, resultPsdPath);
+
+      step = "cleanup";
+      doc.close(SaveOptions.DONOTSAVECHANGES);
+      doc = null;
+
+      if (args.purgeAfter) {
+        try { app.purge(PurgeTarget.ALLCACHES); } catch (_pErr) {}
+      }
+
+      return {
+        variants: exported,
+        psdPath: resultPsdPath,
+        width: expanded.width,
+        height: expanded.height,
+        requested_variants: maxVariants,
+        variants_complete: exported.length >= maxVariants,
+        variant_warning: variantWarning
+      };
+    }));
+  } catch (e) {
+    if (doc) {
+      try { doc.close(SaveOptions.DONOTSAVECHANGES); } catch (_ce) {}
+    }
+    var info = $._loomExpandWorker._classifyExpandError(step, e);
+    return $._loomExpandWorker._err(info.message, info.code, {
+      step: info.step,
+      psErrorNumber: info.psErrorNumber,
+      psErrorLine: info.psErrorLine,
+      rawError: info.rawError
+    });
+  }
+};
