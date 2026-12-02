@@ -13,6 +13,7 @@ FIELDS = frozenset({
     "submission_blocked",
     "continuation_required",
     "submission_confirmation", "approved_alternative",
+    "workflow_id",
 })
 
 

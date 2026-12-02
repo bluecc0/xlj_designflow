@@ -24,6 +24,7 @@ from .tools import build_tools
 from .execution_state import snapshot, restore
 from .skill_workflow import active_context
 from .request_intent import diagnostic_request
+from . import skill_plan
 
 logger = logging.getLogger(__name__)
 
@@ -152,6 +153,13 @@ async def _drive(*, user: dict, session: dict, turn_id: str, messages: list[dict
     full = [system] + messages
     state = {**restore(execution_state or {}), "request": request, "selected_skill": selected_skill}
     state['skill_context'] = active_context(store.list_events(session_id), turn_id)
+    plan = skill_plan.project(store.list_events(session_id))
+    if skill_plan.related(plan, request, selected_skill, turn_id):
+        state['workflow_id'] = plan['id']
+        if not state['skill_context']:
+            state['skill_context'] = plan.get('skill_context') or {}
+        if plan.get('pending') and not diagnostic_request(request):
+            await skill_plan.record_answer(session_id, turn_id, plan['pending'], request)
 
     async def prepare(msgs, force=False):
         view = await _prepare_with_memory(context, msgs, force, user["id"], _user_skill_dir(user))
@@ -160,9 +168,16 @@ async def _drive(*, user: dict, session: dict, turn_id: str, messages: list[dict
             view = view + [{'role': 'system', 'content':
                 '本轮是核查原因，不授权新建付费任务。依据实际工具调用参数和结果解释，不要用看图推测制作流程。'
                 '历史错误只说明当时情况，不得当成本轮新发生的错误；没有证据不得声称技能被截断或已更新。'
-                '用户在看到定像图后说继续，可视为确认该定像并授权原流程下一步，不能据此指责未确认；但不能扩大为接受未提出的替代方案。'
+                '用户在已展示的阶段结果后说继续，可视为确认该阶段并授权原流程下一步，不能据此指责未确认；但不能扩大为接受未提出的替代方案。'
                 + ('本轮允许用load_skill/read_skill_file只读检查本会话曾成功加载的这些技能：'
                    + '、'.join(names) + '。这不授权运行脚本、引入素材或重新生图。' if names else '')}]
+        elif state.get('workflow_id'):
+            current_plan = skill_plan.project(store.list_events(session_id))
+            view = view + [{'role': 'system', 'content': '当前技能的持久执行计划和真实进度（不是新授权）：'
+                + json.dumps(current_plan, ensure_ascii=False) + '\n仅执行已确认且无现有提交记录的步骤。'
+                '每张填写plan_step_id，保留原始参考及声明的依赖图片ID。只执行技能声明的inspect和confirm节点，不新增确认或检查。'
+                '要求核查却未核查时不能称为已验收；已有通过且无需人工确认的步骤直接继续，不要重复询问。'
+                '整套未完成时不得宣称整套完成，不得自行改变技能或用户确定的付费规则。'}]
         return view
 
     title = session.get("title") or next((str(m.get("content"))[:30] for m in messages if m.get("role") == "user"), "")
@@ -320,8 +335,21 @@ async def resume_turn(user: dict, session: dict, turn: dict, answer: str, claime
         "role": "tool", "tool_call_id": pending["call_id"],
         "content": json.dumps({"answer": reply}, ensure_ascii=False)}]
     confirmation = (state.get('execution') or {}).get('submission_confirmation')
+    workflow_answer = await skill_plan.record_answer(session['id'], turn['id'], pending, answer)
+    if workflow_answer == 'edit':
+        call_id = 'workflow_edit_' + uuid.uuid4().hex
+        question = {'question': '已暂停后续执行。请说明希望修改的交付范围或执行条件；已有产物会保留，需要付费重做的部分会先告知并征求同意。',
+                    'options': ['调整交付范围', '调整执行条件', '我来说明具体修改'],
+                    'workflow_id': pending['workflow_id'], 'workflow_action': 'revise_plan'}
+        next_pending = {'call_id': call_id, 'tool': 'ask_user', **question}
+        messages.append({'role': 'assistant', 'content': None, 'tool_calls': [{'id': call_id, 'type': 'function',
+            'function': {'name': 'ask_user', 'arguments': json.dumps(question, ensure_ascii=False)}}]})
+        store.save_session_messages(session['id'], messages)
+        store.update_turn(turn['id'], status='waiting_user', engine_state={'pending': next_pending, 'execution': state.get('execution') or {}})
+        yield sse(store.append_event(session['id'], turn['id'], 'input.required', next_pending))
+        return
     declined = confirmation and re.search(r'^\s*(?:不同意|不允许|不接受|不行|不要(?:替代|改|生成|出图)|别|否|暂不|停止|取消|暂停)', answer)
-    if _PAUSE_ANSWER_RE.search(answer) or declined:
+    if _PAUSE_ANSWER_RE.search(answer) or declined or workflow_answer == 'pause':
         text = "已暂停，原有素材和要求已保留；需要继续时告诉我即可。"
         messages.append({"role": "assistant", "content": text})
         store.save_session_messages(session["id"], messages)
@@ -336,7 +364,9 @@ async def resume_turn(user: dict, session: dict, turn: dict, answer: str, claime
     execution = state.get("execution")
     if execution is None:
         execution = _legacy_execution(user, session["id"], turn["id"])
-    if confirmation:
+    if confirmation and workflow_answer in {'approve', 'confirm', 'resume'}:
+        execution.pop('submission_confirmation', None)
+    elif confirmation:
         options = confirmation.get('options') or []
         approved = answer if answer in options[:1] else ''
         if options and re.fullmatch(r'\s*(?:可以|同意|好的?|行|就这样|允许|接受)[。！!\s]*', answer):

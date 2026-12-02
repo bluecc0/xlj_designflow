@@ -368,6 +368,17 @@ async def run_loop(
     request = str(ctx_base.get("state", {}).get("request") or next(
         (m.get("content") or "" for m in reversed(messages) if m.get("role") == "user"), ""))
     note: dict | None = None
+    async def workflow_pause(question: dict, ignored: list | None = None):
+        for extra in ignored or []:
+            messages.append({'role': 'tool', 'tool_call_id': extra['id'],
+                'content': json.dumps({'error': '本阶段由平台统一进行计划或结果确认，重复提问已忽略'}, ensure_ascii=False)})
+        call_id = 'workflow_' + str(time.time_ns())
+        pending = {'call_id': call_id, 'tool': 'ask_user', **question}
+        messages.append({'role': 'assistant', 'content': None, 'tool_calls': [{'id': call_id, 'type': 'function',
+            'function': {'name': 'ask_user', 'arguments': json.dumps(question, ensure_ascii=False)}}]})
+        await emit('input.required', pending)
+        return TurnResult(status='waiting_user', messages=messages, text=question['question'], pending=pending)
+
     while True:
         step: ModelStep | None = None
         for attempt in range(2):
@@ -409,7 +420,28 @@ async def run_loop(
             messages.remove(note)
         logger.info("[agent2] turn %s step via %s tools=%s", ctx_base.get("turn_id"), step.route,
                     [c["name"] for c in step.tool_calls])
-        unexecuted = (not step.tool_calls and not execution_attempted
+        plan_complete = False
+        if not step.tool_calls and state.get('workflow_id') and not _no_new_image_work(request):
+            from . import skill_plan, store as plan_store
+            question = await skill_plan.advance(ctx_base, tools, messages, emit)
+            if question:
+                return await workflow_pause(question)
+            plan = skill_plan.project(plan_store.list_events(ctx_base['session_id']))
+            if plan and plan.get('complete'):
+                plan_complete = True
+                submission_blocked = False
+                step.text = skill_plan.delivery_text(plan)
+            elif plan and not plan.get('paused'):
+                progress = len(plan['outputs'])
+                if state.get('_workflow_prompted_at') != progress:
+                    state['_workflow_prompted_at'] = progress
+                    note = {'role': 'system', 'content': skill_plan.summary(plan)
+                            + '请继续执行计划中尚未提交、前置已核查确认的步骤；填写plan_step_id，不能只回复完成。不要重复提交已有结果。'}
+                    messages.append(note)
+                    continue
+                return await workflow_pause({'question': skill_plan.summary(plan) + '是否继续执行未完成步骤？',
+                    'options': ['继续执行计划', '暂停'], 'workflow_id': plan['id'], 'workflow_action': 'continue_plan'})
+        unexecuted = (not step.tool_calls and not execution_attempted and not plan_complete
                       and (_unsupported_work_claim(step.text or "", request, messages)
                            or (state.get("continuation_required") and not _no_new_image_work(request))))
         failed_claim = (not step.tool_calls and execution_failed and not execution_succeeded
@@ -493,7 +525,7 @@ async def run_loop(
                 await emit("message.delta", {"text": final_text})
             return TurnResult(status="done", messages=messages, text=final_text)
 
-        if step.text:
+        if step.text and not (state.get('workflow_id') and any(c['name'] == 'ask_user' for c in step.tool_calls)):
             await emit("message.delta", {"text": step.text})
         suspending = [c for c in step.tool_calls if tools.get(c["name"]) and tools[c["name"]].suspends]
         normal = [c for c in step.tool_calls if c not in suspending]
@@ -535,6 +567,35 @@ async def run_loop(
             messages.append({"role": "tool", "tool_call_id": call["id"], "content": content})
         if checkpoint:
             checkpoint(messages)
+        if state.get('workflow_id') and not _no_new_image_work(request):
+            from . import skill_plan, store as plan_store
+            question = await skill_plan.advance(ctx_base, tools, messages, emit)
+            if question:
+                return await workflow_pause(question, suspending)
+            if suspending:
+                allowed = []
+                for call in suspending:
+                    try:
+                        reason = json.loads(call.get('arguments') or '{}').get('reason')
+                    except (ValueError, AttributeError):
+                        reason = None
+                    if reason in {'intent_ambiguity', 'unsupported_capability', 'new_material_conflict'}:
+                        allowed.append(call)
+                    else:
+                        messages.append({'role': 'tool', 'tool_call_id': call['id'], 'content': json.dumps({
+                            'error': '当前步骤没有声明人工确认点，且平台未发现新的待确认问题。请按已明确的技能流程继续，不要额外要求确认；确有新歧义或能力限制时说明reason。'}, ensure_ascii=False)})
+                suspending = allowed
+                if not suspending:
+                    plan = skill_plan.project(plan_store.list_events(ctx_base['session_id']))
+                    progress_key = (plan['id'], len(plan['outputs'])) if plan else None
+                    previous, count = state.get('_redundant_workflow_questions', (None, 0))
+                    count = count + 1 if previous == progress_key else 1
+                    state['_redundant_workflow_questions'] = (progress_key, count)
+                    if count >= 3:
+                        raise RuntimeError('Agent重复要求流程之外的确认，已暂停；已有结果和执行进度已保留，未重复提交图片任务。')
+                    if checkpoint:
+                        checkpoint(messages)
+                    continue
         # A tool-detected material conflict must actually pause, not merely ask
         # the planning model to remember to ask the user on its next step.
         clarification = next((json.loads(content).get("clarification") for content in results

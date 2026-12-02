@@ -6,7 +6,7 @@ from pathlib import PurePosixPath
 from ..model_routing import ModelRoutingError
 from . import store
 from .execution_state import conversation_requirements, scoped_requirements
-from .skill_workflow import active_context, check_workflow_submission
+from .skill_workflow import active_context
 
 
 async def check_submission(ctx, items, shared_ids, *, read_image, encode_image, complete):
@@ -20,10 +20,6 @@ async def check_submission(ctx, items, shared_ids, *, read_image, encode_image, 
         if saved_history:
             history = saved_history
             request = json.dumps(history, ensure_ascii=False)
-    effective = [{**item, 'reference_image_ids': item.get('reference_image_ids') or shared_ids} for item in items]
-    workflow_error = check_workflow_submission(workflow, history, effective)
-    if workflow_error:
-        return workflow_error
     if not ctx.state.get("skill_ref_attempted"):
         return None
     key = json.dumps([request, items, shared_ids, workflow], ensure_ascii=False, sort_keys=True)

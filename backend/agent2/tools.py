@@ -44,6 +44,8 @@ from .submission_preflight import check_submission
 from .image_constraints import explicit_output_parameters, requested_image_count
 from .reference_isolation import action_only, isolate_action, excludes_action_scene
 from .execution_state import conversation_requirements, scoped_requirements
+from . import skill_plan
+from .skill_workflow import active_context
 
 DEFAULT_IMAGE_MODEL = "gpt-image-2.6"
 IMAGE_MODELS = ["gpt-image-2.6", "gpt-image-2.5", "gpt-image-2", "nano-banana-pro", "nano-banana-2.1",
@@ -137,7 +139,7 @@ def create_job_artifact(job: dict, recovered: bool = False) -> tuple[dict, dict]
     if meta.get("reference_image_ids"):
         extra["reference_image_ids"] = meta["reference_image_ids"]
         extra["reference_roles"] = meta.get("reference_roles") or {}
-    for key in ("submission_contract", "repair_of", "root_id"):
+    for key in ("submission_contract", "repair_of", "root_id", "workflow_id", "plan_step_id"):
         if meta.get(key):
             extra[key] = meta[key]
     if operation == "layer_extract":
@@ -162,6 +164,9 @@ def _artifact_event(artifact: dict, recovered: bool = False) -> dict:
            "group_type": artifact["group_type"], "position": artifact["position"], "kind": artifact.get("kind") or "image"}
     if (artifact.get("meta") or {}).get("model"):
         out["model"] = artifact["meta"]["model"]
+    for key in ['workflow_id', 'plan_step_id']:
+        if (artifact.get('meta') or {}).get(key):
+            out[key] = artifact['meta'][key]
     if out["kind"] == "file":
         out["name"] = Path(artifact.get("path") or artifact["url"]).name
         if (artifact.get("meta") or {}).get("layer_count"):
@@ -261,6 +266,8 @@ async def _generate_one(ctx: ToolContext, index: int, item: dict, *, model: str,
     meta["submission_contract"] = item.get("_submission_contract") or {}
     meta["repair_of"] = item.get("repair_of")
     meta["root_id"] = item.get("_root_id")
+    if item.get('_workflow_id'):
+        meta.update(workflow_id=item['_workflow_id'], plan_step_id=item['plan_step_id'])
     # 和普通生图一致：2.6 文生图且提示词要动图时出 GIF
     if model in GPT_IMAGE_26_MODELS and not refs and wants_gif_output(prompt):
         meta["output_format"] = "gif"
@@ -359,7 +366,8 @@ async def _generate_image(ctx: ToolContext, args: dict, release) -> dict:
     items = args.get("images") or []
     if not isinstance(items, list) or not items:
         return {"error": "images 不能为空，至少给出一张图的 prompt"}
-    items = [i for i in items if isinstance(i, dict) and str(i.get("prompt") or "").strip()]
+    items = [{k: v for k, v in i.items() if not k.startswith('_')}
+             for i in items if isinstance(i, dict) and str(i.get("prompt") or "").strip()]
     if len(items) > MAX_IMAGES_PER_CALL:
         return {"error": f"一次最多生成 {MAX_IMAGES_PER_CALL} 张，请分批"}
     used = int(ctx.state.get("images", 0))
@@ -559,6 +567,10 @@ async def _generate_image(ctx: ToolContext, args: dict, release) -> dict:
     submission_items = [{**item, 'reference_image_ids': list(ids), 'model': models[index],
                          'resolution': resolution, 'aspect_ratio': ratio, 'variant': variant}
                         for index, (item, ids) in enumerate(zip(items, effective))]
+    plan_error = skill_plan.submission(ctx, submission_items,
+        active_context(events, ctx.turn_id) or ctx.state.get('skill_context') or {})
+    if plan_error:
+        return plan_error
     submission = await check_submission(ctx, submission_items, shared_ids, read_image=_artifact_bytes,
                                        encode_image=compress_image_to_data_url, complete=routed_chat_completion)
     if submission:
@@ -622,6 +634,14 @@ async def _generate_image(ctx: ToolContext, args: dict, release) -> dict:
             if proposed[key] > 1 + min(2, repair_limit):
                 return {"error": "这组参考图已达到技能返修上限，不能继续付费重做。请如实报告仍未解决的问题。"}
         ctx.state["skill_reference_generations"] = proposed
+    await skill_plan.reserve(ctx, items)
+    active_plan = skill_plan.current(ctx)
+    if active_plan:
+        for item in items:
+            item['_workflow_id'] = active_plan['id']
+            item['prompt'] += '\n来自用户要求和技能流程的执行约束：' + active_plan['constraints']
+            item['_submission_contract'].update(prompt=item['prompt'], execution_constraints=active_plan['constraints'],
+                                                workflow_id=active_plan['id'], plan_step_id=item['plan_step_id'])
     ctx.state["images"] = used + len(items)
     release()  # Reserve atomically; paid jobs can still run concurrently.
     group_type = args.get("group_type") if args.get("group_type") in {"set", "variant"} else None
@@ -802,7 +822,8 @@ SKILL_PLATFORM_NOTE = """
 技能原文可能是为别的 Agent 环境写的，和下面的规定冲突时以这里为准；技能里的审美规律、默认值、检查清单、prompt 写法和硬规则照常使用。
 - 技能要求动手前或拼 prompt 时要读的参考文件、示例，先用 read_skill_file 读完再出图，不要凭技能主文件自己发挥。
 - 技能里提到的生图工具（MCP、API、命令行）都换成 generate_image：画幅传 aspect_ratio，参考图传对话里的图片 ID，用户没指定模型时不传 model。一次调用只有一个画幅，画幅不同的几张按画幅分几次调用；互不依赖的几张放进同一次调用。
-- 交付页数量不等于生图步骤数量。技能要求每格/每视角单独生成、先定像再扩展时必须逐项执行；不能把整页构图描述塞进一次生图替代。先生成定像并请用户确认，后续各张引用已成功生成的定像ID和原图，独立输出按画幅分批。
+- 技能的工作流程是执行依据。读完技能及其指定资料后按实际顺序和依赖执行，不用平台默认值擅自增删步骤。逐图生成不能替换成一次生成拼图；技能未要求的确认、评分、检查或返修，不得自行添加。
+- 多步生图流程可用plan_skill记录交付清单、依赖、所需核查和确认点，步骤ID及内容来自技能而非平台模板；明确的请求直接执行，不额外要求用户批准内部计划。只有意图不明、规则冲突或能力受限需改方案时才询问。使用计划后每张填plan_step_id；不得省略仍未完成的交付项。
 - 执行前区分本平台可完成的步骤与不支持的步骤。普通技能需要拼版脚本时，明确告知无法自动完成该脚本拼版，可建议只交付各张单图，但必须用ask_user等用户明确同意后才能采用这个替代方案；不能用整页生图代替真实排版，不能声称整套已完成。白名单允许的工具以白名单说明为准。
 - 技能规定了 prompt 写法时按技能写，可以写成完整的英文 prompt，不受"以用户原话为主体"的限制；label 写中文的镜头名或内容名。
 - 技能要用产品图、用户给了货号却没给图时，先用 find_product_images 取图再作参考图；只作参考时填 show=false，不把商品图发到对话和画布。
@@ -811,21 +832,19 @@ SKILL_PLATFORM_NOTE = """
 - 技能里要在用户本机运行、写入本机路径或修改技能文件的维护流程（同步素材库、重建索引等），这里做不了：告诉用户需要在自己电脑上运行，完成后重新上传技能。
 - 不写文件：技能要求保存到输出目录、写 prompt 记录、日志或结果表文件时都跳过。平台会把每张图的 prompt 和参数记在卡片上，图片自动放进画布。
 - 不运行脚本，也不改写技能文件。技能要求运行脚本时，先用 read_skill_file 读脚本，读得到就按脚本逻辑自己完成（例如按脚本里的选项随机抽取；查询脚本就用 read_skill_file 读它查的数据文件，按同样的条件自己筛选）；读不到就告诉用户这个功能在这里用不了。
-- 不自评打分，不自动重新生成：技能要求出图后打分迭代时，出完图就交给用户，请用户指出不满意的地方；用户反馈后，按技能的评分表或排错说明找到对应部分，在上一张的 prompt 原文上只替换那部分的句子，其余一字不改，重新生成；不要把上一张图当参考图（会把旧的姿势、构图和光线带过来），除非用户要保持同一个人物或技能要求这样做。技能要求先定调再批量出（例如套图先出主视觉）时，先出定调图，请用户确认后再出其余几张。
+- 只读事实核查与付费返修是两回事：技能要求检查时要对照实际结果和参考资料完成检查，不要求检查时不额外加检查。不能把不允许自动付费重试解释为跳过核查。计划只执行声明的inspect和confirm节点；不支持技能要求的脚本或自动返修时，先说明限制并取得删减或替代授权。已有白名单授权的检查返修按原授权及次数上限执行，不被通用默认规则覆盖。
 - 用户只要提示词、不要出图时，不调用 generate_image，按技能要求的格式（例如中英文各一版）直接在回复里给出完整提示词。
 - 出图后的回复仍按平台规则保持简短，不贴 prompt 和评分表；按默认值补了什么、因检查改了什么，一句话说明。技能列了已知局限且这次画面涉及时，提醒一句并给出技能里写的办法。用户要 prompt 时再给。
 """
 
 
 def _whitelisted_platform_note(skill) -> str:
-    """白名单技能：放开脚本和出图后自检两条限制，其余平台规则不变。"""
+    """按白名单追加脚本及有界返修授权，其余平台规则不变。"""
     scripts = allowed_scripts(skill)
     repairs = self_check_repairs(skill)
     lines = SKILL_PLATFORM_NOTE.splitlines()
     if scripts:
         lines = [line for line in lines if not line.startswith("- 不运行脚本")]
-    if repairs:
-        lines = [line for line in lines if not line.startswith("- 不自评打分")]
     extra = ["", "# 这个技能已加入平台白名单（以下规则优先于上面和通用规则）"]
     if scripts:
         extra.append(
@@ -1080,6 +1099,7 @@ def build_tools() -> dict[str, Tool]:
                      "repair_of": {"type": "string", "description": "返修时填写本轮对应输出的img_ ID，不得按第几张猜测；保留其原始参考图"},
                      "model": {"type": "string", "enum": IMAGE_MODELS,
                                "description": "可选，只用于这一张的模型；用户要用几个模型分别出图对比时，每张填一个"},
+                     'plan_step_id': {'type': 'string', 'description': '执行plan_skill时必填，对应已确认计划中的单图步骤ID'},
                      "reference_image_ids": {"type": "array", "items": {"type": "string"},
                                              "description": "可选，只用于这一张的参考图；修改多张已有图时，每张填它自己的原图 ID"},
                      "reference_roles": {"type": "object", "additionalProperties": {"type": "string"},
@@ -1108,14 +1128,35 @@ def build_tools() -> dict[str, Tool]:
         Tool("ask_user", "向用户提一个问题并给出 2–4 个选项。在不确定用户要做哪件事、该用哪个工具或材料的用途时，"
              "主体不明确（用户没说要表现什么内容，例如只说“生成海报”）时，或缺少必需的业务信息（例如缺少 SKU）时使用；"
              "比例、风格、张数等细节用默认值，不要用来确认方向。"
-             "问出图主体时，选项最后一个固定为“先随便出一张看看”；问要做哪件事时不要加这一项。",
+             "问出图主体时，选项最后一个固定为“先随便出一张看看”；问要做哪件事时不要加这一项。"
+             "已有明确执行计划时，不新增确认点；只有新歧义、能力限制或素材冲突才提问并填写reason。",
              {"type": "object", "properties": {"question": {"type": "string"},
+                 'reason': {'type': 'string', 'enum': ['intent_ambiguity', 'unsupported_capability', 'new_material_conflict']},
                                                "options": {"type": "array", "items": {"type": "string"}, "maxItems": 4}},
               "required": ["question"]},
              ask_user, suspends=True),
         Tool("load_skill", "加载一个技能的完整说明（技能目录里列出的技能）。",
              {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]},
              load_skill),
+        Tool('plan_skill', '记录已读取技能的多步骤生图流程，忠实保留步骤、依赖、核查和确认点。'
+             '明确请求直接执行，不额外添加人工确认或检查；只有需求歧义、规则冲突或尚未获同意的能力限制才needs_confirmation=true。'
+             '仅记录执行清单，不产生图片费用；不能用它改变原技能或已有白名单授权的返修规则。',
+             {'type': 'object', 'properties': {
+                 'name': {'type': 'string'}, 'scope': {'type': 'string', 'description': '交付范围，不能自行缩减或扩大'},
+                 'constraints': {'type': 'string', 'description': '用户明确条件与技能关键约束，不自行增加业务规则'},
+                 'needs_confirmation': {'type': 'boolean', 'description': '仅存在尚待用户决策的歧义、冲突或替代方案时true，已明确的工作false'},
+                 'limitations': {'type': 'array', 'items': {'type': 'string'}, 'description': '尚未获同意的能力限制与替代方案；已接受的限制写入constraints，不重复询问'},
+                 'delivery_note': {'type': 'string', 'description': '实际交付说明及已同意的省略项，不编造完成状态'},
+                 'reference_image_ids': {'type': 'array', 'items': {'type': 'string'}},
+                 'replace_step_ids': {'type': 'array', 'items': {'type': 'string'}, 'description': '仅在用户提出返修时列出原计划需重做的步骤；依赖它的已生成图也需重做，重做前重新确认，不自动付费'},
+                 'steps': {'type': 'array', 'minItems': 1, 'items': {'type': 'object', 'properties': {
+                     'id': {'type': 'string'}, 'label': {'type': 'string'},
+                     'aspect_ratio': {'type': 'string', 'enum': [r for r in ASPECT_RATIOS if r != 'auto']},
+                     'depends_on': {'type': 'array', 'items': {'type': 'string'}},
+                     'confirm': {'type': 'boolean', 'description': '只有技能或用户要求本节点人工确认才true，不得自行增加'},
+                     'inspect': {'type': 'boolean', 'description': '只有技能或用户要求本节点做只读核查才true，不得自行增加'}},
+                     'required': ['id', 'label', 'aspect_ratio', 'depends_on', 'confirm', 'inspect']}},
+             }, 'required': ['name', 'scope', 'constraints', 'needs_confirmation', 'reference_image_ids', 'steps']}, skill_plan.declare),
         Tool("read_skill_file", "读取技能目录里的参考文件，例如 references/xxx.md。",
              {"type": "object", "properties": {"name": {"type": "string"}, "path": {"type": "string"}},
               "required": ["name", "path"]},

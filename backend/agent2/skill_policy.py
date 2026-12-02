@@ -6,7 +6,7 @@ import re
 from . import memory
 from .request_intent import diagnostic_request, workflow_follow_up
 
-SKILL_TOOLS = frozenset({'load_skill', 'read_skill_file', 'run_skill_script', 'use_skill_image'})
+SKILL_TOOLS = frozenset({'load_skill', 'read_skill_file', 'run_skill_script', 'use_skill_image', 'plan_skill'})
 _SKILL = re.compile(r'skills?\b|技能', re.I)
 _DENY = re.compile(r'不要|不得|禁止|不允许|别|不主动|不默认|不自动|do not|don.t|never', re.I)
 _USE = re.compile(r'使用|调用|加载|启用|选择|用|use|load|invoke', re.I)
@@ -41,6 +41,8 @@ def rejection(user_id: str, state: dict, name: str, *, tool: str = '') -> dict |
     if not prohibited and name in active and diagnostic_request(request) and tool in {'load_skill', 'read_skill_file'}:
         return None
     selected = state.get('selected_skill', '')
+    if state.get('workflow_id') and name in active and not diagnostic_request(request):
+        selected = selected or name
     if name in active and workflow_follow_up(request) and not diagnostic_request(request):
         selected = selected or name
     if skill_allowed(user_id, request, name, selected):

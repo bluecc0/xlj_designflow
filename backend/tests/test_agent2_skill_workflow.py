@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, patch
 
 from backend.agent2 import skill_policy
 from backend.agent2.engine import ModelStep, Tool, run_loop, _needs_execution, _no_new_image_work
-from backend.agent2.skill_workflow import active_context, check_workflow_submission
+from backend.agent2.skill_workflow import active_context
 from backend.agent2.submission_preflight import check_submission
 from backend.tests import test_agent2_engine as fixtures
 from backend.tests.test_agent2_engine import FakeModel, _events, _collect
@@ -123,7 +123,7 @@ class SkillWorkflowTests(unittest.IsolatedAsyncioTestCase):
                 emit=emit, ctx_base={'state': {}})
         emit.assert_not_awaited()
 
-    async def test_loaded_skill_without_action_refs_still_checked_before_payment(self):
+    async def test_plain_skill_text_is_not_reinterpreted_by_a_second_model(self):
         ctx = SimpleNamespace(user={'id': 'u'}, session_id='s', turn_id='t1', state={'request': '只做A版'})
         complete = AsyncMock(return_value=SimpleNamespace(json=lambda: {'choices': [{'message': {'content':
             json.dumps({'conflicts': [{'index': 0, 'reason': '每格单独生成，不能生成整页拼图'}]})}}]}))
@@ -132,30 +132,8 @@ class SkillWorkflowTests(unittest.IsolatedAsyncioTestCase):
             result = await check_submission(ctx, [{'prompt': '一次生成7格总览', 'reference_image_ids': ['original']}], [],
                 read_image=lambda *args: self.fail('text workflow check does not need image download'),
                 encode_image=lambda *args: '', complete=complete)
-        self.assertTrue(result['submission_conflicts'])
+        self.assertIsNone(result)
         complete.assert_not_awaited()
-
-    def test_stage_dependencies_and_consent_are_checked_without_a_model(self):
-        content = ('每格单独生成。\n1. **A1 正面头像（5:6）**：先做它。后面所有格都以它和原图为参考。\n'
-                   '2. **A2 主视觉半身（2:3）**：继续。\n## 拼版\npython scripts/assemble_card.py')
-        workflow = {'skills': {'card': {'content': content}}, 'outputs': [], 'started_turn_id': 'new'}
-        history = [{'turn_id': 'old', 'text': '同意只交付单图'}, {'turn_id': 'new', 'text': '制作模卡'}]
-        anchor = {'label': 'A1 定像', 'prompt': '正面肖像', 'aspect_ratio': '4:5', 'reference_image_ids': ['original']}
-        self.assertIn('clarification', check_workflow_submission(workflow, history, [anchor]))
-        history.append({'turn_id': 'new', 'text': '同意只交付单图，允许改用4:5'})
-        self.assertIsNone(check_workflow_submission(workflow, history, [anchor]))
-        child = {'label': 'A2 主视觉半身', 'prompt': '半身像', 'reference_image_ids': ['original']}
-        self.assertIn('submission_conflicts', check_workflow_submission(workflow, history, [child]))
-        workflow['outputs'] = [{'id': 'anchor', 'label': 'A1 定像', 'reference_image_ids': ['original']}]
-        self.assertIn('submission_conflicts', check_workflow_submission(workflow, history, [child]))
-        child['reference_image_ids'].append('anchor')
-        self.assertIsNone(check_workflow_submission(workflow, history, [child]))
-        valid_anchor = {**anchor, 'prompt': 'Single portrait. No collage, no grid.'}
-        self.assertIsNone(check_workflow_submission(workflow, history, [valid_anchor]))
-        self.assertIsNone(check_workflow_submission(workflow, history,
-            [{'label': 'B1 白底正面', 'prompt': '白底头像', 'reference_image_ids': ['original']}]))
-        history.append({'turn_id': 'new', 'text': '不同意替代，保留原要求'})
-        self.assertIn('clarification', check_workflow_submission(workflow, history, [child]))
 
     async def test_plain_generation_does_not_add_workflow_requests(self):
         ctx = SimpleNamespace(state={'request': '红色海报'})

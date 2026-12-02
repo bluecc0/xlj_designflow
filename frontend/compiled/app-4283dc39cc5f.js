@@ -6106,6 +6106,7 @@ function isInternalAgentToolError(tool, result) {
 const AGENT2_STEP_TOOLS = {
   analyze_image: true,
   load_skill: true,
+  plan_skill: true,
   read_skill_file: true,
   use_skill_image: true,
   run_skill_script: true,
@@ -11291,6 +11292,7 @@ const AGENT2_TOOL_LABELS = {
   generate_image: '生成图片',
   analyze_image: '看图',
   load_skill: '加载技能',
+  plan_skill: '执行步骤',
   read_skill_file: '读取技能资料',
   use_skill_image: '读取技能参考图',
   run_skill_script: '运行技能脚本',

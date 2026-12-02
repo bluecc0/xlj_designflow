@@ -1355,7 +1355,7 @@ function isInternalAgentToolError(tool, result) {
 }
 
 // 准备类工具（加载技能、读资料、运行脚本、看图、记忆）连续出现时合并成一张步骤卡，避免一步占一行
-const AGENT2_STEP_TOOLS = { analyze_image: true, load_skill: true, read_skill_file: true, use_skill_image: true, run_skill_script: true, remember: true,
+const AGENT2_STEP_TOOLS = { analyze_image: true, load_skill: true, plan_skill: true, read_skill_file: true, use_skill_image: true, run_skill_script: true, remember: true,
   list_shared_folder: true, read_table: true };
 const groupAgentSteps = function(messages) {
   var out = [];
@@ -5080,7 +5080,7 @@ const Composer = ({ onSend, onStop, onParseTable, onSmartDistribute, isLoading, 
 const AGENT_MODE_KEY = 'designflow_agent_mode_enabled';
 const AGENT2_SESSION_KEY = 'designflow_agent2_session_id';
 const AGENT2_TOOL_LABELS = {
-  generate_image: '生成图片', analyze_image: '看图', load_skill: '加载技能',
+  generate_image: '生成图片', analyze_image: '看图', load_skill: '加载技能', plan_skill: '执行步骤',
   read_skill_file: '读取技能资料', use_skill_image: '读取技能参考图', run_skill_script: '运行技能脚本', list_shared_folder: '查看共享文件夹',
   use_shared_images: '共享盘取图', read_table: '读取表格', check_prices: '价格文案核对', special_compose: '特殊品合成', remember: '记忆',
   remove_background: '抠图', find_product_images: '素材库取图', fill_background: '换底色', upscale_image: '高清放大', vectorize_image: '转矢量图',

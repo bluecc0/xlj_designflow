@@ -126,7 +126,8 @@ class SkillWhitelistTest(unittest.TestCase):
         self.assertIn("scripts/query.py", note)
         self.assertIn("最多返修 2 次", note)
         self.assertNotIn("- 不运行脚本", note)
-        self.assertNotIn("- 不自评打分", note)
+        self.assertIn("只读事实核查与付费返修是两回事", note)
+        self.assertIn("已有白名单授权的检查返修按原授权及次数上限执行", note)
         # 其余平台规则保留
         self.assertIn("- 不写文件", note)
         self.assertIn("- 不运行脚本", SKILL_PLATFORM_NOTE)
@@ -134,7 +135,9 @@ class SkillWhitelistTest(unittest.TestCase):
         self.write_whitelist({"lookbook": {"scripts": ["scripts/query.py"], "self_check": {"enabled": False}}})
         note = _whitelisted_platform_note(self.skill)
         self.assertIn("run_skill_script", note)
-        self.assertIn("- 不自评打分", note)
+        self.assertIn("只读事实核查与付费返修是两回事", note)
+        self.assertNotIn("最多返修", note)
+        self.assertNotIn("这是技能要求的检查返修", note)
         self.assertEqual(skill_whitelist.self_check_repairs(self.skill), 0)
 
     def test_missing_or_invalid_whitelist_means_nothing_is_whitelisted(self) -> None:
