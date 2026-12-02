@@ -89,6 +89,21 @@ logger = logging.getLogger(__name__)
 _MODEL_SEMAPHORES: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, asyncio.Semaphore]] = (
     weakref.WeakKeyDictionary()
 )
+_BACKGROUND_WORKERS: set[asyncio.Task] = set()
+
+
+def _track_background_worker(task: asyncio.Task) -> None:
+    """保持后台任务引用，避免前台超时返回后任务被 GC 或未消费异常。"""
+    _BACKGROUND_WORKERS.add(task)
+
+    def _done(t: asyncio.Task) -> None:
+        _BACKGROUND_WORKERS.discard(t)
+        if not t.cancelled():
+            exc = t.exception()
+            if exc is not None:
+                logger.exception("[agent2] background image worker failed", exc_info=exc)
+
+    task.add_done_callback(_done)
 
 
 def _model_semaphore(model: str) -> asyncio.Semaphore:
@@ -267,50 +282,57 @@ async def _generate_one(ctx: ToolContext, index: int, item: dict, *, model: str,
     # 和普通生图一致：2.6 文生图且提示词要动图时出 GIF
     if model in GPT_IMAGE_26_MODELS and not refs and wants_gif_output(prompt):
         meta["output_format"] = "gif"
+    # 先落库再排队，确保服务在等待并发名额期间重启时，排队中的任务也能被恢复扫描找回
+    if refs:
+        save_user_refs(uid, job_id, refs)
+    save_ai_image_job(job_id=job_id, user_id=uid, status="processing", model=model, prompt=prompt, size=size,
+                      provider="auto", resolution=resolution, original_prompt=written_prompt, resolved_prompt=prompt,
+                      has_reference=bool(refs), reference_count=len(refs), request_meta=meta, created_at=time.time())
     sem = _model_semaphore(model)
-    queued = sem.locked()
-    async with sem:
-        if queued and MODEL_QUEUE_DELAY_SECONDS > 0:
-            await asyncio.sleep(MODEL_QUEUE_DELAY_SECONDS)
-        if refs:
-            save_user_refs(uid, job_id, refs)
-        save_ai_image_job(job_id=job_id, user_id=uid, status="processing", model=model, prompt=prompt, size=size,
-                          provider="auto", resolution=resolution, original_prompt=written_prompt, resolved_prompt=prompt,
-                          has_reference=bool(refs), reference_count=len(refs), request_meta=meta, created_at=time.time())
-        worker = asyncio.create_task(execute_image_job(
-            _main()._execute_ai_image_background, job_id,
-            initial={"refs": refs, "username": str(ctx.user.get("username") or "")}))
-        last_progress, waited = -1, 0.0
-        try:
-            # 以任务记录为准：执行者也可能是抢先认领这条任务的后台恢复扫描
-            while True:
-                if not worker.done():
-                    await asyncio.wait({worker}, timeout=JOB_POLL_SECONDS)
-                else:
-                    await asyncio.sleep(JOB_POLL_SECONDS)
-                job = load_ai_image_job(job_id)
-                if _job_terminal(job):
-                    break
-                waited += JOB_POLL_SECONDS
-                if waited > JOB_MAX_WAIT_SECONDS:
-                    return {"index": index, "label": label, "error": "生成超时，任务仍在后台继续，完成后会补回到会话里"}
-                progress = int((job or {}).get("progress") or 0)
-                if progress != last_progress:
-                    last_progress = progress
-                    await ctx.emit("tool.progress", {"call_id": ctx.call_id, "index": index, "label": label, "progress": progress})
-        except asyncio.CancelledError:
-            worker.cancel()
-            with contextlib.suppress(BaseException):
-                await worker
-            if ctx.turn_id in user_cancelled:
-                # 用户主动停止：不再恢复这条任务；服务重启导致的取消则保留断点，交给后台续跑
-                job = load_ai_image_job(job_id)
-                if job and job["status"] != "done":
-                    job_meta = job["request_meta"]
-                    job_meta.setdefault("recovery", {}).update(phase="cancelled", resuming=False, message="用户已停止")
-                    save_image_checkpoint(job_id, job_meta, provider=str(job.get("provider") or "auto"),
-                                          task_id=str(job.get("task_id") or ""), error="用户已停止", status="failed")
-            raise
+
+    async def _run_with_model_slot():
+        # 名额绑定到后台执行任务的完整生命周期，避免前台超时返回时提前释放导致实际并发超限
+        queued = sem.locked()
+        async with sem:
+            if queued and MODEL_QUEUE_DELAY_SECONDS > 0:
+                await asyncio.sleep(MODEL_QUEUE_DELAY_SECONDS)
+            return await execute_image_job(
+                _main()._execute_ai_image_background, job_id,
+                initial={"refs": refs, "username": str(ctx.user.get("username") or "")})
+
+    worker = asyncio.create_task(_run_with_model_slot())
+    _track_background_worker(worker)
+    last_progress, waited = -1, 0.0
+    try:
+        # 以任务记录为准：执行者也可能是抢先认领这条任务的后台恢复扫描
+        while True:
+            if not worker.done():
+                await asyncio.wait({worker}, timeout=JOB_POLL_SECONDS)
+            else:
+                await asyncio.sleep(JOB_POLL_SECONDS)
+            job = load_ai_image_job(job_id)
+            if _job_terminal(job):
+                break
+            waited += JOB_POLL_SECONDS
+            if waited > JOB_MAX_WAIT_SECONDS:
+                return {"index": index, "label": label, "error": "生成超时，任务仍在后台继续，完成后会补回到会话里"}
+            progress = int((job or {}).get("progress") or 0)
+            if progress != last_progress:
+                last_progress = progress
+                await ctx.emit("tool.progress", {"call_id": ctx.call_id, "index": index, "label": label, "progress": progress})
+    except asyncio.CancelledError:
+        worker.cancel()
+        with contextlib.suppress(BaseException):
+            await worker
+        if ctx.turn_id in user_cancelled:
+            # 用户主动停止：不再恢复这条任务；服务重启导致的取消则保留断点，交给后台续跑
+            job = load_ai_image_job(job_id)
+            if job and job["status"] != "done":
+                job_meta = job["request_meta"]
+                job_meta.setdefault("recovery", {}).update(phase="cancelled", resuming=False, message="用户已停止")
+                save_image_checkpoint(job_id, job_meta, provider=str(job.get("provider") or "auto"),
+                                      task_id=str(job.get("task_id") or ""), error="用户已停止", status="failed")
+        raise
     if job["status"] != "done":
         return {"index": index, "label": label, "error": str(job.get("error") or "生成失败")[:200]}
     registered = create_job_artifact(job)
