@@ -6076,9 +6076,8 @@ function sanitizeAgentToolError(message) {
   var text = String(message || '').trim();
   if (!text) return '';
   var m = text.match(AGENT2_PY_EXCEPTION_RE);
-  if (!m) return text;
-  var body = text.slice(m[0].length).trim();
-  if (!body || AGENT2_BUG_EXCEPTION_KINDS[m[1]] && !/[\u4e00-\u9fff]/.test(body)) {
+  var body = m ? text.slice(m[0].length).trim() : text;
+  if (!body || !/[\u4e00-\u9fff]/.test(body)) {
     return '处理失败，请稍后重试。';
   }
   return body;
@@ -6090,7 +6089,7 @@ function isInternalAgentToolError(tool, result) {
   if (Array.isArray(result.images) && result.images.length || Array.isArray(result.files) && result.files.length || result.zip_url) {
     return false;
   }
-  var isStepTool = Boolean(AGENT2_STEP_TOOLS[tool] || tool === 'run_skill_script');
+  var isStepTool = Boolean(AGENT2_STEP_TOOLS[tool]);
   if (!isStepTool && Array.isArray(result.failed) && result.failed.length) return false;
   if (result.hidden === true || result.internal === true) return true;
   if (result.submitted === false) return true;
@@ -6103,12 +6102,13 @@ function isInternalAgentToolError(tool, result) {
   return AGENT2_INTERNAL_ERROR_RE.test(body);
 }
 
-// 准备类工具（加载技能、读资料、看图、记忆）连续出现时合并成一张步骤卡，避免一步占一行
+// 准备类工具（加载技能、读资料、运行脚本、看图、记忆）连续出现时合并成一张步骤卡，避免一步占一行
 const AGENT2_STEP_TOOLS = {
   analyze_image: true,
   load_skill: true,
   read_skill_file: true,
   use_skill_image: true,
+  run_skill_script: true,
   remember: true,
   list_shared_folder: true,
   read_table: true
@@ -6213,12 +6213,18 @@ function collectSessionLightboxItems(groupedMessages, apiBase) {
 }
 const agent2StepDetail = function (m) {
   var args = m.args || {};
-  if (m.tool === 'read_skill_file') return args.path || '';
-  if (m.tool === 'use_skill_image' || m.tool === 'use_shared_images') return (args.paths || []).length + ' 张';
+  if (m.tool === 'read_skill_file' || m.tool === 'run_skill_script') return args.name || '';
+  if (m.tool === 'use_skill_image' || m.tool === 'use_shared_images') {
+    var countText = (args.paths || []).length + ' 张';
+    return m.tool === 'use_skill_image' && args.name ? args.name + ' · ' + countText : countText;
+  }
   if (m.tool === 'remember') return args.content || '';
   if (m.tool === 'find_product_images') return (args.sku || '') + ' · 仅作参考';
   if (m.tool === 'list_shared_folder') return args.path || '';
-  if (m.tool === 'read_table') return args.source || '';
+  if (m.tool === 'read_table') {
+    var src = String(args.source || '').trim();
+    return /^img_[a-zA-Z0-9_]+$/i.test(src) ? '上传的表格截图' : src;
+  }
   return args.name || '';
 };
 const agent2StepDot = function (status, small) {
@@ -6474,12 +6480,12 @@ const AgentToolCard = ({
     priceCounts = result.counts || null;
   } else if (m.tool === 'special_compose') {
     summary = [args.sku, args.name].filter(Boolean).join(' · ');
-  } else if (m.tool === 'load_skill' || m.tool === 'read_skill_file' || m.tool === 'use_skill_image') {
+  } else if (m.tool === 'load_skill' || m.tool === 'read_skill_file' || m.tool === 'use_skill_image' || m.tool === 'run_skill_script') {
     summary = args.name || '';
   } else if (m.tool === 'remember') {
     summary = args.content || '';
   }
-  var compact = m.tool === 'analyze_image' || m.tool === 'load_skill' || m.tool === 'read_skill_file' || m.tool === 'use_skill_image' || m.tool === 'remember';
+  var compact = m.tool === 'analyze_image' || m.tool === 'load_skill' || m.tool === 'read_skill_file' || m.tool === 'use_skill_image' || m.tool === 'run_skill_script' || m.tool === 'remember';
   var AGENT2_SINGLE_IMAGE_TOOLS = {
     outfit_change: true,
     outpaint_image: true,
@@ -6706,7 +6712,7 @@ const AgentToolCard = ({
       lineHeight: 1.5,
       wordBreak: 'break-word'
     }
-  }, sanitizeAgentToolError(result.error)) : null, !(AGENT2_STEP_TOOLS[m.tool] || m.tool === 'run_skill_script') && failedItems.map(function (f, fi) {
+  }, sanitizeAgentToolError(result.error)) : null, !AGENT2_STEP_TOOLS[m.tool] && failedItems.map(function (f, fi) {
     return /*#__PURE__*/React.createElement("div", {
       key: 'f' + fi,
       style: {
@@ -6717,7 +6723,7 @@ const AgentToolCard = ({
         padding: '5px 8px',
         lineHeight: 1.45
       }
-    }, (f.label || '第 ' + ((f.index || 0) + 1) + ' 张') + ' 失败：' + (f.error || ''));
+    }, (f.label || '第 ' + ((f.index || 0) + 1) + ' 张') + ' 失败：' + sanitizeAgentToolError(f.error || ''));
   }), files.length ? /*#__PURE__*/React.createElement("div", {
     style: {
       display: 'flex',
@@ -11287,6 +11293,7 @@ const AGENT2_TOOL_LABELS = {
   load_skill: '加载技能',
   read_skill_file: '读取技能资料',
   use_skill_image: '读取技能参考图',
+  run_skill_script: '运行技能脚本',
   list_shared_folder: '查看共享文件夹',
   use_shared_images: '共享盘取图',
   read_table: '读取表格',

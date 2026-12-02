@@ -137,8 +137,12 @@ def bind_upload_numbers(prompt: str, ids: list[str], inputs: list[dict]) -> str:
 
 
 def requested_image_count(text: str) -> int | None:
-    # Only unambiguous generation quantities, not reference numbers or dimensions.
-    matches = re.findall(r"(?:生成|制作|出图|输出|出)\s*([1-9][0-9]*|[一二三四五六七八九十两])\s*张", text)
+    # Per-group quantities are not total budgets; do not guess a group count.
+    matches = []
+    for match in re.finditer(r"(?:生成|制作|出图|输出|出)\s*([1-9][0-9]*|[一二三四五六七八九十两])\s*张", text):
+        if re.search(r"(?:分别|各|每(?:组|款|版|人|套|种|个))\s*(?:都|再|要|各)?\s*$", text[:match.start()]):
+            continue
+        matches.append(match.group(1))
     if not matches:
         return None
     value = matches[-1]

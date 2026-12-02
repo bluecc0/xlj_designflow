@@ -97,16 +97,13 @@ _TURN_ERROR_REPLACEMENTS: list[tuple[re.Pattern[str], str]] = [
 
 
 def sanitize_tool_error(message: Any) -> str:
-    """去掉技术性 Python 异常前缀，保留真实运行失败的可读原因；纯英文内部程序异常转成友好提示。"""
+    """去掉技术性 Python 异常前缀，保留真实运行失败的可读原因；纯英文底层异常转成友好提示。"""
     text = str(message or "").strip()
     if not text:
         return ""
     match = _PY_EXCEPTION_PREFIX_RE.match(text)
-    if not match:
-        return text
-    kind = match.group("kind")
-    body = text[match.end():].strip()
-    if not body or (kind in _BUG_EXCEPTION_KINDS and not _HAS_CJK_RE.search(body)):
+    body = text[match.end():].strip() if match else text
+    if not body or not _HAS_CJK_RE.search(body):
         return "处理失败，请稍后重试。"
     return body
 
@@ -149,9 +146,94 @@ def sanitize_turn_error(message: Any) -> str:
     for pattern, friendly in _TURN_ERROR_REPLACEMENTS:
         if pattern.search(text):
             return friendly
-    if _PY_EXCEPTION_PREFIX_RE.match(text) or _INTERNAL_ERROR_RE.search(text):
+    if _PY_EXCEPTION_PREFIX_RE.match(text) or _INTERNAL_ERROR_RE.search(text) or not _HAS_CJK_RE.search(text):
         return "处理时遇到异常，请稍后重试。"
     return text
+
+
+# 历史会话或内部回执格式（例如：方案一 [img_xxx]：已生成，返修 0 次，尚未完成检查。 / ...。待确认：背景为绿色）
+_INTERNAL_RECEIPT_LINE_RE = re.compile(
+    r"^.+?\s*\[img_[a-zA-Z0-9_]+\]\s*[：:]\s*已生成，返修\s*\d+\s*次，.+。(?:待确认：.+)?$"
+)
+
+
+def sanitize_assistant_text(text: Any) -> str:
+    """过滤历史或误输出的内部逐图回执文本，转换为简洁的自然语言说明。"""
+    if not isinstance(text, str) or not text.strip():
+        return text if isinstance(text, str) else ""
+    raw_lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if not raw_lines:
+        return text
+    lines: list[str] = []
+    for line in raw_lines:
+        if _INTERNAL_RECEIPT_LINE_RE.match(line):
+            lines.append(line)
+        elif lines and "待确认：" in lines[-1]:
+            lines[-1] = lines[-1] + " " + line
+        else:
+            return text
+    total = len(lines)
+    if any("待确认：" in line for line in lines):
+        return f"已为你生成 {total} 张图片，部分细节仍有待确认，请查看上方结果。"
+    return f"已为你生成 {total} 张图片，请查看上方结果。"
+
+
+# 内部步骤工具成功结果中仅供模型/排障使用、无需下发给浏览器的字段（保留 name 等技能名标识）
+_INTERNAL_STEP_STRIP_KEYS = frozenset({
+    "content", "references", "stdout", "stderr", "queries", "analysis",
+    "issues", "original_size", "raw", "nearby", "note", "rows", "preview",
+    "entries", "failed", "status", "single_image_only", "comparison_mode",
+    "file", "sheets", "表格自身算不通的行", "images",
+})
+
+_IMG_ID_RE = re.compile(r"^img_[a-zA-Z0-9_]+$", re.I)
+
+
+def sanitize_tool_started_args(tool: str, args: Any) -> Any:
+    """裁剪 tool.started 下发给浏览器的参数，保留界面展示所需的技能名/数量/比例，不暴露内部路径、提示词或验收问题。"""
+    if not isinstance(args, dict):
+        return args
+    if tool == "generate_image":
+        clean: dict[str, Any] = {}
+        for key in ("aspect_ratio", "group_type"):
+            if key in args:
+                clean[key] = args[key]
+        if isinstance(args.get("images"), list):
+            clean["images"] = [
+                {"label": item.get("label") or ""} if isinstance(item, dict) else {}
+                for item in args["images"]
+            ]
+        return clean
+    if tool in {"load_skill", "read_skill_file", "run_skill_script"}:
+        return {"name": args["name"]} if "name" in args else {}
+    if tool == "use_skill_image":
+        clean = {"name": args["name"]} if "name" in args else {}
+        if isinstance(args.get("paths"), list):
+            clean["paths"] = [""] * len(args["paths"])
+        return clean
+    if tool == "use_shared_images":
+        clean = {}
+        if "show" in args:
+            clean["show"] = args["show"]
+        if isinstance(args.get("paths"), list):
+            clean["paths"] = [""] * len(args["paths"])
+        return clean
+    if tool == "analyze_image":
+        return {}
+    if tool == "read_table":
+        src = str(args.get("source") or "").strip()
+        return {"source": "上传的表格截图" if _IMG_ID_RE.match(src) else src} if src else {}
+    if tool == "find_product_images":
+        return {k: args[k] for k in ("sku", "show") if k in args}
+    if tool == "special_compose":
+        return {k: args[k] for k in ("sku", "name") if k in args}
+    if tool == "remember":
+        return {k: args[k] for k in ("action", "content") if k in args}
+    if tool == "list_shared_folder":
+        return {"path": args["path"]} if "path" in args else {}
+    if tool == "outpaint_image":
+        return {"aspect_ratio": args["aspect_ratio"]} if "aspect_ratio" in args else {}
+    return {}
 
 
 def sanitize_event_for_client(event: dict) -> dict:
@@ -161,6 +243,14 @@ def sanitize_event_for_client(event: dict) -> dict:
     ev_type = event.get("type")
     payload = event.get("payload")
     if not isinstance(payload, dict):
+        return event
+
+    if ev_type == "tool.started":
+        tool = str(payload.get("tool") or "")
+        args = payload.get("args")
+        clean_args = sanitize_tool_started_args(tool, args)
+        if clean_args != args:
+            return {**event, "payload": {**payload, "args": clean_args}}
         return event
 
     if ev_type == "tool.finished":
@@ -178,9 +268,23 @@ def sanitize_event_for_client(event: dict) -> dict:
             return {**event, "payload": clean_payload}
         if isinstance(result, dict):
             clean_result = dict(result)
-            # use_skill_image 等步骤工具里的 failed 列表仅含技能目录路径/nearby 提示，不暴露给用户
-            if tool in INTERNAL_STEP_TOOLS and clean_result.get("failed"):
-                clean_result.pop("failed", None)
+            # 内部步骤工具不向浏览器下发技能全文、脚本原始输出、看图内部验收 JSON 或路径 nearby 提示；保留技能名等基础信息
+            if tool in INTERNAL_STEP_TOOLS:
+                for key in _INTERNAL_STEP_STRIP_KEYS:
+                    clean_result.pop(key, None)
+            elif isinstance(clean_result.get("failed"), list):
+                clean_failed = []
+                changed_failed = False
+                for item in clean_result["failed"]:
+                    if isinstance(item, dict) and isinstance(item.get("error"), str):
+                        sanitized_err = sanitize_tool_error(item["error"])
+                        if sanitized_err != item["error"]:
+                            changed_failed = True
+                            clean_failed.append({**item, "error": sanitized_err})
+                            continue
+                    clean_failed.append(item)
+                if changed_failed:
+                    clean_result["failed"] = clean_failed
             if isinstance(clean_result.get("error"), str):
                 clean_result["error"] = sanitize_tool_error(clean_result["error"])
             if clean_result != result:
@@ -192,6 +296,14 @@ def sanitize_event_for_client(event: dict) -> dict:
         clean_msg = sanitize_turn_error(raw_msg)
         if clean_msg != raw_msg:
             return {**event, "payload": {**payload, "message": clean_msg}}
+        return event
+
+    if ev_type in {"message.delta", "turn.finished"}:
+        raw_text = payload.get("text")
+        if isinstance(raw_text, str):
+            clean_text = sanitize_assistant_text(raw_text)
+            if clean_text != raw_text:
+                return {**event, "payload": {**payload, "text": clean_text}}
         return event
 
     return event

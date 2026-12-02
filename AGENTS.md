@@ -23,7 +23,20 @@ cd editor-canvas && npm run build
 
 # Run a quick API health check
 curl http://localhost:8000/health
+
+# Run backend unit tests (in git worktrees, reuse the primary worktree's .venv Python)
+.venv/Scripts/python.exe -m unittest discover -s backend/tests -p "test_agent2*.py" -v
 ```
+
+## Production Host Safety & Release Discipline
+
+The primary `master` checkout (`D:\design-tool`) is a **live production environment** running with `uvicorn --reload --reload-dir backend`.
+
+- **Never edit production code in place**: Do NOT modify files directly inside the live production directory for feature iteration, bugfixes, or experiments. Always create or use an isolated copy (Orca worktree or `git worktree` on a separate branch), implement changes, rebuild assets, run tests/self-checks, and commit/push there first.
+- **Zero-disruption updates**: Before running `git pull`, frontend/canvas rebuild, or backend reload/restart on production, inspect active business workloads (in-flight agent turns, running image/compose jobs) and avoid interrupting live traffic. Remember that updating `backend/*.py` in place triggers an immediate uvicorn `--reload`.
+- **Mandatory pre-update backup**: Every production update MUST first capture a timestamped rollback snapshot under `D:\design-tool-backups\pre-<tag>-<YYYYMMDD-HHMMSS>\` (current `HEAD` commit hash, any local diff/patch, SQLite online backup of `jobs.db`, and current built `frontend/` + `editor-canvas/dist/` assets) so production can be restored immediately if anything regresses.
+- **Safe pull & verify**: Only after isolated self-check passes and the backup succeeds, safely fast-forward pull into the production repo (clearing CRLF-only noise on built assets if needed), verify `/health` and UI bundle integrity, and immediately roll back from the snapshot on any failure.
+- **PR review & worktree cleanup**: During PR reviews, post any disputed or blocking points directly as comments on the PR. If a temporary `git worktree` was created to review or test a PR, clean up that worktree once the PR is approved, merged, or closed.
 
 ## Build Discipline
 
