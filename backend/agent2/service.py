@@ -18,10 +18,12 @@ from . import memory, prompts as _prompts, store
 from .context import ContextManager
 from .engine import (ModelClient, RoutedModelClient, Tool, run_loop, user_cancelled,
                      _needs_execution, _no_new_image_work, reconcile_submission_state)
-from .image_constraints import memory_model_preferences
+from .image_constraints import memory_model_preferences, explicit_models, explicit_output_parameters
 from .prompts import build_system_prompt
 from .tools import build_tools
 from .execution_state import snapshot, restore
+from .skill_workflow import active_context
+from .request_intent import diagnostic_request
 
 logger = logging.getLogger(__name__)
 
@@ -149,9 +151,19 @@ async def _drive(*, user: dict, session: dict, turn_id: str, messages: list[dict
 
     full = [system] + messages
     state = {**restore(execution_state or {}), "request": request, "selected_skill": selected_skill}
+    state['skill_context'] = active_context(store.list_events(session_id), turn_id)
 
     async def prepare(msgs, force=False):
-        return await _prepare_with_memory(context, msgs, force, user["id"], _user_skill_dir(user))
+        view = await _prepare_with_memory(context, msgs, force, user["id"], _user_skill_dir(user))
+        if diagnostic_request(request):
+            names = list((state.get('skill_context') or {}).get('skills') or {})
+            view = view + [{'role': 'system', 'content':
+                '本轮是核查原因，不授权新建付费任务。依据实际工具调用参数和结果解释，不要用看图推测制作流程。'
+                '历史错误只说明当时情况，不得当成本轮新发生的错误；没有证据不得声称技能被截断或已更新。'
+                '用户在看到定像图后说继续，可视为确认该定像并授权原流程下一步，不能据此指责未确认；但不能扩大为接受未提出的替代方案。'
+                + ('本轮允许用load_skill/read_skill_file只读检查本会话曾成功加载的这些技能：'
+                   + '、'.join(names) + '。这不授权运行脚本、引入素材或重新生图。' if names else '')}]
+        return view
 
     title = session.get("title") or next((str(m.get("content"))[:30] for m in messages if m.get("role") == "user"), "")
 
@@ -307,7 +319,9 @@ async def resume_turn(user: dict, session: dict, turn: dict, answer: str, claime
     messages = store.load_session_messages(session) + [{
         "role": "tool", "tool_call_id": pending["call_id"],
         "content": json.dumps({"answer": reply}, ensure_ascii=False)}]
-    if _PAUSE_ANSWER_RE.search(answer):
+    confirmation = (state.get('execution') or {}).get('submission_confirmation')
+    declined = confirmation and re.search(r'^\s*(?:不同意|不允许|不接受|不行|不要(?:替代|改|生成|出图)|别|否|暂不|停止|取消|暂停)', answer)
+    if _PAUSE_ANSWER_RE.search(answer) or declined:
         text = "已暂停，原有素材和要求已保留；需要继续时告诉我即可。"
         messages.append({"role": "assistant", "content": text})
         store.save_session_messages(session["id"], messages)
@@ -322,6 +336,35 @@ async def resume_turn(user: dict, session: dict, turn: dict, answer: str, claime
     execution = state.get("execution")
     if execution is None:
         execution = _legacy_execution(user, session["id"], turn["id"])
+    if confirmation:
+        options = confirmation.get('options') or []
+        approved = answer if answer in options[:1] else ''
+        if options and re.fullmatch(r'\s*(?:可以|同意|好的?|行|就这样|允许|接受)[。！!\s]*', answer):
+            approved = options[0]
+        if (options and re.search(r'^\s*(?:同意|允许|接受)', answer)
+                and not diagnostic_request(answer) and not re.search(r'[？?]|吗\s*$|之前|以后|再决定|考虑|暂不', answer)):
+            approved = answer if (explicit_models(answer) or explicit_output_parameters([{'answer': answer}])) else options[0]
+        explicit_change = re.search(r'^(?:请)?(?:改用|换成|使用|用|按|选择|选|允许|同意)', answer.strip())
+        bare_parameter = re.fullmatch(r'\s*(?:[1-9][0-9]*(?:\.[0-9]+)?[kK]|[1-9][0-9]*\s*[:：]\s*[1-9][0-9]*)\s*', answer)
+        if (not approved and not diagnostic_request(answer) and not re.search(r'[？?]|吗\s*$', answer)
+                and (explicit_change or bare_parameter)
+                and (explicit_models(answer) or explicit_output_parameters([{'answer': answer}]))):
+            approved = answer
+        if not approved:
+            call_id = 'confirmation_' + uuid.uuid4().hex
+            pending = {'call_id': call_id, 'tool': 'ask_user', **confirmation}
+            messages.append({'role': 'assistant', 'content': None, 'tool_calls': [{
+                'id': call_id, 'type': 'function', 'function': {'name': 'ask_user',
+                    'arguments': json.dumps(confirmation, ensure_ascii=False)}}]})
+            store.save_session_messages(session['id'], messages)
+            store.update_turn(turn['id'], status='waiting_user',
+                engine_state={'pending': pending, 'execution': execution})
+            yield sse(store.append_event(session['id'], turn['id'], 'input.required', pending))
+            return
+        execution.pop('submission_confirmation', None)
+        execution['approved_alternative'] = approved
+        request += '\n[用户明确同意的替代方案：' + approved + ']'
+        messages[-1]['content'] = json.dumps({'answer': reply, 'approved_alternative': approved}, ensure_ascii=False)
     reconcile_submission_state(execution, events, turn["id"])
     if (_needs_execution(str(turn.get("user_input") or "")) and not _no_new_image_work(answer)
             and not execution.get("execution_attempted") and not execution.get("images")):

@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 
 from . import memory
+from .request_intent import diagnostic_request, workflow_follow_up
 
 SKILL_TOOLS = frozenset({'load_skill', 'read_skill_file', 'run_skill_script', 'use_skill_image'})
 _SKILL = re.compile(r'skills?\b|技能', re.I)
@@ -32,8 +33,17 @@ def skill_allowed(user_id: str, request: str, name: str, selected: str = '') -> 
     return True
 
 
-def rejection(user_id: str, state: dict, name: str) -> dict | None:
-    if skill_allowed(user_id, state.get('request', ''), name, state.get('selected_skill', '')):
+def rejection(user_id: str, state: dict, name: str, *, tool: str = '') -> dict | None:
+    request = state.get('request', '')
+    prohibited = any(_DENY.search(c) for c in re.split(r'[。！？\n;；]', request)
+                     if _SKILL.search(c) or (name and name.lower() in c.lower()))
+    active = (state.get('skill_context') or {}).get('skills') or {}
+    if not prohibited and name in active and diagnostic_request(request) and tool in {'load_skill', 'read_skill_file'}:
+        return None
+    selected = state.get('selected_skill', '')
+    if name in active and workflow_follow_up(request) and not diagnostic_request(request):
+        selected = selected or name
+    if skill_allowed(user_id, request, name, selected):
         return None
     return {'error': '用户未授权本轮使用该技能。不要加载技能、读取技能文件或脚本、引入技能参考图；直接按用户原始要求使用普通工具完成，不要反复请求技能授权。',
             'code': 'skill_not_authorized'}

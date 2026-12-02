@@ -5138,6 +5138,7 @@ const agent2Reduce = function(msgs, ev) {
       return list.concat([{ who: 'ai', meta: 'Agent', a2Text: true, a2Raw: p.text || '', text: agent2StripNext(p.text) }]);
     }
     case 'message.reset': {
+      if (p.draft_only) return list;
       var tail = list[list.length - 1];
       return tail && tail.a2Text && !tail.a2Closed ? list.slice(0, -1) : list;
     }

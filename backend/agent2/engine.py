@@ -30,6 +30,7 @@ from ..model_routing import (
 )
 from .image_constraints import requested_image_count
 from .execution_state import contradicts_output_facts, user_facing_output_summary
+from .request_intent import diagnostic_request
 
 logger = logging.getLogger(__name__)
 
@@ -115,16 +116,16 @@ _READ_ONLY_REQUEST = re.compile(r"只(?:要|写|看|给).{0,8}(?:提示词|文�
 
 
 def _no_new_image_work(request: str) -> bool:
-    return bool(_LOOKUP_ONLY.search(request) or _READ_ONLY_REQUEST.search(request))
+    return bool(_LOOKUP_ONLY.search(request) or _READ_ONLY_REQUEST.search(request) or diagnostic_request(request))
 
 
-_NEW_WORK_CLAIM = re.compile(r"(?:正在|现在|开始|我会|马上|这就|已按|已将|已去除|已调整|已生成|已完成).{0,50}"
-                             r"(?:生成|出图|生图|处理|调整|去除|补全|替换|完成)|已去除|已调整", re.S)
+_NEW_WORK_CLAIM = re.compile(r"(?:正在|现在|开始|我会|马上|这就|已按|已将|已去除|已调整|已生成|已完成)[^。；;\n]{0,50}"
+                             r"(?:生成|出图|生图|处理|调整|去除|补全|替换|完成)|已去除|已调整")
 _HONEST_STOP = re.compile(r"不能|无法|做不到|不支持|失败|没能|未能|没有.{0,8}(?:生成|执行)|请.{0,12}(?:上传|补充|确认)|需要.{0,12}(?:上传|确认)")
 
 
 def _needs_execution(text: str) -> bool:
-    return bool(_IMAGE_ACTION.search(text)) and not bool(_LOOKUP_ONLY.search(text))
+    return bool(_IMAGE_ACTION.search(text)) and not _no_new_image_work(text)
 
 
 def _unsupported_work_claim(text: str, request: str, messages: list[dict]) -> bool:
@@ -328,7 +329,7 @@ async def _run_tool(tool: Tool | None, name: str, call: dict, ctx_base: dict, em
     ctx = ToolContext(call_id=call_id, emit=emit, **ctx_base)
     try:
         from .skill_policy import SKILL_TOOLS, rejection
-        denied = rejection(str(ctx.user['id']), ctx.state, str(args.get('name') or '')) if name in SKILL_TOOLS else None
+        denied = rejection(str(ctx.user['id']), ctx.state, str(args.get('name') or ''), tool=name) if name in SKILL_TOOLS else None
         result = denied if denied is not None else await tool.handler(ctx, args)
         ok = not (isinstance(result, dict) and result.get("error"))
     except Exception as exc:  # 工具内部错误转成模型能据此行动的提示
@@ -374,9 +375,9 @@ async def run_loop(
             try:
                 async for kind, value in model.stream(view, specs):
                     if kind == "text":
-                        await emit("message.delta", {"text": value})
+                        pass  # A model step is a draft until execution checks accept it.
                     elif kind == "reset":
-                        await emit("message.reset", {})
+                        pass  # Route-local drafts were never published.
                     elif kind == "step":
                         step = value
                 break
@@ -415,7 +416,7 @@ async def run_loop(
                         and bool(_NEW_WORK_CLAIM.search(step.text or "") or _CLAIMS_DONE.search(step.text or ""))
                         and not _HONEST_STOP.search(step.text or ""))
         if not step.tool_calls and submission_blocked and not _no_new_image_work(request):
-            await emit("message.reset", {})
+            await emit("message.reset", {"draft_only": True})
             count = int(state.get("submission_corrections", 0))
             if count >= 2:
                 raise RuntimeError(_submission_stop_message(generated_ids, execution_attempted))
@@ -426,14 +427,15 @@ async def run_loop(
             messages.append(note)
             continue
         if failed_claim:
-            await emit("message.reset", {})
+            await emit("message.reset", {"draft_only": True})
             # The operation was already attempted: never force a second paid
             # submission just to correct an inaccurate final answer.
             raise RuntimeError("图片工具未返回成功结果，不能报告已完成；请核对已有任务，不要重复提交。")
         lookup_promise = (not step.tool_calls and not execution_attempted and _no_new_image_work(request)
-                          and bool(re.search(r"(?:现在|这就|马上|我会|正在为你).{0,25}(?:生成|处理|去除|调整|出图)", step.text or "")))
+                          and bool(re.search(r"(?:^|[。！？!?；;\n])\s*(?:好的[，,]\s*)?(?:现在|这就|马上|我会|正在为你)"
+                                             r"(?:为你|帮你)?(?:开始|继续)?(?:生成|处理|去除|调整|出图)", step.text or "")))
         if lookup_promise:
-            await emit("message.reset", {})
+            await emit("message.reset", {"draft_only": True})
             if corrected:
                 raise RuntimeError("未找到本轮执行证据，不能声称已生成或正在处理；请查看已有任务状态。")
             corrected = True
@@ -442,14 +444,14 @@ async def run_loop(
             messages.append(note)
             continue
         if unexecuted and corrected:
-            await emit("message.reset", {})
+            await emit("message.reset", {"draft_only": True})
             raise RuntimeError("Agent 未实际执行本轮图片任务，已停止，未自动重复提交。请重试或联系管理员。")
         if unexecuted and not corrected:
-            # 只纠正一次：清掉前端已显示的这段文字，提醒模型去真正调用工具或如实说明
+            # Correct an unpublished draft once; never erase an accepted reply.
             corrected = True
             logger.warning("[agent2] turn %s claimed done without tools via %s: %s",
                            ctx_base.get("turn_id"), step.route, (step.text or "")[:80])
-            await emit("message.reset", {})
+            await emit("message.reset", {"draft_only": True})
             if hasattr(model, "require_tool_once"):
                 model.require_tool_once = True
             note = {"role": "system", "content": FAKE_DONE_NOTE}
@@ -472,13 +474,12 @@ async def run_loop(
                 # using a user-friendly summary without internal IDs or raw inspection receipts.
                 final_text = user_facing_output_summary(state)
                 assistant["content"] = final_text
-                await emit("message.reset", {})
-                await emit("message.delta", {"text": final_text})
+                await emit("message.reset", {"draft_only": True})
             target = requested_image_count(request)
             outputs = state.get("outputs") or {}
             generated_count = sum(not output.get("repair_of") for output in outputs.values()) if outputs else len(generated_ids)
             if target and generated_ids and generated_count < target:
-                await emit("message.reset", {})
+                await emit("message.reset", {"draft_only": True})
                 question = f"你要求生成{target}张，本轮实际只生成{generated_count}张。是否继续补足，还是保留当前结果？"
                 call_id = f"quantity_{time.time_ns()}"
                 pending = {"call_id": call_id, "tool": "ask_user", "question": question,
@@ -488,8 +489,12 @@ async def run_loop(
                     "arguments": json.dumps({"question": question, "options": pending["options"]}, ensure_ascii=False)}}]})
                 await emit("input.required", pending)
                 return TurnResult(status="waiting_user", messages=messages, text=question, pending=pending)
+            if final_text:
+                await emit("message.delta", {"text": final_text})
             return TurnResult(status="done", messages=messages, text=final_text)
 
+        if step.text:
+            await emit("message.delta", {"text": step.text})
         suspending = [c for c in step.tool_calls if tools.get(c["name"]) and tools[c["name"]].suspends]
         normal = [c for c in step.tool_calls if c not in suspending]
         blocked = [c for c in normal if c["name"] in _IMAGE_EXECUTORS and _no_new_image_work(request)]

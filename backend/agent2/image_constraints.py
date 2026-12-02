@@ -164,14 +164,11 @@ def explicit_output_parameters(inputs):
         clauses = [part for part in re.split(r"[，。；;\n]", text)
                    if not re.search(r"不要|不用|别用|不使用|instead of|do not|don't", part, re.I)]
         positive = "，".join(clauses)
-        for key, pattern in [("resolution", r"(?<![a-zA-Z0-9_.])(1\.5|1|2|4)\s*[kK](?![a-zA-Z0-9_])"),
+        for key, pattern in [("resolution", r"(?<![a-zA-Z0-9_.])([1-9][0-9]*(?:\.[0-9]+)?)\s*[kK](?![a-zA-Z0-9_])"),
                              ("aspect_ratio", r"(?<!\d)(\d{1,2})\s*[:：]\s*(\d{1,2})(?!\d)")]:
             matches = re.findall(pattern, positive)
             values = {value.upper().replace(" ", "") + "K" if isinstance(value, str)
                       else ":".join(value) for value in matches}
-            if key == "aspect_ratio":
-                values &= {"1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4",
-                           "9:16", "16:9", "2:1", "1:2", "21:9"}
             if values:
                 result[key] = next(iter(values)) if len(values) == 1 else None
     return result

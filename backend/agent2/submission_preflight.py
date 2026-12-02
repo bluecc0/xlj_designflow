@@ -1,22 +1,32 @@
 """Verify skill requests before payment, never judge generated pixels."""
 import json
 import re
+import httpx
 from pathlib import PurePosixPath
+from ..model_routing import ModelRoutingError
 from . import store
 from .execution_state import conversation_requirements, scoped_requirements
+from .skill_workflow import active_context, check_workflow_submission
 
 
 async def check_submission(ctx, items, shared_ids, *, read_image, encode_image, complete):
-    if not ctx.state.get("skill_ref_attempted"):
-        return None
     request = str(ctx.state.get("request") or "")
     history = [{"text": request}]
+    workflow = ctx.state.get("skill_context") or {}
     if getattr(ctx, "session_id", None) and getattr(ctx, "turn_id", None):
-        saved_history = conversation_requirements(store.list_events(ctx.session_id), ctx.turn_id)
+        events = store.list_events(ctx.session_id)
+        workflow = active_context(events, ctx.turn_id) or workflow
+        saved_history = conversation_requirements(events, ctx.turn_id)
         if saved_history:
             history = saved_history
             request = json.dumps(history, ensure_ascii=False)
-    key = json.dumps([request, items, shared_ids], ensure_ascii=False, sort_keys=True)
+    effective = [{**item, 'reference_image_ids': item.get('reference_image_ids') or shared_ids} for item in items]
+    workflow_error = check_workflow_submission(workflow, history, effective)
+    if workflow_error:
+        return workflow_error
+    if not ctx.state.get("skill_ref_attempted"):
+        return None
+    key = json.dumps([request, items, shared_ids, workflow], ensure_ascii=False, sort_keys=True)
     cache = ctx.state.setdefault("submission_preflight", {})
     if key in cache:
         return cache[key]
@@ -46,7 +56,7 @@ async def check_submission(ctx, items, shared_ids, *, read_image, encode_image, 
         "只返回JSON：{\"conflicts\":[{\"index\":0,\"reason\":\"明确证据及应保留的原要求\"}]}，无明确偏差返回空数组。\n"
         + json.dumps({"requests": scoped_requests}, ensure_ascii=False))}]
     ids = list(dict.fromkeys(rid for item in items for rid in item.get("reference_image_ids") or shared_ids))
-    for rid in ids:
+    for rid in ids if ctx.state.get("skill_ref_attempted") else []:
         data, _ = read_image(ctx, rid)
         content.extend([{"type": "text", "text": "原始参考图 ID=" + rid},
                         {"type": "image_url", "image_url": {"url": encode_image(data, 1024)}}])
@@ -62,7 +72,7 @@ async def check_submission(ctx, items, shared_ids, *, read_image, encode_image, 
             if (type(conflict.get("index")) is not int or not 0 <= conflict["index"] < len(items)
                     or not isinstance(conflict.get("reason"), str) or not conflict["reason"].strip()):
                 raise ValueError("invalid conflict")
-    except (KeyError, TypeError, ValueError):
+    except (KeyError, TypeError, ValueError, httpx.HTTPError, ModelRoutingError, TimeoutError):
         return {"error": "提交内容核对未得到有效结果，尚未付费提交。请重新核对，不得跳过。"}
     result = {"error": "提交内容与用户要求不一致，尚未付费提交。只修正明确偏差，不要追问已明确要求。",
               "submission_conflicts": conflicts} if conflicts else None

@@ -144,7 +144,7 @@ class SubmissionRegressionTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(tools, "_generate_one", AsyncMock()) as paid:
             result = await tools.generate_image(self.ctx, {"resolution": "8K", "images": [{"prompt": "x"}]})
         paid.assert_not_awaited()
-        self.assertEqual((result["code"], result["submitted"]), ("submission_rejected", False))
+        self.assertEqual((result["code"], result["submitted"]), ("submission_needs_confirmation", False))
 
     async def test_parallel_calls_cannot_overrun_turn_quantity(self):
         events = [{"turn_id": "t", "type": "turn.started", "payload": {"text": "生成1张"}}]

@@ -31,6 +31,15 @@ vm.runInNewContext(
 )
 const { isInternalAgentToolError, sanitizeAgentToolError, agent2Reduce } = ctx._exports
 
+test('discarding an unpublished draft never deletes an accepted explanation', () => {
+  let msgs = agent2Reduce([], { type: 'message.delta', payload: { text: '之前没有按逐图流程执行。' } })
+  msgs = agent2Reduce(msgs, { type: 'message.reset', payload: { draft_only: true } })
+  assert.equal(msgs[0].text, '之前没有按逐图流程执行。')
+  msgs = agent2Reduce(msgs, { type: 'turn.failed', payload: { message: '后续连接中断' } })
+  assert.equal(msgs[0].text, '之前没有按逐图流程执行。')
+  assert.equal(msgs.length, 2)
+})
+
 test('questions and answers survive hidden preparation errors and terminal failure during replay', () => {
   const events = [{ type: 'turn.started', turn_id: 't', payload: { text: '生成6张', uploads: [] } }]
   for (let i = 0; i < 3; i++) {

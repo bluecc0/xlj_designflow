@@ -85,7 +85,7 @@ class PartialDeliveryTests(unittest.TestCase):
         self.assertTrue(all(job_store.load_ai_image_job(job["id"])["status"] == "done" for job in executed))
         self.assertTrue(all(job["model"] == "nano-banana-pro" for job in executed))
 
-    def test_rejection_limit_preserves_two_durable_outputs(self):
+    def test_unsupported_parameter_pauses_and_preserves_two_durable_outputs(self):
         image = Path(self.tmp.name) / "out.png"
         image.write_bytes(b"png")
         patches, executed = self._durable_image_tools(image)
@@ -97,10 +97,9 @@ class PartialDeliveryTests(unittest.TestCase):
         ])
         with patches[0], patches[1], patches[2]:
             events = self._run(model, "生成4张楼层方案图")
-        self.assertEqual(events[-1]["type"], "turn.failed")
-        message = user_facing.sanitize_turn_error(events[-1]["payload"]["message"])
-        self.assertIn("已生成 2 张", message)
-        self.assertNotIn("尚未提交", message)
+        self.assertEqual(events[-1]["type"], "input.required")
+        self.assertIn('8K', events[-1]['payload']['question'])
+        self.assertIn('允许改用1K', events[-1]['payload']['options'])
         self.assertEqual(len(executed), 2)
         self.assertEqual(len([event for event in events if event["type"] == "artifact.created"]), 2)
         self.assertTrue(all(job_store.load_ai_image_job(job["id"])["status"] == "done" for job in executed))

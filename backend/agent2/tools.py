@@ -335,12 +335,24 @@ async def generate_image(ctx: ToolContext, args: dict) -> dict:
 
 
 async def _submit_image(ctx: ToolContext, args: dict, release) -> dict:
+    if ctx.state.get('submission_confirmation'):
+        return {'error': '尚未得到用户对替代方案的明确同意，不能提交图片任务。',
+                'clarification': ctx.state['submission_confirmation'],
+                'code': 'submission_needs_confirmation', 'submitted': False, 'retryable': False}
     result = await _generate_image(ctx, args, release)
     # Only rejected pre-payment requests are eligible for parameter correction.
     if result.get("error"):
+        if result.get('clarification'):
+            ctx.state['submission_confirmation'] = result['clarification']
         result.update(code="submission_needs_confirmation" if result.get("clarification") else "submission_rejected",
                       submitted=False, retryable=not bool(result.get("clarification")))
     return result
+
+
+def _capability_confirmation(reason: str, option: str) -> dict:
+    return {'error': reason, 'clarification': {
+        'question': reason + '。尚未提交任务；是否接受以下替代方案？不同意则保留原要求并暂停。',
+        'options': [option, '暂停，保留原要求']}}
 
 
 async def _generate_image(ctx: ToolContext, args: dict, release) -> dict:
@@ -380,9 +392,16 @@ async def _generate_image(ctx: ToolContext, args: dict, release) -> dict:
             defaults["model"] = next(iter(item_models))
     explicit_model = args.get("model")
     args = {**defaults, **args}
-    constraints = explicit_output_parameters(inputs)
+    parameter_inputs = inputs + ([{'answer': ctx.state['approved_alternative']}]
+                                if ctx.state.get('approved_alternative') else [])
+    constraints = explicit_output_parameters(parameter_inputs)
     for key, expected in constraints.items():
         actual = str(args.get(key) or ("1K" if key == "resolution" else "auto"))
+        if key == 'aspect_ratio' and expected and expected not in ASPECT_RATIOS:
+            return _capability_confirmation(f'当前不支持用户要求的比例 {expected}',
+                '允许改用4:5' if expected == '5:6' else '允许改用auto比例')
+        if key == 'resolution' and expected and expected not in RESOLUTIONS:
+            return _capability_confirmation(f'当前不支持用户要求的分辨率 {expected}', '允许改用1K')
         if expected and actual.upper() != expected.upper():
             return {"error": f"用户明确指定 {key}={expected}，不能提交 {actual}。请保留用户要求修正参数，尚未付费提交。"}
     target = None
@@ -390,6 +409,10 @@ async def _generate_image(ctx: ToolContext, args: dict, release) -> dict:
         count = requested_image_count(str(payload.get("text") or payload.get("answer") or ""))
         if count is not None:
             target = count
+    if ctx.state.get('approved_alternative'):
+        approved_models = explicit_models(ctx.state['approved_alternative'])
+        if approved_models:
+            requested_models = approved_models
     if len(requested_models) == 1:
         requested_model = next(iter(requested_models))
         supplied_models = {upgrade_seedream_model(item.get("model") or explicit_model or requested_model)
@@ -400,10 +423,11 @@ async def _generate_image(ctx: ToolContext, args: dict, release) -> dict:
         defaults["model"] = requested_model
     ratio = str(args.get("aspect_ratio") or "auto")
     if ratio not in ASPECT_RATIOS:
-        return {"error": f"aspect_ratio 只能是 {', '.join(ASPECT_RATIOS)}"}
+        return _capability_confirmation(f"当前不支持比例 {ratio}，支持的比例为 {', '.join(ASPECT_RATIOS)}",
+                                        '允许改用4:5' if ratio == '5:6' else '允许改用auto比例')
     resolution = str(args.get("resolution") or "1K").upper()
     if resolution not in RESOLUTIONS:
-        return {"error": f"resolution 只能是 {', '.join(RESOLUTIONS)}"}
+        return _capability_confirmation(f"当前不支持分辨率 {resolution}，支持 {', '.join(RESOLUTIONS)}", '允许改用1K')
     uid = str((ctx.user or {}).get("id") or "") if isinstance(ctx.user, dict) else ""
     explicit_batch_model = str(args.get("model") or "")
     needs_default_model = not explicit_batch_model and any(not item.get("model") for item in items)
@@ -428,12 +452,13 @@ async def _generate_image(ctx: ToolContext, args: dict, release) -> dict:
     if target and used + len(items) > target and not (used >= target and ctx.state.get("skill_repair_limit")):
         return {"error": f"用户要求 {target} 张，本轮已提交 {used} 张，本次不能再提交 {len(items)} 张。请勿超量付费。"}
     if SEEDREAM_MODEL in models and resolution not in {"1K", "1.5K", "2K"}:
-        return {"error": "Seedream 5.5 仅支持 1K、1.5K、2K"}
+        return _capability_confirmation("Seedream 5.5 仅支持 1K、1.5K、2K", '允许改用2K')
     if any(m != SEEDREAM_MODEL for m in models):
         if resolution == "1.5K":
-            return {"error": "Agent 的 1.5K 分辨率仅适用于 Seedream 5.5，请按模型分批生成"}
+            return _capability_confirmation("Agent 的 1.5K 分辨率仅适用于 Seedream 5.5，多模型比较需按模型分批生成", '允许改用Seedream 5.5，保持1.5K')
         if ratio in {"2:1", "1:2", "21:9"}:
-            return {"error": "Agent 的 2:1、1:2、21:9 比例仅适用于 Seedream 5.5，请按模型分批生成"}
+            return _capability_confirmation("Agent 的 2:1、1:2、21:9 比例仅适用于 Seedream 5.5",
+                                            f'允许改用Seedream 5.5，保持{ratio}')
     variant = "sunburst" if args.get("variant") == "sunburst" else "flare"
     shared_ids = [str(rid) for rid in (args.get("reference_image_ids") or [])]
     effective = [item.get("reference_image_ids") or shared_ids for item in items]
@@ -531,7 +556,10 @@ async def _generate_image(ctx: ToolContext, args: dict, release) -> dict:
                                             complete=routed_chat_completion)
     if preflight:
         return preflight
-    submission = await check_submission(ctx, items, shared_ids, read_image=_artifact_bytes,
+    submission_items = [{**item, 'reference_image_ids': list(ids), 'model': models[index],
+                         'resolution': resolution, 'aspect_ratio': ratio, 'variant': variant}
+                        for index, (item, ids) in enumerate(zip(items, effective))]
+    submission = await check_submission(ctx, submission_items, shared_ids, read_image=_artifact_bytes,
                                        encode_image=compress_image_to_data_url, complete=routed_chat_completion)
     if submission:
         return submission
@@ -774,6 +802,8 @@ SKILL_PLATFORM_NOTE = """
 技能原文可能是为别的 Agent 环境写的，和下面的规定冲突时以这里为准；技能里的审美规律、默认值、检查清单、prompt 写法和硬规则照常使用。
 - 技能要求动手前或拼 prompt 时要读的参考文件、示例，先用 read_skill_file 读完再出图，不要凭技能主文件自己发挥。
 - 技能里提到的生图工具（MCP、API、命令行）都换成 generate_image：画幅传 aspect_ratio，参考图传对话里的图片 ID，用户没指定模型时不传 model。一次调用只有一个画幅，画幅不同的几张按画幅分几次调用；互不依赖的几张放进同一次调用。
+- 交付页数量不等于生图步骤数量。技能要求每格/每视角单独生成、先定像再扩展时必须逐项执行；不能把整页构图描述塞进一次生图替代。先生成定像并请用户确认，后续各张引用已成功生成的定像ID和原图，独立输出按画幅分批。
+- 执行前区分本平台可完成的步骤与不支持的步骤。普通技能需要拼版脚本时，明确告知无法自动完成该脚本拼版，可建议只交付各张单图，但必须用ask_user等用户明确同意后才能采用这个替代方案；不能用整页生图代替真实排版，不能声称整套已完成。白名单允许的工具以白名单说明为准。
 - 技能规定了 prompt 写法时按技能写，可以写成完整的英文 prompt，不受"以用户原话为主体"的限制；label 写中文的镜头名或内容名。
 - 技能要用产品图、用户给了货号却没给图时，先用 find_product_images 取图再作参考图；只作参考时填 show=false，不把商品图发到对话和画布。
 - 技能要用自己目录里的图片（动作参考、示例图等）作参考或要求打开查看时，先用 use_skill_image 登记成图片 ID，再传给 generate_image 的 reference_image_ids 或 analyze_image；技能规定每张图都要用某张参考图（例如每张一个动作包原图）时，每一张都要真的把那张图登记并传进去，不能只用文字描述代替；技能参考图不够每张一张时，按技能规则跨分类挑整体兼容的，或者重复使用，并在回复里一句话说明；每张图只传它自己要用的那几张参考图（用每一项的 reference_image_ids），同时要把用户给的人物图、产品图、场景图一起放进去。在 prompt 里写清每张参考图的职责（第几张参考图只取动作和机位、第几张只取人物身份等），编号严格按这一张的 reference_image_ids 顺序；同一张图承担几个职责（例如人物图里穿的就是要展示的衣服）时只传一次，在同一个编号下写明它的几个职责。
@@ -822,7 +852,7 @@ async def load_skill(ctx: ToolContext, args: dict) -> dict:
     ctx.state["skill_repair_limit"] = self_check_repairs(skill)
     note = _whitelisted_platform_note(skill) if whitelist_entry(skill) is not None else SKILL_PLATFORM_NOTE
     return {"name": skill.name, "content": build_skill_context(skill) + note,
-            "references": skill.references}
+            "references": skill.references, 'allowed_scripts': allowed_scripts(skill)}
 
 
 async def run_skill_script(ctx: ToolContext, args: dict) -> dict:

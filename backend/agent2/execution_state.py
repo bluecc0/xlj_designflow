@@ -12,6 +12,7 @@ FIELDS = frozenset({
     "confirmed_reference_contracts", "submission_rejections",
     "submission_blocked",
     "continuation_required",
+    "submission_confirmation", "approved_alternative",
 })
 
 

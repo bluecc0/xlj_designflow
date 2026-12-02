@@ -11414,6 +11414,7 @@ const agent2Reduce = function (msgs, ev) {
       }
     case 'message.reset':
       {
+        if (p.draft_only) return list;
         var tail = list[list.length - 1];
         return tail && tail.a2Text && !tail.a2Closed ? list.slice(0, -1) : list;
       }
