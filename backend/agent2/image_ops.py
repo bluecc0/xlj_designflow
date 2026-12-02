@@ -19,7 +19,7 @@ from ..config import settings
 from ..job_store import load_ai_image_job
 from . import store
 from .engine import Tool, ToolContext
-from .tools import (ASPECT_RATIOS, DEFAULT_IMAGE_MODEL, JOB_MAX_WAIT_SECONDS, JOB_POLL_SECONDS, MAX_IMAGES_PER_TURN,
+from .tools import (ASPECT_RATIOS, DEFAULT_IMAGE_MODEL, JOB_MAX_WAIT_SECONDS, JOB_POLL_SECONDS,
                     _artifact_bytes,
                     _artifact_event, _generate_one, _job_terminal, _main, create_job_artifact)
 
@@ -294,8 +294,6 @@ async def outfit_change_tool(ctx: ToolContext, args: dict) -> dict:
     with Image.open(person["path"]) as img:
         size = outfit_change.nearest_aspect_ratio(*img.size)
     used = int(ctx.state.get("images", 0))
-    if used + 1 > MAX_IMAGES_PER_TURN:
-        return {"error": f"本轮最多生成 {MAX_IMAGES_PER_TURN} 张，已生成 {used} 张"}
     ctx.state["images"] = used + 1
     result = await _generate_one(
         ctx, 0, {"prompt": prompt, "label": "AI 换装"}, model=DEFAULT_IMAGE_MODEL, variant="flare",
