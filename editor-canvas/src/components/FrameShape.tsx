@@ -1,11 +1,12 @@
 import React, { useRef, useState, useEffect } from 'react'
-import { Trash2, GripHorizontal } from 'lucide-react'
+import { Download, Loader2, Trash2, GripHorizontal } from 'lucide-react'
 import type { CanvasFrame, ResizeHandle } from '../types'
 import { useCanvasStore } from '../store/canvasStore'
 import { useViewportStore } from '../store/viewportStore'
 import { calculateSnap, calculateResizeSnap, getSnapTargets } from '../utils/snapping'
 import { useSnapStore } from '../store/snapStore'
 import { useHistoryStore } from '../store/historyStore'
+import { downloadFrameAsPng } from '../utils/frameExport'
 
 interface Props {
   frame: CanvasFrame
@@ -44,6 +45,7 @@ export function FrameShape({ frame, isSelected, onSelect, onContextMenu }: Props
 
   const [isEditingName, setIsEditingName] = useState(false)
   const [nameVal, setNameVal] = useState(frame.name)
+  const [isExporting, setIsExporting] = useState(false)
   const isDraggingRef = useRef(false)
   const dragStartPosRef = useRef({ x: 0, y: 0 })
   const frameStartPosRef = useRef({ x: 0, y: 0 })
@@ -348,6 +350,42 @@ export function FrameShape({ frame, isSelected, onSelect, onContextMenu }: Props
           {frame.width} × {frame.height}
           {totalChildren > 0 ? ` · ${totalChildren} 项` : ''}
         </span>
+
+        {/* 下载整个画板及内部内容 */}
+        <button
+          type="button"
+          disabled={isExporting}
+          onMouseDown={(e) => e.stopPropagation()}
+          onClick={async (e) => {
+            e.stopPropagation()
+            if (isExporting) return
+            setIsExporting(true)
+            try {
+              const state = useCanvasStore.getState()
+              await downloadFrameAsPng(frame, state.images, state.texts || [])
+            } finally {
+              setIsExporting(false)
+            }
+          }}
+          style={{
+            border: 'none',
+            background: 'none',
+            cursor: isExporting ? 'wait' : 'pointer',
+            padding: '2px 4px',
+            borderRadius: 3,
+            color: isSelected ? '#cbd5e1' : '#64748b',
+            display: 'flex',
+            alignItems: 'center',
+            marginLeft: 2,
+            opacity: isExporting ? 0.7 : 1,
+          }}
+          onMouseEnter={(e) => (e.currentTarget.style.color = isSelected ? '#ffffff' : '#0f172a')}
+          onMouseLeave={(e) => (e.currentTarget.style.color = isSelected ? '#cbd5e1' : '#64748b')}
+          title="下载画板（导出画板及内部内容为 PNG）"
+          aria-label="下载画板"
+        >
+          {isExporting ? <Loader2 size={12} className="animate-spin" /> : <Download size={12} />}
+        </button>
 
         {/* 删除画板按钮 */}
         <button

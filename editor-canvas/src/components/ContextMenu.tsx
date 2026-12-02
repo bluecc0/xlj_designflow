@@ -28,11 +28,13 @@ import {
   SlidersHorizontal,
   Shirt,
   Rotate3d,
+  Download,
 } from 'lucide-react'
 import { useCanvasStore } from '../store/canvasStore'
 import { useViewportStore } from '../store/viewportStore'
 import type { CanvasImage } from '../types'
 import { getOriginalImageViewerUrl } from '../utils/imageViewer'
+import { downloadFrameAsPng } from '../utils/frameExport'
 
 export interface ContextMenuState {
   visible: boolean
@@ -126,6 +128,9 @@ export const ContextMenu = memo(function ContextMenu({
   const isSingleImage = selectedType === 'image' && selectedIds.length === 1
   const isTwoImages = selectedType === 'image' && selectedImages.length === 2
   const singleImage = isSingleImage ? images.find((im) => im.id === selectedIds[0]) : null
+  const singleFrame = selectedType === 'frame' && selectedIds.length === 1
+    ? frames.find((f) => f.id === selectedIds[0]) || null
+    : null
 
   // 创建画板
   const handleCreateFrame = (w = 1080, h = 1080) => {
@@ -219,6 +224,22 @@ export const ContextMenu = memo(function ContextMenu({
       {selectedIds.length > 0 ? (
         <>
           {/* 剪贴板操作 */}
+          {singleFrame && (
+            <div
+              data-action="download-frame"
+              onClick={() => {
+                const state = useCanvasStore.getState()
+                onClose()
+                void downloadFrameAsPng(singleFrame, state.images, state.texts || [])
+              }}
+              style={menuItemStyle}
+              onMouseEnter={(e) => (e.currentTarget.style.backgroundColor = '#f1f4f8')}
+              onMouseLeave={(e) => (e.currentTarget.style.backgroundColor = 'transparent')}
+            >
+              <Download size={14} color="#687083" strokeWidth={1.8} style={{ pointerEvents: 'none' }} />
+              <span style={{ flex: 1 }}>下载画板 (PNG)</span>
+            </div>
+          )}
           {singleImage && (
             <a
               role="menuitem"
