@@ -802,3 +802,220 @@ class AdminOverviewCalendarRangeTest(unittest.TestCase):
         self.assertEqual(overview["summary"]["total"], 4)
         self.assertEqual(len(overview["series"]), 7)
         self.assertEqual(overview["series"][0]["timestamp"], (self.today - timedelta(days=6)).timestamp())
+
+
+class AdminPsExpandTasksTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.original_db_path = job_store._DB_PATH
+        self.original_login_users = list(job_store.settings.allowed_login_users)
+        job_store.settings.allowed_login_users = [
+            {"id": "admin", "username": "管理员", "display_name": "张运营", "role": "admin"},
+        ]
+        job_store._DB_PATH = Path(self.temp_dir.name) / "ps-expand-admin.db"
+        job_store.init_db()
+        self.now = time.time()
+
+        # 写入已同步到 ps_expand_stats_records 的业务任务、失败任务、探测任务和测试任务
+        job_store.upsert_ps_expand_stats_records(
+            [
+                {
+                    "task_id": "exp_biz_ok",
+                    "status": "succeeded",
+                    "record_kind": "business",
+                    "client_id": "mac-designer:alice",
+                    "client_request_id": "req-ok-1",
+                    "worker_id": "worker-ps-01",
+                    "source_width": 1000,
+                    "source_height": 1000,
+                    "target_width": 1500,
+                    "target_height": 1000,
+                    "requested_variants": 3,
+                    "outputs_count": 3,
+                    "variants_complete": True,
+                    "duration_ms": 18500,
+                    "created_ts": self.now - 120,
+                    "finished_ts": self.now - 101.5,
+                    "updated_ts": self.now - 101.5,
+                },
+                {
+                    "task_id": "exp_biz_fail",
+                    "status": "timeout",
+                    "record_kind": "business",
+                    "client_id": "win-designer:bob",
+                    "client_request_id": "req-fail-1",
+                    "worker_id": "worker-ps-01",
+                    "source_width": 800,
+                    "source_height": 1200,
+                    "target_width": 1200,
+                    "target_height": 1200,
+                    "requested_variants": 3,
+                    "outputs_count": 0,
+                    "variants_complete": False,
+                    "variant_warning": "部分变体未生成",
+                    "duration_ms": 90000,
+                    "error_code": "PS_TIMEOUT",
+                    "error_message": "Photoshop 执行超时",
+                    "created_ts": self.now - 60,
+                    "finished_ts": self.now - 30,
+                    "updated_ts": self.now - 30,
+                },
+                {
+                    "task_id": "exp_probe_1",
+                    "status": "succeeded",
+                    "record_kind": "probe",
+                    "client_id": "probe-monitor",
+                    "created_ts": self.now - 50,
+                    "updated_ts": self.now - 45,
+                },
+                {
+                    "task_id": "exp_test_1",
+                    "status": "succeeded",
+                    "record_kind": "test",
+                    "client_id": "pytest-runner",
+                    "created_ts": self.now - 40,
+                    "updated_ts": self.now - 35,
+                },
+            ]
+        )
+
+    def tearDown(self) -> None:
+        job_store._DB_PATH = self.original_db_path
+        job_store.settings.allowed_login_users = self.original_login_users
+        self.temp_dir.cleanup()
+
+    def test_ps_expand_business_tasks_appear_in_admin_task_center(self) -> None:
+        tasks, total = job_store.load_admin_tasks(task_type="ps_expand")
+        self.assertEqual(total, 2)
+        self.assertEqual([t["id"] for t in tasks], ["exp_biz_fail", "exp_biz_ok"])
+
+        ok_item = next(t for t in tasks if t["id"] == "exp_biz_ok")
+        self.assertEqual(ok_item["status"], "done")
+        self.assertEqual(ok_item["provider"], "ps_expand")
+        self.assertEqual(ok_item["progress"], 100)
+        self.assertIn("1000×1000 → 1500×1000", ok_item["summary"])
+        self.assertIn("3/3 张", ok_item["summary"])
+
+        fail_item = next(t for t in tasks if t["id"] == "exp_biz_fail")
+        self.assertEqual(fail_item["status"], "failed")
+        self.assertIn("[PS_TIMEOUT]", fail_item["error"])
+
+        # 按 provider 与状态筛选
+        done_tasks, done_total = job_store.load_admin_tasks(provider="ps_expand", status="done")
+        self.assertEqual(done_total, 1)
+        self.assertEqual(done_tasks[0]["id"], "exp_biz_ok")
+
+        # 按关键词搜索尺寸/用户/错误码
+        searched, search_total = job_store.load_admin_tasks(search="PS_TIMEOUT")
+        self.assertEqual(search_total, 1)
+        self.assertEqual(searched[0]["id"], "exp_biz_fail")
+
+    def test_local_unsynced_expand_tasks_are_merged_and_deduplicated(self) -> None:
+        with job_store._connect() as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS expand_tasks (
+                    task_id TEXT PRIMARY KEY,
+                    status TEXT NOT NULL,
+                    stage TEXT DEFAULT '',
+                    client_id TEXT DEFAULT '',
+                    client_request_id TEXT DEFAULT '',
+                    worker_id TEXT DEFAULT '',
+                    input_filename TEXT NOT NULL,
+                    spec_json TEXT NOT NULL,
+                    outputs_json TEXT DEFAULT '[]',
+                    requested_variants INTEGER DEFAULT 3,
+                    variants_complete INTEGER DEFAULT 1,
+                    variant_warning TEXT DEFAULT '',
+                    error_code TEXT,
+                    error_message TEXT,
+                    duration_ms INTEGER,
+                    created_at TEXT NOT NULL,
+                    started_at REAL,
+                    finished_at TEXT,
+                    updated_ts REAL NOT NULL
+                )
+                """
+            )
+            now_iso = datetime.now().astimezone().isoformat(timespec="seconds")
+            conn.executemany(
+                """
+                INSERT INTO expand_tasks (
+                    task_id, status, stage, client_id, client_request_id, worker_id,
+                    input_filename, spec_json, outputs_json, requested_variants,
+                    created_at, updated_ts
+                ) VALUES (?, ?, ?, ?, ?, ?, 'in.png', ?, '[]', 3, ?, ?)
+                """,
+                [
+                    # 已在 ps_expand_stats_records 中的重复记录，不应重复出现
+                    (
+                        "exp_biz_ok",
+                        "succeeded",
+                        "done",
+                        "mac-designer:alice",
+                        "req-ok-1",
+                        "worker-ps-01",
+                        '{"source_width": 1000, "source_height": 1000, "target_width": 1500, "target_height": 1000}',
+                        now_iso,
+                        self.now - 101.5,
+                    ),
+                    # 尚未同步的进行中业务任务
+                    (
+                        "exp_local_running",
+                        "processing",
+                        "generating",
+                        "mac-designer:carol",
+                        "req-run-1",
+                        "worker-ps-02",
+                        '{"source_width": 900, "source_height": 900, "target_width": 1200, "target_height": 900}',
+                        now_iso,
+                        self.now,
+                    ),
+                    # 本地探测任务不应进入业务任务中心
+                    (
+                        "exp_local_probe",
+                        "processing",
+                        "generating",
+                        "health-probe",
+                        "probe-1",
+                        "worker-ps-02",
+                        '{"source_width": 512, "source_height": 512, "target_width": 768, "target_height": 512}',
+                        now_iso,
+                        self.now,
+                    ),
+                ],
+            )
+            conn.commit()
+
+        tasks, total = job_store.load_admin_tasks(task_type="ps_expand")
+        self.assertEqual(total, 3)
+        self.assertEqual(
+            {t["id"] for t in tasks},
+            {"exp_biz_ok", "exp_biz_fail", "exp_local_running"},
+        )
+        active_tasks, active_total = job_store.load_admin_tasks(task_type="ps_expand", status="active")
+        self.assertEqual(active_total, 1)
+        self.assertEqual(active_tasks[0]["id"], "exp_local_running")
+        self.assertEqual(active_tasks[0]["status"], "processing")
+        self.assertEqual(active_tasks[0]["progress"], 50)
+
+        local_detail = job_store.load_admin_task_detail("ps_expand", "exp_local_running")
+        self.assertIsNotNone(local_detail)
+        self.assertEqual(local_detail["status"], "processing")
+        self.assertEqual(local_detail["request"]["worker_id"], "worker-ps-02")
+
+    def test_admin_endpoints_accept_ps_expand_type(self) -> None:
+        with patch.object(main, "_current_user", return_value={"id": "admin", "role": "admin"}):
+            listed = main.admin_tasks(object(), task_type="ps_expand")
+            self.assertEqual(listed["total"], 2)
+
+            detail_resp = main.admin_task_detail(object(), "ps_expand", "exp_biz_fail")
+            task = detail_resp["task"]
+            self.assertEqual(task["id"], "exp_biz_fail")
+            self.assertEqual(task["task_type"], "ps_expand")
+            self.assertEqual(task["status"], "failed")
+            self.assertEqual(task["raw_status"], "timeout")
+            self.assertEqual(task["duration_ms"], 90000)
+            self.assertEqual(task["result"]["worker_id"], "worker-ps-01")
+            self.assertEqual(task["result"]["variant_warning"], "部分变体未生成")
+            json.dumps(detail_resp)

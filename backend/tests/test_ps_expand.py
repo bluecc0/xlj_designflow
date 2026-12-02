@@ -1002,6 +1002,74 @@ class TestPsExpand(unittest.TestCase):
             settings.ps_expand_stats_sync_url = orig_sync_url
             settings.ps_expand_stats_sync_secret = orig_sync_secret
 
+    def test_explicit_test_and_probe_spec_markers_excluded_from_business_and_op_logs(self) -> None:
+        """验证 spec 中显式标记 is_test / record_kind=probe 会被保留，不计入业务统计、任务中心与 operation_logs。"""
+        from backend import job_store
+
+        orig_store_db = job_store._DB_PATH
+        job_store._DB_PATH = ps_expand.DB_PATH
+        try:
+            job_store.init_db()
+            ps_expand.init_ps_expand_tables()
+            img = _make_png_bytes(200, 100)
+
+            r_test = self.client.post(
+                "/api/v1/expand/tasks",
+                headers=self.CLIENT_HEADERS,
+                files={"image": ("demo.png", img, "image/png")},
+                data={
+                    "spec": json.dumps(
+                        {
+                            "mode": "padding",
+                            "padding": {"top": 40, "right": 0, "bottom": 0, "left": 0},
+                            "client_id": "design-mac:xuduo",
+                            "is_test": True,
+                        }
+                    )
+                },
+            )
+            self.assertEqual(r_test.status_code, 202)
+            tid_test = r_test.json()["task_id"]
+
+            r_probe = self.client.post(
+                "/api/v1/expand/tasks",
+                headers=self.CLIENT_HEADERS,
+                files={"image": ("demo.png", img, "image/png")},
+                data={
+                    "spec": json.dumps(
+                        {
+                            "mode": "padding",
+                            "padding": {"top": 40, "right": 0, "bottom": 0, "left": 0},
+                            "client_id": "design-mac:ops",
+                            "record_kind": "probe",
+                        }
+                    )
+                },
+            )
+            self.assertEqual(r_probe.status_code, 202)
+            tid_probe = r_probe.json()["task_id"]
+
+            # 结束两条任务，验证不写 operation_logs，且归类为 test / probe
+            ps_expand.coordinator._claim_next_queued_task("win-ps-01")
+            ps_expand.coordinator._mark_task_timeout(tid_test, "manual test timeout")
+            ps_expand.coordinator._claim_next_queued_task("win-ps-01")
+            ps_expand.coordinator._mark_task_timeout(tid_probe, "probe timeout")
+
+            with ps_expand._get_conn() as conn:
+                op_cnt = conn.execute("SELECT COUNT(*) AS c FROM operation_logs WHERE action = 'ps_expand'").fetchone()["c"]
+            self.assertEqual(op_cnt, 0)
+
+            stats = job_store.load_admin_stats()["ps_expand"]
+            self.assertEqual(stats["total"], 0)
+            self.assertEqual(stats["test"]["total"], 1)
+            self.assertEqual(stats["probe"]["total"], 1)
+
+            tasks, total = job_store.load_admin_tasks(task_type="ps_expand")
+            self.assertEqual(total, 0)
+            self.assertEqual(tasks, [])
+        finally:
+            job_store._DB_PATH = orig_store_db
+
 
 if __name__ == "__main__":
     unittest.main()

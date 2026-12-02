@@ -7687,7 +7687,7 @@ def admin_tasks(
     if not _is_admin(user):
         raise HTTPException(403, "需要管理员权限")
     allowed_statuses = {"", "active", "pending", "queued", "processing", "running", "done", "failed"}
-    allowed_types = {"", "compose", "special", "ai_image", "agent_image"}
+    allowed_types = {"", "compose", "special", "ai_image", "agent_image", "ps_expand"}
     allowed_references = {"", "yes", "no"}
     if status not in allowed_statuses:
         raise HTTPException(400, "不支持的任务状态")
@@ -7792,7 +7792,7 @@ def admin_task_detail(request: Request, task_type: str, task_id: str):
     user = _current_user(request)
     if not _is_admin(user):
         raise HTTPException(403, "需要管理员权限")
-    allowed_types = {"compose", "special", "ai_image", "agent_image"}
+    allowed_types = {"compose", "special", "ai_image", "agent_image", "ps_expand"}
     if task_type not in allowed_types:
         raise HTTPException(400, "不支持的任务类型")
     detail = load_admin_task_detail(task_type, task_id)

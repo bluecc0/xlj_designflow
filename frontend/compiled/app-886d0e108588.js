@@ -14612,7 +14612,8 @@ const ADMIN_PROVIDERS = {
   blf: 'BFL 线路',
   tuzi: '兔子线路',
   penpot: 'Penpot',
-  local: '本地处理'
+  local: '本地处理',
+  ps_expand: 'Photoshop 原生扩图'
 };
 const ADMIN_STATUS = {
   pending: ['等待中', 'neutral'],
@@ -15650,7 +15651,7 @@ function AdminTaskDrawer({
     status: data.status
   })), /*#__PURE__*/React.createElement("dt", null, "\u7528\u6237"), /*#__PURE__*/React.createElement("dd", null, adminUserLabel(data), " ", /*#__PURE__*/React.createElement("span", {
     className: "df-admin-faint"
-  }, "\xB7 ", data.user_id || '-')), /*#__PURE__*/React.createElement("dt", null, "\u521B\u5EFA\u65F6\u95F4"), /*#__PURE__*/React.createElement("dd", null, adminFormatTime(data.created_at, true)), /*#__PURE__*/React.createElement("dt", null, "\u6700\u540E\u66F4\u65B0"), /*#__PURE__*/React.createElement("dd", null, adminFormatTime(data.updated_at || data.created_at, true)), /*#__PURE__*/React.createElement("dt", null, "\u8FD0\u884C\u8017\u65F6"), /*#__PURE__*/React.createElement("dd", null, duration > 0 ? adminFormatAge(duration) : '-')), loading ? /*#__PURE__*/React.createElement(AdminEmpty, {
+  }, "\xB7 ", data.user_id || '-')), /*#__PURE__*/React.createElement("dt", null, "\u521B\u5EFA\u65F6\u95F4"), /*#__PURE__*/React.createElement("dd", null, adminFormatTime(data.created_at, true)), /*#__PURE__*/React.createElement("dt", null, "\u6700\u540E\u66F4\u65B0"), /*#__PURE__*/React.createElement("dd", null, adminFormatTime(data.updated_at || data.created_at, true)), /*#__PURE__*/React.createElement("dt", null, "\u8FD0\u884C\u8017\u65F6"), /*#__PURE__*/React.createElement("dd", null, Number(data.duration_ms || 0) > 0 ? (Number(data.duration_ms) / 1000).toFixed(1) + ' 秒' : duration > 0 ? adminFormatAge(duration) : '-')), loading ? /*#__PURE__*/React.createElement(AdminEmpty, {
     text: "\u6B63\u5728\u8BFB\u53D6\u5B8C\u6574\u4EFB\u52A1\u5FEB\u7167\u2026"
   }) : null, error ? /*#__PURE__*/React.createElement("div", {
     className: "df-admin-error"
@@ -15708,7 +15709,22 @@ function AdminTaskDrawer({
     });
   })) : /*#__PURE__*/React.createElement("div", {
     className: "df-admin-faint"
-  }, "\u6B64\u5386\u53F2\u4EFB\u52A1\u672A\u4FDD\u7559\u53EF\u67E5\u770B\u7684\u53C2\u8003\u56FE")) : null, /*#__PURE__*/React.createElement("section", {
+  }, "\u6B64\u5386\u53F2\u4EFB\u52A1\u672A\u4FDD\u7559\u53EF\u67E5\u770B\u7684\u53C2\u8003\u56FE")) : null, data.task_type === 'ps_expand' ? /*#__PURE__*/React.createElement("section", {
+    className: "df-admin-detailsection"
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "df-admin-detailtitle"
+  }, "\u6269\u56FE\u6267\u884C\u8BE6\u60C5"), /*#__PURE__*/React.createElement("dl", {
+    className: "df-admin-detailgrid",
+    style: {
+      paddingTop: 0
+    }
+  }, /*#__PURE__*/React.createElement("dt", null, "\u539F\u59CB\u72B6\u6001"), /*#__PURE__*/React.createElement("dd", {
+    className: "df-admin-mono"
+  }, data.raw_status || result.raw_status || data.status || '-'), /*#__PURE__*/React.createElement("dt", null, "\u6267\u884C\u8282\u70B9"), /*#__PURE__*/React.createElement("dd", {
+    className: "df-admin-mono"
+  }, request.worker_id || result.worker_id || '-'), /*#__PURE__*/React.createElement("dt", null, "\u53D8\u4F53\u4EA7\u51FA"), /*#__PURE__*/React.createElement("dd", null, (result.outputs_count != null ? result.outputs_count : '-') + ' / ' + (result.requested_variants != null ? result.requested_variants : '-') + ' 张' + (result.variants_complete === false ? '（不完整）' : '')), request.client_request_id ? /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("dt", null, "\u8BF7\u6C42 ID"), /*#__PURE__*/React.createElement("dd", {
+    className: "df-admin-mono"
+  }, request.client_request_id)) : null, result.variant_warning ? /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("dt", null, "\u53D8\u4F53\u63D0\u793A"), /*#__PURE__*/React.createElement("dd", null, result.variant_warning)) : null)) : null, /*#__PURE__*/React.createElement("section", {
     className: "df-admin-detailsection"
   }, /*#__PURE__*/React.createElement("div", {
     className: "df-admin-detailtitle"
@@ -16516,7 +16532,9 @@ function AdminPage({
       value: "compose"
     }, "\u6A21\u677F\u5408\u6210"), /*#__PURE__*/React.createElement("option", {
       value: "special"
-    }, "\u7279\u6B8A\u54C1")), /*#__PURE__*/React.createElement("select", {
+    }, "\u7279\u6B8A\u54C1"), /*#__PURE__*/React.createElement("option", {
+      value: "ps_expand"
+    }, "Loom AI \u6269\u56FE")), /*#__PURE__*/React.createElement("select", {
       className: "df-admin-control",
       value: taskFilters.status,
       onChange: function (e) {
@@ -16563,7 +16581,9 @@ function AdminPage({
       value: "penpot"
     }, "Penpot"), /*#__PURE__*/React.createElement("option", {
       value: "local"
-    }, "\u672C\u5730\u5904\u7406")), /*#__PURE__*/React.createElement("select", {
+    }, "\u672C\u5730\u5904\u7406"), /*#__PURE__*/React.createElement("option", {
+      value: "ps_expand"
+    }, "Photoshop \u539F\u751F\u6269\u56FE")), /*#__PURE__*/React.createElement("select", {
       className: "df-admin-control",
       value: taskFilters.reference,
       onChange: function (e) {

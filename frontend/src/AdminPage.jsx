@@ -148,6 +148,7 @@ const ADMIN_PROVIDERS = {
   tuzi: '兔子线路',
   penpot: 'Penpot',
   local: '本地处理',
+  ps_expand: 'Photoshop 原生扩图',
 };
 
 const ADMIN_STATUS = {
@@ -974,7 +975,7 @@ function AdminTaskDrawer({ task, detail, loading, error, onClose }) {
           <dt>用户</dt><dd>{adminUserLabel(data)} <span className="df-admin-faint">· {data.user_id || '-'}</span></dd>
           <dt>创建时间</dt><dd>{adminFormatTime(data.created_at, true)}</dd>
           <dt>最后更新</dt><dd>{adminFormatTime(data.updated_at || data.created_at, true)}</dd>
-          <dt>运行耗时</dt><dd>{duration > 0 ? adminFormatAge(duration) : '-'}</dd>
+          <dt>运行耗时</dt><dd>{Number(data.duration_ms || 0) > 0 ? (Number(data.duration_ms) / 1000).toFixed(1) + ' 秒' : (duration > 0 ? adminFormatAge(duration) : '-')}</dd>
         </dl>
         {loading ? <AdminEmpty text="正在读取完整任务快照…" /> : null}
         {error ? <div className="df-admin-error">{error}</div> : null}
@@ -1015,6 +1016,18 @@ function AdminTaskDrawer({ task, detail, loading, error, onClose }) {
                     {referenceImages.map(function(image, index) { return <AdminReferenceImage image={image} index={index} key={data.id + image.url} />; })}
                   </div>
                 ) : <div className="df-admin-faint">此历史任务未保留可查看的参考图</div>}
+              </section>
+            ) : null}
+            {data.task_type === 'ps_expand' ? (
+              <section className="df-admin-detailsection">
+                <div className="df-admin-detailtitle">扩图执行详情</div>
+                <dl className="df-admin-detailgrid" style={{ paddingTop: 0 }}>
+                  <dt>原始状态</dt><dd className="df-admin-mono">{data.raw_status || result.raw_status || data.status || '-'}</dd>
+                  <dt>执行节点</dt><dd className="df-admin-mono">{request.worker_id || result.worker_id || '-'}</dd>
+                  <dt>变体产出</dt><dd>{(result.outputs_count != null ? result.outputs_count : '-') + ' / ' + (result.requested_variants != null ? result.requested_variants : '-') + ' 张' + (result.variants_complete === false ? '（不完整）' : '')}</dd>
+                  {request.client_request_id ? <><dt>请求 ID</dt><dd className="df-admin-mono">{request.client_request_id}</dd></> : null}
+                  {result.variant_warning ? <><dt>变体提示</dt><dd>{result.variant_warning}</dd></> : null}
+                </dl>
               </section>
             ) : null}
             <section className="df-admin-detailsection">
@@ -1608,7 +1621,7 @@ function AdminPage({ user, onBack }) {
           <div className="df-admin-search"><I.search size={13} /><input className="df-admin-control" value={taskFilters.search} placeholder="搜索任务 ID、用户、模型或内容"
             onChange={function(e) { setTaskFilter('search', e.target.value); }} /></div>
           <select className="df-admin-control" value={taskFilters.taskType} onChange={function(e) { setTaskFilter('taskType', e.target.value); }}>
-            <option value="">全部业务</option><option value="ai_image">AI 生图</option><option value="agent_image">旧版 Agent 生图</option><option value="compose">模板合成</option><option value="special">特殊品</option>
+            <option value="">全部业务</option><option value="ai_image">AI 生图</option><option value="agent_image">旧版 Agent 生图</option><option value="compose">模板合成</option><option value="special">特殊品</option><option value="ps_expand">Loom AI 扩图</option>
           </select>
           <select className="df-admin-control" value={taskFilters.status} onChange={function(e) { setTaskFilter('status', e.target.value); }}>
             <option value="">全部状态</option><option value="active">进行中</option><option value="done">已完成</option><option value="failed">失败</option>
@@ -1617,7 +1630,7 @@ function AdminPage({ user, onBack }) {
             <option value="">全部用户</option>{users.map(function(item) { return <option value={item.id} key={item.id}>{adminUserLabel(item)}</option>; })}
           </select>
           <select className="df-admin-control" value={taskFilters.provider} onChange={function(e) { setTaskFilter('provider', e.target.value); }}>
-            <option value="">全部渠道</option><option value="apimart">默认线路</option><option value="sub2api">订阅线路</option><option value="adobe2api">Adobe 线路</option><option value="bfl">BFL 线路</option><option value="penpot">Penpot</option><option value="local">本地处理</option>
+            <option value="">全部渠道</option><option value="apimart">默认线路</option><option value="sub2api">订阅线路</option><option value="adobe2api">Adobe 线路</option><option value="bfl">BFL 线路</option><option value="penpot">Penpot</option><option value="local">本地处理</option><option value="ps_expand">Photoshop 原生扩图</option>
           </select>
           <select className="df-admin-control" value={taskFilters.reference} onChange={function(e) { setTaskFilter('reference', e.target.value); }}>
             <option value="">参考图不限</option><option value="yes">使用参考图</option><option value="no">未用参考图</option>

@@ -128,16 +128,24 @@ def _record_ps_expand_operation_log(
         if not has_table:
             return
         row = conn.execute(
-            "SELECT client_id, spec_json FROM expand_tasks WHERE task_id = ?",
+            "SELECT client_id, client_request_id, spec_json FROM expand_tasks WHERE task_id = ?",
             (task_id,),
         ).fetchone()
         client_id = str(row["client_id"] or "").strip() if row else ""
+        client_request_id = str(row["client_request_id"] or "").strip() if row else ""
         spec = {}
         if row and row["spec_json"]:
             try:
                 spec = json.loads(row["spec_json"])
             except Exception:
                 spec = {}
+        record_kind = job_store.classify_ps_expand_record_kind(
+            client_id=client_id,
+            client_request_id=client_request_id,
+            spec=spec,
+        )
+        if record_kind != "business":
+            return
         src_w = spec.get("source_width") or 0
         src_h = spec.get("source_height") or 0
         tgt_w = spec.get("target_width") or 0
@@ -427,7 +435,7 @@ def normalize_expand_spec(raw_spec: dict[str, Any], orig_w: int, orig_h: int) ->
     except (TypeError, ValueError):
         quality = 92
 
-    return {
+    normalized = {
         "mode": mode,
         "source_width": orig_w,
         "source_height": orig_h,
@@ -444,6 +452,14 @@ def normalize_expand_spec(raw_spec: dict[str, Any], orig_w: int, orig_h: int) ->
         "output_format": output_format,
         "quality": quality,
     }
+    raw_kind = str(raw_spec.get("record_kind") or raw_spec.get("task_kind") or "").strip().lower()
+    if raw_kind in {"business", "probe", "test"}:
+        normalized["record_kind"] = raw_kind
+    if raw_spec.get("is_probe"):
+        normalized["is_probe"] = True
+    if raw_spec.get("is_test"):
+        normalized["is_test"] = True
+    return normalized
 
 
 # ─── Worker 反向 WebSocket 调度中心 ──────────────────────

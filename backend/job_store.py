@@ -3451,6 +3451,130 @@ def load_skill_usage_stats() -> dict[tuple[str, str], dict]:
     return stats
 
 
+def _map_ps_expand_admin_status(raw_status: str) -> str:
+    st = str(raw_status or "").strip().lower()
+    if st == "succeeded":
+        return "done"
+    if st in {"queued", "processing", "pending", "running"}:
+        return st
+    return "failed"
+
+
+def _format_ps_expand_admin_error(error_code: str, error_message: str) -> str:
+    code = str(error_code or "").strip()
+    msg = str(error_message or "").strip()
+    if code and msg:
+        return f"[{code}] {msg}"
+    if code:
+        return f"[{code}]"
+    return msg
+
+
+def _format_ps_expand_admin_summary(
+    source_width: int,
+    source_height: int,
+    target_width: int,
+    target_height: int,
+    outputs_count: int,
+    requested_variants: int,
+    stage: str = "",
+) -> str:
+    sw, sh = int(source_width or 0), int(source_height or 0)
+    tw, th = int(target_width or 0), int(target_height or 0)
+    out_c = int(outputs_count or 0)
+    req_v = int(requested_variants or 3)
+    parts: list[str] = []
+    if sw > 0 and sh > 0 and tw > 0 and th > 0:
+        parts.append(f"{sw}×{sh} → {tw}×{th}")
+    parts.append(f"{out_c}/{req_v} 张")
+    if stage:
+        parts.append(str(stage))
+    return " · ".join(parts)
+
+
+def _load_unsynced_local_ps_expand_admin_rows(
+    conn: sqlite3.Connection,
+    has_stats_table: bool,
+) -> list[tuple]:
+    """读取同库 expand_tasks 中尚未进入 ps_expand_stats_records 的真实业务任务（含进行中任务）。"""
+    has_local_expand = bool(
+        conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='expand_tasks'"
+        ).fetchone()
+    )
+    if not has_local_expand:
+        return []
+    if has_stats_table:
+        raw_rows = conn.execute(
+            """
+            SELECT * FROM expand_tasks
+            WHERE task_id NOT IN (SELECT task_id FROM ps_expand_stats_records)
+            ORDER BY updated_ts DESC
+            LIMIT 500
+            """
+        ).fetchall()
+    else:
+        raw_rows = conn.execute(
+            "SELECT * FROM expand_tasks ORDER BY updated_ts DESC LIMIT 500"
+        ).fetchall()
+
+    now = time.time()
+    result: list[tuple] = []
+    for row in raw_rows:
+        spec = _json_object(row["spec_json"])
+        client_id = str(row["client_id"] or "").strip()
+        client_request_id = str(row["client_request_id"] or "").strip()
+        kind = classify_ps_expand_record_kind(
+            client_id=client_id,
+            client_request_id=client_request_id,
+            spec=spec,
+        )
+        if kind != "business":
+            continue
+        outputs = _json_value(row["outputs_json"], [])
+        outputs_count = len(outputs) if isinstance(outputs, list) else 0
+        requested_variants = int(row["requested_variants"] or 3)
+        raw_status = str(row["status"] or "")
+        mapped_status = _map_ps_expand_admin_status(raw_status)
+        updated_ts = float(row["updated_ts"] or now)
+        created_ts = _parse_iso_ts(row["created_at"], updated_ts)
+        finished_ts = _parse_iso_ts(row["finished_at"], 0.0) if row["finished_at"] else 0.0
+        effective_updated = finished_ts if finished_ts > 0 else updated_ts
+        progress = 100 if mapped_status == "done" else (50 if mapped_status == "processing" else 0)
+        summary = _format_ps_expand_admin_summary(
+            spec.get("source_width") or 0,
+            spec.get("source_height") or 0,
+            spec.get("target_width") or 0,
+            spec.get("target_height") or 0,
+            outputs_count,
+            requested_variants,
+            stage=str(row["stage"] or "") if mapped_status in {"queued", "processing"} else "",
+        )
+        error = _format_ps_expand_admin_error(row["error_code"] or "", row["error_message"] or "")
+        result.append(
+            (
+                "ps_expand",
+                str(row["task_id"]),
+                client_id or "ps-plugin",
+                mapped_status,
+                created_ts,
+                effective_updated,
+                error,
+                "Photoshop Generative Expand",
+                summary,
+                progress,
+                "",
+                "ps_expand",
+                0,
+                0,
+                "",
+                "",
+                "",
+            )
+        )
+    return result
+
+
 def load_admin_tasks(
     *,
     limit: int = 50,
@@ -3520,41 +3644,104 @@ def load_admin_tasks(
         params.extend([pattern] * 6)
     where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
 
-    task_cte = f"""
-        WITH all_tasks AS (
-            SELECT 'compose' AS task_type, id, user_id, status, created_at,
-                   updated_at, error, '' AS model, request_json AS summary,
-                   0 AS progress, '' AS image_url, 'penpot' AS provider,
-                   0 AS has_reference, NULL AS reference_count, '' AS resolution, '' AS skill, '' AS source
-            FROM jobs
-            UNION ALL
-            SELECT 'special' AS task_type, id, user_id, status, created_at,
-                   updated_at, error, '' AS model, sku AS summary,
-                   0 AS progress, '' AS image_url, 'penpot' AS provider,
-                   0 AS has_reference, NULL AS reference_count, '' AS resolution, '' AS skill,
-                   {_SPECIAL_SOURCE_SQL} AS source
-            FROM special_jobs
-            UNION ALL
-            SELECT 'ai_image' AS task_type, id, user_id, status, created_at,
-                   COALESCE(updated_at, created_at) AS updated_at, error, model, prompt AS summary,
-                   progress, COALESCE(image_url, '') AS image_url, COALESCE(provider, '') AS provider,
-                   has_reference, reference_count, COALESCE(resolution, '') AS resolution,
-                   {_SKILL_SQL} AS skill, {_AI_SOURCE_SQL} AS source
-            FROM ai_image_jobs
-            UNION ALL
-            SELECT 'agent_image' AS task_type, id, user_id, 'done' AS status, created_at,
-                   created_at AS updated_at, '' AS error, model, prompt_json AS summary,
-                   100 AS progress, COALESCE(image_url, '') AS image_url, COALESCE(provider, '') AS provider,
-                   CASE WHEN parent_image_id IS NULL THEN 0 ELSE 1 END AS has_reference,
-                   CASE WHEN parent_image_id IS NULL THEN 0 ELSE 1 END AS reference_count,
-                   '' AS resolution, '' AS skill, '' AS source
-            FROM agent_images
-        )
-    """
     with _connect() as conn:
+        has_ps_expand_stats = bool(
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ps_expand_stats_records'"
+            ).fetchone()
+        )
+        unsynced_local_expand = _load_unsynced_local_ps_expand_admin_rows(conn, has_ps_expand_stats)
+
+        ps_expand_branches: list[str] = []
+        cte_params: list = []
+        if has_ps_expand_stats:
+            ps_expand_branches.append(
+                """
+                SELECT 'ps_expand' AS task_type,
+                       task_id AS id,
+                       COALESCE(NULLIF(client_id, ''), 'ps-plugin') AS user_id,
+                       CASE
+                           WHEN status = 'succeeded' THEN 'done'
+                           WHEN status IN ('queued', 'processing', 'pending', 'running') THEN status
+                           ELSE 'failed'
+                       END AS status,
+                       created_ts AS created_at,
+                       COALESCE(NULLIF(finished_ts, 0), updated_ts, created_ts) AS updated_at,
+                       CASE
+                           WHEN COALESCE(error_code, '') != '' AND COALESCE(error_message, '') != '' THEN '[' || error_code || '] ' || error_message
+                           WHEN COALESCE(error_code, '') != '' THEN '[' || error_code || ']'
+                           ELSE COALESCE(error_message, '')
+                       END AS error,
+                       'Photoshop Generative Expand' AS model,
+                       CASE
+                           WHEN source_width > 0 AND source_height > 0 AND target_width > 0 AND target_height > 0 THEN
+                               source_width || '×' || source_height || ' → ' || target_width || '×' || target_height || ' · ' || outputs_count || '/' || requested_variants || ' 张'
+                           ELSE
+                               outputs_count || '/' || requested_variants || ' 张'
+                       END AS summary,
+                       CASE
+                           WHEN status = 'succeeded' THEN 100
+                           WHEN status = 'processing' THEN 50
+                           ELSE 0
+                       END AS progress,
+                       '' AS image_url,
+                       'ps_expand' AS provider,
+                       0 AS has_reference,
+                       0 AS reference_count,
+                       '' AS resolution,
+                       '' AS skill,
+                       '' AS source
+                FROM ps_expand_stats_records
+                WHERE record_kind = 'business'
+                """
+            )
+        for row_tuple in unsynced_local_expand:
+            ps_expand_branches.append(
+                """
+                SELECT ? AS task_type, ? AS id, ? AS user_id, ? AS status, ? AS created_at,
+                       ? AS updated_at, ? AS error, ? AS model, ? AS summary,
+                       ? AS progress, ? AS image_url, ? AS provider,
+                       ? AS has_reference, ? AS reference_count, ? AS resolution, ? AS skill, ? AS source
+                """
+            )
+            cte_params.extend(row_tuple)
+
+        ps_expand_sql = ("\n            UNION ALL\n" + "\n            UNION ALL\n".join(ps_expand_branches)) if ps_expand_branches else ""
+
+        task_cte = f"""
+            WITH all_tasks AS (
+                SELECT 'compose' AS task_type, id, user_id, status, created_at,
+                       updated_at, error, '' AS model, request_json AS summary,
+                       0 AS progress, '' AS image_url, 'penpot' AS provider,
+                       0 AS has_reference, NULL AS reference_count, '' AS resolution, '' AS skill, '' AS source
+                FROM jobs
+                UNION ALL
+                SELECT 'special' AS task_type, id, user_id, status, created_at,
+                       updated_at, error, '' AS model, sku AS summary,
+                       0 AS progress, '' AS image_url, 'penpot' AS provider,
+                       0 AS has_reference, NULL AS reference_count, '' AS resolution, '' AS skill,
+                       {_SPECIAL_SOURCE_SQL} AS source
+                FROM special_jobs
+                UNION ALL
+                SELECT 'ai_image' AS task_type, id, user_id, status, created_at,
+                       COALESCE(updated_at, created_at) AS updated_at, error, model, prompt AS summary,
+                       progress, COALESCE(image_url, '') AS image_url, COALESCE(provider, '') AS provider,
+                       has_reference, reference_count, COALESCE(resolution, '') AS resolution,
+                       {_SKILL_SQL} AS skill, {_AI_SOURCE_SQL} AS source
+                FROM ai_image_jobs
+                UNION ALL
+                SELECT 'agent_image' AS task_type, id, user_id, 'done' AS status, created_at,
+                       created_at AS updated_at, '' AS error, model, prompt_json AS summary,
+                       100 AS progress, COALESCE(image_url, '') AS image_url, COALESCE(provider, '') AS provider,
+                       CASE WHEN parent_image_id IS NULL THEN 0 ELSE 1 END AS has_reference,
+                       CASE WHEN parent_image_id IS NULL THEN 0 ELSE 1 END AS reference_count,
+                       '' AS resolution, '' AS skill, '' AS source
+                FROM agent_images{ps_expand_sql}
+            )
+        """
         total_row = conn.execute(
             task_cte + f" SELECT COUNT(*) AS c FROM all_tasks{where}",
-            tuple(params),
+            tuple(cte_params + params),
         ).fetchone()
         rows = conn.execute(
             task_cte
@@ -3568,7 +3755,7 @@ def load_admin_tasks(
               ORDER BY filtered_tasks.created_at DESC
               LIMIT ? OFFSET ?
             """,
-            tuple(params + [safe_limit, safe_offset]),
+            tuple(cte_params + params + [safe_limit, safe_offset]),
         ).fetchall()
 
     tasks = []
@@ -3747,6 +3934,137 @@ def load_admin_task_detail(task_type: str, task_id: str) -> dict | None:
                 "result": {
                     "image_url": item.get("image_url"),
                     "vlm_analysis": vlm,
+                },
+            }
+
+        if task_type == "ps_expand":
+            stats_row = None
+            local_row = None
+            if conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ps_expand_stats_records'"
+            ).fetchone():
+                stats_row = conn.execute(
+                    "SELECT * FROM ps_expand_stats_records WHERE task_id = ?",
+                    (task_id,),
+                ).fetchone()
+            if conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='expand_tasks'"
+            ).fetchone():
+                local_row = conn.execute(
+                    "SELECT * FROM expand_tasks WHERE task_id = ?",
+                    (task_id,),
+                ).fetchone()
+            if not stats_row and not local_row:
+                return None
+
+            stats_dict = dict(stats_row) if stats_row else {}
+            local_dict = dict(local_row) if local_row else {}
+            spec = _json_object(local_dict.get("spec_json"))
+            outputs = _json_value(local_dict.get("outputs_json"), [])
+            if not isinstance(outputs, list):
+                outputs = []
+
+            raw_status = str(stats_dict.get("status") or local_dict.get("status") or "")
+            mapped_status = _map_ps_expand_admin_status(raw_status)
+            client_id = str(stats_dict.get("client_id") or local_dict.get("client_id") or "").strip()
+            user_id = client_id or "ps-plugin"
+            client_request_id = str(stats_dict.get("client_request_id") or local_dict.get("client_request_id") or "").strip()
+            worker_id = str(stats_dict.get("worker_id") or local_dict.get("worker_id") or "").strip()
+            record_kind = str(
+                stats_dict.get("record_kind")
+                or classify_ps_expand_record_kind(
+                    client_id=client_id,
+                    client_request_id=client_request_id,
+                    spec=spec,
+                )
+            )
+            source_width = int(stats_dict.get("source_width") or spec.get("source_width") or 0)
+            source_height = int(stats_dict.get("source_height") or spec.get("source_height") or 0)
+            target_width = int(stats_dict.get("target_width") or spec.get("target_width") or 0)
+            target_height = int(stats_dict.get("target_height") or spec.get("target_height") or 0)
+            requested_variants = int(stats_dict.get("requested_variants") or local_dict.get("requested_variants") or 3)
+            outputs_count = int(
+                stats_dict["outputs_count"]
+                if "outputs_count" in stats_dict and stats_dict["outputs_count"] is not None
+                else len(outputs)
+            )
+            variants_complete = bool(
+                stats_dict["variants_complete"]
+                if "variants_complete" in stats_dict and stats_dict["variants_complete"] is not None
+                else (local_dict.get("variants_complete") if local_dict.get("variants_complete") is not None else True)
+            )
+            variant_warning = str(stats_dict.get("variant_warning") or local_dict.get("variant_warning") or "").strip()
+            duration_ms = int(stats_dict.get("duration_ms") or local_dict.get("duration_ms") or 0)
+            error_code = str(stats_dict.get("error_code") or local_dict.get("error_code") or "").strip()
+            error_message = str(stats_dict.get("error_message") or local_dict.get("error_message") or "").strip()
+            error_full = _format_ps_expand_admin_error(error_code, error_message)
+
+            now = time.time()
+            updated_ts = float(stats_dict.get("updated_ts") or local_dict.get("updated_ts") or now)
+            created_ts = float(
+                stats_dict.get("created_ts")
+                or _parse_iso_ts(local_dict.get("created_at"), updated_ts)
+            )
+            finished_ts = float(
+                stats_dict.get("finished_ts")
+                or (_parse_iso_ts(local_dict.get("finished_at"), 0.0) if local_dict.get("finished_at") else 0.0)
+            )
+            effective_updated = finished_ts if finished_ts > 0 else updated_ts
+            size_label = (
+                f"{source_width}×{source_height} → {target_width}×{target_height}"
+                if source_width > 0 and source_height > 0 and target_width > 0 and target_height > 0
+                else ""
+            )
+            variant_label = f"{outputs_count}/{requested_variants} 张"
+            stage = str(local_dict.get("stage") or "").strip()
+
+            return {
+                "id": task_id,
+                "task_type": "ps_expand",
+                "status": mapped_status,
+                "raw_status": raw_status,
+                "stage": stage,
+                "user_id": user_id,
+                "username": user_id,
+                "display_name": display_name_map.get(user_id, ""),
+                "created_at": created_ts,
+                "updated_at": effective_updated,
+                "duration_ms": duration_ms,
+                "provider": "ps_expand",
+                "model": "Photoshop Generative Expand",
+                "size": size_label,
+                "resolution": variant_label,
+                "has_reference": False,
+                "reference_count": 0,
+                "error": error_full,
+                "error_code": error_code,
+                "error_message": error_message,
+                "request": {
+                    "provider": "ps_expand",
+                    "model": "Photoshop Generative Expand",
+                    "size": size_label,
+                    "resolution": variant_label,
+                    "client_id": client_id,
+                    "client_request_id": client_request_id,
+                    "worker_id": worker_id,
+                    "record_kind": record_kind,
+                    "source_width": source_width,
+                    "source_height": source_height,
+                    "target_width": target_width,
+                    "target_height": target_height,
+                    "requested_variants": requested_variants,
+                    "spec": spec if spec else None,
+                },
+                "result": {
+                    "raw_status": raw_status,
+                    "outputs_count": outputs_count,
+                    "requested_variants": requested_variants,
+                    "variants_complete": variants_complete,
+                    "variant_warning": variant_warning,
+                    "duration_ms": duration_ms,
+                    "worker_id": worker_id,
+                    "error_code": error_code,
+                    "error_message": error_message,
                 },
             }
 
