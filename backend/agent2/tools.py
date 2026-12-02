@@ -818,6 +818,25 @@ async def run_skill_script(ctx: ToolContext, args: dict) -> dict:
             args = {**args, "script": allowed}
             break
     raw_args = args.get("args")
+    if (skill.name == "kids-lookbook" and args.get("script") == "scripts/build_prompt_context.py"
+            and args["script"] in allowed_scripts(skill) and isinstance(raw_args, list)):
+        raw_args = list(raw_args)
+        for i, flag in enumerate(raw_args[:-1]):
+            selector = str(raw_args[i + 1])
+            if flag != "--id" or not re.fullmatch(r"\d{4}", selector):
+                continue
+            try:
+                content = await asyncio.to_thread(
+                    (skill.source_path / "references/action-packs.json").read_text, encoding="utf-8-sig")
+                data = json.loads(content)
+            except (OSError, ValueError):
+                return {"error": "动作包登记数据无法读取，未运行提示词组装脚本。"}
+            packs = data.get("action_packs", []) if isinstance(data, dict) else []
+            matches = [pack for pack in packs if isinstance(pack, dict)
+                       and selector in {pack.get("asset_id"), pack.get("id")}]
+            if len(matches) != 1 or not isinstance(matches[0].get("id"), str) or not matches[0]["id"]:
+                return {"error": f"素材编号 {selector} 未唯一对应动作包，请使用查询返回的完整动作包 ID。"}
+            raw_args[i + 1] = matches[0]["id"]
     if (skill.name == "kids-lookbook" and str(args.get("script") or "").endswith("query_action_packs.py")
             and isinstance(raw_args, list)):
         raw_args = list(raw_args)

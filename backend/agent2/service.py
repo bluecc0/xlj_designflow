@@ -26,6 +26,7 @@ from .execution_state import snapshot, restore
 logger = logging.getLogger(__name__)
 
 _NEXT_RE = re.compile(r"\[\[NEXT:\s*(.+?)\]\]\s*$", re.S)
+_PAUSE_ANSWER_RE = re.compile(r"^\s*(?:请|先)?暂停(?:一下|本轮任务|这次任务|生图|生成)?(?:[，,。！!；;\s]|$)")
 _running: dict[str, asyncio.Task] = {}
 INTERRUPTED_NOTE = "这一步没有完成（本轮被停止、中断，或用户改发了新消息）"
 
@@ -306,6 +307,14 @@ async def resume_turn(user: dict, session: dict, turn: dict, answer: str, claime
     messages = store.load_session_messages(session) + [{
         "role": "tool", "tool_call_id": pending["call_id"],
         "content": json.dumps({"answer": reply}, ensure_ascii=False)}]
+    if _PAUSE_ANSWER_RE.search(answer):
+        text = "已暂停，原有素材和要求已保留；需要继续时告诉我即可。"
+        messages.append({"role": "assistant", "content": text})
+        store.save_session_messages(session["id"], messages)
+        store.update_turn(turn["id"], status="done")
+        yield sse(store.append_event(session["id"], turn["id"], "message.delta", {"text": text}))
+        yield sse(store.append_event(session["id"], turn["id"], "turn.finished", {"text": text}))
+        return
     events = store.list_events(session["id"])
     answers = [e["payload"].get("answer", "") for e in events
                if e.get("turn_id") == turn["id"] and e.get("type") == "input.answered"]

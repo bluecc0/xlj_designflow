@@ -31,6 +31,36 @@ vm.runInNewContext(
 )
 const { isInternalAgentToolError, sanitizeAgentToolError, agent2Reduce } = ctx._exports
 
+test('questions and answers survive hidden preparation errors and terminal failure during replay', () => {
+  const events = [{ type: 'turn.started', turn_id: 't', payload: { text: '生成6张', uploads: [] } }]
+  for (let i = 0; i < 3; i++) {
+    events.push(
+      { type: 'tool.started', payload: { call_id: 'prep' + i, tool: 'run_skill_script', args: {} } },
+      { type: 'tool.finished', payload: { call_id: 'prep' + i, tool: 'run_skill_script', ok: false, hidden: true, result: { hidden: true } } },
+      { type: 'input.required', turn_id: 't', payload: { question: '问题' + i, options: ['继续', '暂停'] } },
+      { type: 'input.answered', turn_id: 't', payload: { answer: '回答' + i } },
+      { type: 'message.reset', payload: {} },
+    )
+  }
+  events.push({ type: 'turn.failed', payload: { message: '未能执行' } })
+  const messages = events.reduce(agent2Reduce, [])
+  assert.equal(messages.filter(m => m.a2Ask).length, 3)
+  assert.equal(messages.filter(m => m.who === 'user' && /^回答/.test(m.text)).length, 3)
+  assert.equal(messages.filter(m => m.a2Ask && m.choices.length).length, 0)
+  assert.match(messages[messages.length - 1].text, /未能执行/)
+})
+
+test('waiting question remains actionable and a pause acknowledgment appears as ordinary text', () => {
+  let messages = agent2Reduce([], { type: 'input.required', turn_id: 't', payload: { question: '继续还是暂停？', options: ['继续', '暂停'] } })
+  assert.equal(messages[0].choices.length, 2)
+  messages = agent2Reduce(messages, { type: 'input.answered', payload: { answer: '暂停' } })
+  messages = agent2Reduce(messages, { type: 'message.delta', payload: { text: '已暂停，原有素材和要求已保留。' } })
+  messages = agent2Reduce(messages, { type: 'turn.finished', payload: { text: '已暂停，原有素材和要求已保留。' } })
+  assert.equal(messages.filter(m => m.a2Ask).length, 1)
+  assert.match(messages[messages.length - 1].text, /^已暂停/)
+  assert.equal(messages.some(m => /^出错了/.test(m.text || '')), false)
+})
+
 test('后端标记 hidden 的内部预检失败会直接移除该工具卡片并保持思考态', () => {
   let msgs = []
   msgs = agent2Reduce(msgs, { type: 'turn.started', payload: { text: '生成 4 张套图', uploads: [] } })
