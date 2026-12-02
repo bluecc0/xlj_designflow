@@ -4308,7 +4308,7 @@ async def agent_skill_upload_endpoint(
     file: UploadFile = File(...),
     overwrite: bool = Form(False),
 ):
-    """上传 Skill（.zip 或 SKILL.md），只安装到当前用户自己的目录。"""
+    """上传 Skill（.zip、.skill 或 SKILL.md），只安装到当前用户自己的目录。"""
     user = _current_user(request)
     user_dir = _user_skill_dir(user)
     data = await file.read(MAX_SKILL_UPLOAD_BYTES + 1)

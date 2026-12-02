@@ -5843,7 +5843,7 @@ const WelcomeSkills = ({
       if (skillFileRef.current) skillFileRef.current.click();
     },
     disabled: skillUploading,
-    title: "\u4E0A\u4F20\u6280\u80FD\uFF1A\u5305\u542B SKILL.md \u7684 .zip\uFF0C\u6216\u5355\u4E2A .md \u6587\u4EF6",
+    title: "\u4E0A\u4F20\u6280\u80FD\uFF1A\u5305\u542B SKILL.md \u7684 .zip / .skill\uFF0C\u6216\u5355\u4E2A .md \u6587\u4EF6",
     "aria-label": "\u4E0A\u4F20\u6280\u80FD",
     style: {
       width: 20,
@@ -5868,7 +5868,7 @@ const WelcomeSkills = ({
   })), /*#__PURE__*/React.createElement("input", {
     ref: skillFileRef,
     type: "file",
-    accept: ".zip,.md",
+    accept: ".zip,.skill,.md",
     style: {
       display: 'none'
     },

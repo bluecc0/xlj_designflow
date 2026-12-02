@@ -31,6 +31,7 @@ MANIFEST_NAME = ".designflow.json"
 MAX_SKILLS_PER_USER = 20
 TEXT_SUFFIXES = {".md", ".txt", ".json", ".jsonl", ".yaml", ".yml", ".csv", ".py", ".sh", ".js"}
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp"}  # Agent 的 use_skill_image 只登记这些格式
+ARCHIVE_SUFFIXES = {".zip", ".skill"}
 ALLOWED_SUFFIXES = TEXT_SUFFIXES | IMAGE_SUFFIXES
 _JUNK_NAMES = {".DS_Store", "Thumbs.db", "desktop.ini"}
 _SCRIPT_HINT_RE = re.compile(r"scripts?/|\.py\b|\.sh\b|```(?:bash|sh|shell|python|zsh)", re.I)
@@ -154,12 +155,12 @@ def install_user_skill(
         raise SkillUploadError(f"文件超过 {MAX_UPLOAD_BYTES // 1024 // 1024}MB")
     suffix = PurePosixPath(str(filename or "").lower()).suffix
     skipped: list[str] = []
-    if suffix == ".zip":
+    if suffix in ARCHIVE_SUFFIXES:
         raw_files, skipped = _read_zip(data)
     elif suffix == ".md":
         raw_files = {"SKILL.md": data}
     else:
-        raise SkillUploadError("只支持上传 .zip 压缩包或 SKILL.md 文件")
+        raise SkillUploadError("只支持上传 .zip / .skill 压缩包或 SKILL.md 文件")
 
     texts: dict[str, str] = {}
     images: dict[str, bytes] = {}

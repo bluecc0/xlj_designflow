@@ -1201,7 +1201,7 @@ const WelcomeSkills = ({ agentSkills, onPickSkill, onUploadSkill, onDeleteSkill,
             type="button"
             onClick={() => { if (skillFileRef.current) skillFileRef.current.click(); }}
             disabled={skillUploading}
-            title="上传技能：包含 SKILL.md 的 .zip，或单个 .md 文件"
+            title="上传技能：包含 SKILL.md 的 .zip / .skill，或单个 .md 文件"
             aria-label="上传技能"
             style={{ width: 20, height: 20, padding: 0, display: 'grid', placeItems: 'center', borderRadius: 5, color: 'var(--ink-3)', cursor: skillUploading ? 'default' : 'pointer' }}
             onMouseEnter={(e) => { e.currentTarget.style.background = 'var(--panel-2)'; e.currentTarget.style.color = 'var(--ink)'; }}
@@ -1211,7 +1211,7 @@ const WelcomeSkills = ({ agentSkills, onPickSkill, onUploadSkill, onDeleteSkill,
         <input
           ref={skillFileRef}
           type="file"
-          accept=".zip,.md"
+          accept=".zip,.skill,.md"
           style={{ display: 'none' }}
           onChange={(e) => {
             const file = e.target.files && e.target.files[0];

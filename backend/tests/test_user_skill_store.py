@@ -60,6 +60,23 @@ class UserSkillStoreTest(unittest.TestCase):
         self.assertTrue((self.alice / "poster-main" / "references" / "a.md").exists())
         self.assertFalse((self.alice / "poster-main" / ".DS_Store").exists())
 
+    def test_skill_extension_archive_installs_like_zip(self) -> None:
+        name, warnings = self._install(
+            _zip({
+                "poster/SKILL.md": SKILL_MD,
+                "poster/references/a.md": "参考",
+            }),
+            filename="poster-main.skill",
+        )
+        self.assertEqual(name, "poster-main")
+        self.assertEqual(warnings, [])
+        self.assertTrue((self.alice / "poster-main" / "SKILL.md").exists())
+        self.assertTrue((self.alice / "poster-main" / "references" / "a.md").exists())
+        items = list_all_user_skills(self.base)
+        self.assertEqual(items[0]["original_filename"], "poster-main.skill")
+        with self.assertRaises(SkillUploadError):
+            self._install(b"not a zip", filename="broken.skill", overwrite=True)
+
     def test_single_md_with_bom_gbk_and_block_description(self) -> None:
         text = "﻿---\nname: 主图规范\ndescription: >\n  第一行\n  第二行\n---\n\n正文\n"
         name, _ = self._install(text.encode("utf-8"), "SKILL.md")
