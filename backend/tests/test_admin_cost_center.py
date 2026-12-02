@@ -106,6 +106,85 @@ class AdminCostCenterTest(unittest.TestCase):
             self.assertEqual(src, "upstream")
             self.assertAlmostEqual(cost, 0.05, places=4)
 
+    def test_provider_units_and_normalized_usd_are_not_converted_twice(self):
+        for provider, model, raw, expected in [
+            ("bfl", "flux-vto", 4.75, 0.0475),
+            ("bfl", "flux-tools/outpainting-v1", 5.7, 0.0456),
+            ("blf", "flux-vto", 4.75, 0.0475),
+            ("apimart", "gpt-image-2.6", 0.12, 0.12),
+            ("apimart-ext", "gpt-image-2.5", 0.03, 0.03),
+            ("apimart-26-ext", "gpt-image-2.6", 0.02, 0.02),
+        ]:
+            with self.subTest(provider=provider, model=model):
+                self.assertEqual(cost_pricing.resolve_image_cost(model, provider=provider, upstream_cost=raw),
+                                 (expected, "upstream"))
+                self.assertEqual(cost_pricing.resolve_image_cost(model, provider=provider,
+                    upstream_cost=expected, upstream_is_usd=True), (expected, "upstream"))
+
+    def test_invalid_costs_and_unknown_units_never_become_upstream_money(self):
+        for value in (True, False, -1, "nan", "inf", "-inf", float("inf")):
+            with self.subTest(value=value):
+                self.assertNotEqual(cost_pricing.resolve_image_cost("flux-vto", provider="bfl",
+                    upstream_cost=value)[1], "upstream")
+                self.assertNotEqual(cost_pricing.resolve_llm_cost("gpt-6-luna", input_tokens=100,
+                    upstream_cost=value)[1], "upstream")
+        self.assertNotEqual(cost_pricing.resolve_image_cost("flux-vto", provider="bfl",
+            upstream_cost=4.75, upstream_cost_unit="unknown")[1], "upstream")
+        self.assertNotEqual(cost_pricing.resolve_image_cost("image", provider="new-vendor", upstream_cost=100)[1], "upstream")
+        with patch.dict(os.environ, {"KIE_CREDIT_TO_USD": "0.005"}):
+            self.assertNotEqual(cost_pricing.resolve_image_cost("image", provider="new-vendor",
+                upstream_cost=100, upstream_cost_unit="credits")[1], "upstream")
+        self.assertEqual(cost_pricing.resolve_image_cost("local-matting", provider="local", upstream_cost=100),
+                         (0.0, "free"))
+        for rate in ("nan", "inf", "-1", "0"):
+            with patch.dict(os.environ, {"KIE_CREDIT_TO_USD": rate, "COST_CENTER_USD_TO_CNY": rate}):
+                self.assertIsNone(cost_pricing.get_kie_credit_to_usd_rate())
+                self.assertEqual(cost_pricing.get_usd_to_cny_rate(), 7.2)
+
+    def test_vto_write_audit_evidence_and_legacy_repair_are_idempotent(self):
+        job_store.init_db()
+        for jid in ("bad", "already-fixed", "new", "missing-evidence"):
+            job_store.save_ai_image_job(job_id=jid, user_id="u", status="done", model="flux-vto",
+                provider="bfl", prompt="try on", size="3:4")
+        with job_store._connect() as conn:
+            for jid, cost in (("bad", 4.75), ("already-fixed", 0.0475), ("missing-evidence", 0.05)):
+                conn.execute("UPDATE ai_image_jobs SET cost=?,cost_source='upstream',cost_unit='USD' WHERE id=?", (cost, jid))
+            for jid in ("bad", "already-fixed"):
+                conn.execute("INSERT INTO operation_logs(user_id,username,action,payload,created_at) VALUES('u','u','ai_image',?,?)",
+                    (json.dumps({"job_id": jid, "result": "done", "cost": 4.75, "provider": "bfl"}), time.time()))
+        job_store.update_ai_image_job_cost("new", cost=4.75, upstream_cost_unit="credits")
+        with job_store._connect() as conn:
+            self.assertEqual(job_store.repair_credit_image_costs(conn), 1)
+            self.assertEqual(job_store.repair_credit_image_costs(conn), 0)
+            for jid in ("bad", "already-fixed", "new"):
+                self.assertEqual(tuple(conn.execute("SELECT cost,cost_source,cost_unit FROM ai_image_jobs WHERE id=?", (jid,)).fetchone()),
+                                 (0.0475, "upstream", "USD"))
+            self.assertEqual(conn.execute("SELECT cost FROM ai_image_jobs WHERE id='missing-evidence'").fetchone()[0], 0.05)
+            meta = json.loads(conn.execute("SELECT request_meta_json FROM ai_image_jobs WHERE id='new'").fetchone()[0])
+            self.assertEqual(meta["billing"]["raw_cost"], 4.75)
+            self.assertEqual(meta["billing"]["raw_unit"], "credits")
+            self.assertEqual(meta["billing"]["normalized_cost_usd"], 0.0475)
+
+    def test_actual_mode_does_not_include_manual_or_fallback_prices(self):
+        job_store.init_db()
+        job_store.save_ai_image_job(job_id="est", user_id="u", status="done", model="gpt-image-2",
+            provider="apimart", prompt="p", size="1K")
+        job_store.update_ai_image_job_cost("est", cost=None)
+        job_store.record_llm_usage(user_id="u", model="gemini-3-flash-preview-nothinking",
+            provider="apimart", input_tokens=1000, output_tokens=100)
+        job_store.record_llm_usage(user_id="u", model="gpt-6-luna", provider="apimart", cost=0.003)
+        actual = job_store.load_admin_cost_center(hours=0, include_test=True, cost_mode="actual")
+        self.assertEqual(actual["summary"]["total_calls"], 1)
+        self.assertEqual(actual["summary"]["total_cost"], 0.003)
+        estimate = cost_pricing.resolve_llm_cost("gemini-3-flash-preview-nothinking", input_tokens=1000000, output_tokens=1000000)
+        self.assertEqual(estimate, (2.8, "estimated"))
+
+    def test_price_registration_rejects_nonfinite_and_boolean_values(self):
+        job_store.init_db()
+        for value in (True, "nan", "inf", -1):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                job_store.save_admin_model_pricing(category="image", model_key="test", price_1k=value)
+
     def test_legacy_db_migration_and_backfill(self):
         now = time.time()
         with contextlib.closing(sqlite3.connect(self.db_path)) as conn, conn:

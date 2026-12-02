@@ -4600,10 +4600,64 @@ def _persist_bfl_outpainting_cost(conn: sqlite3.Connection, job_id: str, meta_js
             return
     except (ValueError, TypeError, AttributeError):
         return
+    from .cost_pricing import resolve_image_cost
+    cost, _ = resolve_image_cost("flux-tools/outpainting-v1", provider="bfl", upstream_cost=credits)
     conn.execute(
         "UPDATE ai_image_jobs SET cost = ?, cost_source = 'upstream', cost_unit = 'USD' WHERE id = ?",
-        (round(credits * 0.01 * 0.8, 6), job_id),
+        (cost, job_id),
     )
+
+
+def repair_credit_image_costs(conn: sqlite3.Connection) -> int:
+    """Repair from raw evidence, including rows already incorrectly labelled USD.
+
+    Never divide a stored USD cost. Re-running this operation is idempotent.
+    KIE estimates remain estimates unless an explicit account conversion exists.
+    """
+    from .cost_pricing import resolve_image_cost, valid_cost
+
+    rows = conn.execute(
+        "SELECT id,model,provider,resolution,size,cost,cost_source,request_meta_json "
+        "FROM ai_image_jobs WHERE status='done' AND provider IN ('bfl','blf','kie') "
+        "AND model != 'flux-tools/outpainting-v1'"
+    ).fetchall()
+    if not rows:
+        return 0
+    ids = {r["id"] for r in rows}
+    raw_logs = {}
+    for r in conn.execute("SELECT payload FROM operation_logs WHERE action='ai_image' ORDER BY created_at,id"):
+        try:
+            payload = json.loads(r["payload"] or "{}")
+        except (TypeError, ValueError):
+            continue
+        if (isinstance(payload, dict) and payload.get("job_id") in ids
+                and payload.get("result") == "done" and valid_cost(payload.get("cost")) is not None):
+            raw_logs[payload["job_id"]] = payload
+    overrides, _ = _load_db_pricing_overrides(conn)
+    changed = 0
+    for r in rows:
+        try:
+            meta = json.loads(r["request_meta_json"] or "{}")
+        except (ValueError, TypeError):
+            meta = {}
+        billing = meta.get("billing") if isinstance(meta, dict) else None
+        evidence = billing if isinstance(billing, dict) else raw_logs.get(r["id"], {})
+        raw = evidence.get("raw_cost", evidence.get("cost"))
+        if valid_cost(raw) is None:
+            continue
+        # Preserve previously estimated KIE charges without an account rate.
+        cost, source = resolve_image_cost(
+            r["model"], provider=r["provider"], resolution=r["resolution"], size=r["size"],
+            upstream_cost=raw, upstream_cost_unit=evidence.get("raw_unit", evidence.get("cost_unit")),
+            db_overrides=overrides,
+        )
+        if source != "upstream" and r["cost_source"] != "upstream":
+            continue
+        if r["cost"] != cost or r["cost_source"] != source:
+            conn.execute("UPDATE ai_image_jobs SET cost=?,cost_source=?,cost_unit='USD' WHERE id=?",
+                         (cost, source, r["id"]))
+            changed += 1
+    return changed
 
 
 def _backfill_ai_image_costs(conn: sqlite3.Connection) -> None:
@@ -4611,6 +4665,7 @@ def _backfill_ai_image_costs(conn: sqlite3.Connection) -> None:
     from .cost_pricing import is_credit_based_provider, resolve_image_cost
 
     img_overrides, _ = _load_db_pricing_overrides(conn)
+    repair_credit_image_costs(conn)
 
     for job in conn.execute("SELECT id,prompt_trace FROM ai_image_jobs WHERE status='done' "
                             "AND provider='apimart' AND model='layer-extract'").fetchall():
@@ -4728,11 +4783,12 @@ def update_ai_image_job_cost(
     provider: str | None = None,
     resolution: str | None = None,
     size: str | None = None,
+    upstream_cost_unit: str | None = None,
 ) -> None:
     """Persist normalized USD cost & token usage for a completed ai_image_jobs row."""
     if not job_id:
         return
-    from .cost_pricing import resolve_image_cost
+    from .cost_pricing import resolve_image_cost, upstream_image_cost_unit, valid_cost
 
     in_tok: int | None = None
     out_tok: int | None = None
@@ -4744,7 +4800,7 @@ def update_ai_image_job_cost(
 
     with _lock, _connect() as conn:
         row = conn.execute(
-            "SELECT model, provider, resolution, size FROM ai_image_jobs WHERE id = ?",
+            "SELECT model, provider, resolution, size, request_meta_json FROM ai_image_jobs WHERE id = ?",
             (job_id,),
         ).fetchone()
         if not row:
@@ -4758,8 +4814,27 @@ def update_ai_image_job_cost(
             upstream_cost=cost,
             db_overrides=img_overrides,
             upstream_is_usd=False,
+            upstream_cost_unit=upstream_cost_unit,
         )
         final_src = cost_source or resolved_src
+        if final_src == "upstream" and resolved_src != "upstream":
+            final_src = resolved_src
+        if valid_cost(cost) is not None:
+            try:
+                meta = json.loads(row["request_meta_json"] or "{}")
+            except (ValueError, TypeError):
+                meta = {}
+            if not isinstance(meta, dict):
+                meta = {}
+            meta["billing"] = {
+                "raw_cost": valid_cost(cost),
+                "raw_unit": upstream_cost_unit or upstream_image_cost_unit(provider or row["provider"], model or row["model"]),
+                "provider": provider or row["provider"],
+                "normalized_cost_usd": resolved_cost,
+                "cost_source": final_src,
+            }
+            conn.execute("UPDATE ai_image_jobs SET request_meta_json=? WHERE id=?",
+                         (json.dumps(meta, ensure_ascii=False), job_id))
         conn.execute(
             """
             UPDATE ai_image_jobs
@@ -4804,6 +4879,8 @@ def record_llm_usage(
             db_overrides=llm_overrides,
         )
         final_src = cost_source or resolved_src
+        if final_src == "upstream" and resolved_src != "upstream":
+            final_src = resolved_src
         conn.execute(
             """
             INSERT INTO llm_usage_logs (
@@ -4976,6 +5053,8 @@ def load_admin_cost_center(
                 upstream_cost=None,
                 db_overrides=img_overrides,
             )
+        if safe_cost_mode == "actual" and cost_src != "upstream":
+            continue
         in_tok = int(r["input_tokens"] or 0)
         out_tok = int(r["output_tokens"] or 0)
         tot_tok = int(r["total_tokens"] or (in_tok + out_tok))
@@ -5015,6 +5094,8 @@ def load_admin_cost_center(
         )
         if r["cost"] is not None and r["cost_source"]:
             cost_src = str(r["cost_source"])
+        if safe_cost_mode == "actual" and cost_src != "upstream":
+            continue
         events.append({
             "category": "llm",
             "user_id": uid,
@@ -5339,7 +5420,7 @@ def save_admin_model_pricing(
     sync_history: bool = True,
 ) -> dict:
     """Register or update a model's price and optionally sync historical non-upstream records in DB."""
-    from .cost_pricing import estimate_image_cost, estimate_llm_cost, normalize_model_key
+    from .cost_pricing import estimate_image_cost, estimate_llm_cost, normalize_model_key, valid_cost
 
     cat = "llm" if str(category).strip().lower() == "llm" else "image"
     clean_key = normalize_model_key(model_key)
@@ -5347,6 +5428,10 @@ def save_admin_model_pricing(
         raise ValueError("模型名称不能为空")
 
     now = time.time()
+    for value in (unit_price, price_1k, price_1_5k, price_2k, price_4k,
+                  input_per_1m, output_per_1m, resolution_2k_mult, resolution_4k_mult):
+        if value is not None and valid_cost(value) is None:
+            raise ValueError("价格和倍率必须是有限的非负数")
     m2k = max(0.0, float(resolution_2k_mult if resolution_2k_mult is not None else 1.5))
     m4k = max(0.0, float(resolution_4k_mult if resolution_4k_mult is not None else 2.0))
     clean_note = str(note or "").strip()

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 from pathlib import Path
@@ -26,6 +27,11 @@ DEFAULT_IMAGE_PRICING: dict[str, dict[str, Any]] = {
 
 # Default LLM / VLM pricing (USD per 1M tokens).
 DEFAULT_LLM_PRICING: dict[str, dict[str, float]] = {
+    # APIMart Gold reference rates, checked 2026-12-02; not settled bills.
+    "gpt-6-luna": {"input_per_1m": 0.08, "output_per_1m": 0.4},
+    "gpt-6.1-sol": {"input_per_1m": 1.6, "output_per_1m": 8.0},
+    "gemini-3-flash-preview-nothinking": {"input_per_1m": 0.4, "output_per_1m": 2.4},
+    "gemini-3-flash-preview-thinking": {"input_per_1m": 0.4, "output_per_1m": 2.4},
     "gpt-5": {"input_per_1m": 1.25, "output_per_1m": 10.0},
     "gpt-5-mini": {"input_per_1m": 0.25, "output_per_1m": 2.0},
     "gpt-4.1": {"input_per_1m": 2.0, "output_per_1m": 8.0},
@@ -92,7 +98,7 @@ def get_usd_to_cny_rate() -> float:
     raw = os.getenv("COST_CENTER_USD_TO_CNY", "7.2").strip()
     try:
         val = float(raw)
-        return val if val > 0 else 7.2
+        return val if math.isfinite(val) and val > 0 else 7.2
     except Exception:
         return 7.2
 
@@ -205,7 +211,37 @@ def estimate_image_cost(
 def is_credit_based_provider(provider: str | None = None, model: str | None = None) -> bool:
     p = str(provider or "").strip().lower()
     m = normalize_model_key(model)
-    return p == "kie" or m.startswith("kie-")
+    return p in {"bfl", "blf", "kie"} or (not p and m.startswith("kie-"))
+
+
+def valid_cost(value: Any) -> float | None:
+    """Money must be finite and nonnegative; booleans are not prices."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) and number >= 0 else None
+
+
+def upstream_image_cost_unit(provider: str | None, model: str | None = None) -> str:
+    if is_credit_based_provider(provider, model):
+        return "credits"
+    # Absent providers are legacy APIMart records. A newly added provider must
+    # declare its units rather than silently having arbitrary credits read as USD.
+    known_usd = {"", "apimart", "apimart-ext", "apimart-26-ext", "sub2api", "tuzi", "adobe2api", "zenmux"}
+    return "USD" if str(provider or "").strip().lower() in known_usd else "unknown"
+
+
+def get_image_credit_to_usd_rate(provider: str | None, model: str | None = None) -> float | None:
+    if str(provider or "").strip().lower() in {"bfl", "blf"}:
+        # BFL: one credit is $0.01. Retain this installation's existing
+        # outpainting-only 20% adjustment; never apply it to VTO or APIMart.
+        return 0.008 if normalize_model_key(model) == "flux-tools/outpainting-v1" else 0.01
+    if str(provider or "").strip().lower() == "kie" or (not provider and normalize_model_key(model).startswith("kie-")):
+        return get_kie_credit_to_usd_rate()
+    return None
 
 
 def get_kie_credit_to_usd_rate() -> float | None:
@@ -214,7 +250,7 @@ def get_kie_credit_to_usd_rate() -> float | None:
         return None
     try:
         val = float(raw)
-        return val if val > 0 else None
+        return val if math.isfinite(val) and val > 0 else None
     except Exception:
         return None
 
@@ -227,20 +263,21 @@ def resolve_image_cost(
     upstream_cost: Any = None,
     db_overrides: dict[str, dict[str, Any]] | None = None,
     upstream_is_usd: bool = False,
+    upstream_cost_unit: str | None = None,
 ) -> tuple[float, str]:
     """Use upstream cost when available in USD (or reliably converted); otherwise estimate from pricing table."""
-    if upstream_cost is not None:
-        try:
-            val = float(upstream_cost)
-            if val >= 0:
-                if upstream_is_usd or not is_credit_based_provider(provider, model):
-                    return round(val, 6), "upstream"
-                rate = get_kie_credit_to_usd_rate()
-                if rate is not None:
-                    return round(val * rate, 6), "upstream"
-                # KIE creditsConsumed is credits, not USD; fall back to estimated/manual pricing
-        except (TypeError, ValueError):
-            pass
+    if _is_free_local_model(model, provider):
+        return 0.0, "free"
+    val = valid_cost(upstream_cost)
+    unit = str(upstream_cost_unit or upstream_image_cost_unit(provider, model)).strip().lower()
+    if val is not None:
+        if upstream_is_usd or unit == "usd":
+            return round(val, 6), "upstream"
+        if unit == "credits":
+            rate = get_image_credit_to_usd_rate(provider, model)
+            if rate is not None and valid_cost(val * rate) is not None:
+                return round(val * rate, 6), "upstream"
+        # Unknown units or credits without a configured rate are estimates.
     return estimate_image_cost(
         model, provider=provider, resolution=resolution, size=size, db_overrides=db_overrides
     )
@@ -292,13 +329,9 @@ def resolve_llm_cost(
     upstream_cost: Any = None,
     db_overrides: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[float, str]:
-    if upstream_cost is not None:
-        try:
-            val = float(upstream_cost)
-            if val >= 0:
-                return round(val, 6), "upstream"
-        except (TypeError, ValueError):
-            pass
+    val = valid_cost(upstream_cost)
+    if val is not None:
+        return round(val, 6), "upstream"
     return estimate_llm_cost(
         model, input_tokens=input_tokens, output_tokens=output_tokens, db_overrides=db_overrides
     )

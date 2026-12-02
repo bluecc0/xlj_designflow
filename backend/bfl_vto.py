@@ -194,5 +194,6 @@ async def generate_vto_async(
         "provider": PROVIDER_BFL,
         "task_id": task_id,
         "cost": submitted.get("cost"),
+        "cost_unit": "credits",
         "actual_time": round(time.monotonic() - started, 1),
     }

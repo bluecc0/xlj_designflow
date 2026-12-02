@@ -4919,6 +4919,7 @@ async def _execute_ai_image_background(
             update_ai_image_job_cost(
                 job_id,
                 cost=result.get("cost"),
+                upstream_cost_unit=result.get("cost_unit"),
                 usage=usage if isinstance(usage, dict) else None,
                 model=model,
                 provider=actual_provider,
@@ -4941,6 +4942,7 @@ async def _execute_ai_image_background(
                     "job_id": job_id, "model": model, "size": size, "result": "done",
                     "variant": variant, "quality": quality,
                     "image_url": result.get("url", ""), "cost": result.get("cost"), "usage": usage,
+                    "cost_unit": result.get("cost_unit"),
                     "provider": actual_provider, "provider_switched": provider_switched,
                     "upstream_task_id": upstream_task_id,
                 }, ensure_ascii=False),

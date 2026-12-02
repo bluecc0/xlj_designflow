@@ -824,15 +824,14 @@ def _extract_progress(payload: Any) -> int | None:
 
 def _extract_task_cost(payload: Any) -> float | None:
     """从任务状态响应中提取费用（APIMart data.cost）"""
+    from .cost_pricing import valid_cost
     if isinstance(payload, dict):
-        cost = payload.get("cost")
-        if isinstance(cost, (int, float)):
-            return float(cost)
+        cost = valid_cost(payload.get("cost"))
+        if cost is not None:
+            return cost
         data = payload.get("data")
         if isinstance(data, dict):
-            cost = data.get("cost")
-            if isinstance(cost, (int, float)):
-                return float(cost)
+            return valid_cost(data.get("cost"))
     return None
 
 
@@ -844,6 +843,9 @@ def _extract_task_detail(payload: Any) -> dict:
         if isinstance(data, dict):
             for key in ("status", "progress", "cost", "estimated_time", "actual_time"):
                 val = data.get(key)
+                if key == "cost":
+                    from .cost_pricing import valid_cost
+                    val = valid_cost(val)
                 if val is not None:
                     detail[key] = val
     return detail
@@ -2394,7 +2396,7 @@ async def _wait_for_kie_task(
             url = _kie_result_url(data)
             if not url:
                 raise RuntimeError(f"Kie 任务已完成，但未返回图片地址（task_id={task_id}）")
-            return url, {"status": state, "cost": data.get("creditsConsumed"), "actual_time": data.get("costTime")}
+            return url, {"status": state, "cost": data.get("creditsConsumed"), "cost_unit": "credits", "actual_time": data.get("costTime")}
         if state == "fail":
             detail = data.get("failMsg") or data.get("failCode") or "未知错误"
             raise UpstreamTaskFailed(f"生图任务失败（task_id={task_id}）: {detail}")
@@ -2479,6 +2481,7 @@ async def generate_kie_async(
         "reference": bool(image_input),
         "task_id": task_id,
         "cost": detail.get("cost"),
+        "cost_unit": "credits",
         "actual_time": detail.get("actual_time"),
     }
 
