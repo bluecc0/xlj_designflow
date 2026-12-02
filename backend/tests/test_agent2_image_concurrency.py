@@ -1,4 +1,4 @@
-"""Tests for unlimited per-turn image generation, per-model concurrency=4 queueing, and >6 reminder prompt."""
+"""Tests for unlimited per-turn image generation, shared per-model concurrency=4 queueing, and >6 reminder prompt."""
 from __future__ import annotations
 
 import asyncio
@@ -6,7 +6,43 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+from backend import ai_job_recovery
 from backend.agent2 import prompts, store, tools
+
+
+def _make_job_record(kwargs: dict) -> dict:
+    return {
+        "id": kwargs["job_id"],
+        "user_id": kwargs["user_id"],
+        "status": kwargs["status"],
+        "model": kwargs["model"],
+        "prompt": kwargs["prompt"],
+        "size": kwargs["size"],
+        "provider": kwargs.get("provider") or "auto",
+        "resolution": kwargs.get("resolution") or "",
+        "original_prompt": kwargs.get("original_prompt") or kwargs["prompt"],
+        "resolved_prompt": kwargs.get("resolved_prompt") or kwargs["prompt"],
+        "prompt_trace": "",
+        "has_reference": kwargs.get("has_reference", False),
+        "reference_count": kwargs.get("reference_count", 0),
+        "request_meta": kwargs["request_meta"],
+        "created_at": kwargs["created_at"],
+        "progress": 0,
+        "task_id": "",
+        "image_url": "",
+    }
+
+
+def _make_ctx() -> SimpleNamespace:
+    return SimpleNamespace(
+        user={"id": "u1", "username": "tester"},
+        session_id="s1",
+        turn_id="t1",
+        call_id="c1",
+        state={},
+        emit=AsyncMock(),
+        publish=None,
+    )
 
 
 class Agent2ImageConcurrencyTests(unittest.IsolatedAsyncioTestCase):
@@ -42,15 +78,16 @@ class Agent2ImageConcurrencyTests(unittest.IsolatedAsyncioTestCase):
         real_sleep = asyncio.sleep
 
         async def fake_sleep(delay: float):
-            if delay == tools.MODEL_QUEUE_DELAY_SECONDS:
+            if delay == ai_job_recovery.MODEL_QUEUE_DELAY_SECONDS:
                 sleep_calls.append(delay)
             await real_sleep(0)
 
         def fake_save_job(**kwargs):
-            jobs[kwargs["job_id"]] = {"id": kwargs["job_id"], "status": "processing", "progress": 0}
+            jobs[kwargs["job_id"]] = _make_job_record(kwargs)
 
-        async def fake_execute(_runner, job_id: str, **_kwargs):
+        async def fake_bg_worker(**kwargs):
             nonlocal active, peak
+            job_id = kwargs["job_id"]
             active += 1
             peak = max(peak, active)
             try:
@@ -60,27 +97,20 @@ class Agent2ImageConcurrencyTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 active -= 1
 
-        ctx = SimpleNamespace(
-            user={"id": "u1", "username": "tester"},
-            session_id="s1",
-            turn_id="t1",
-            call_id="c1",
-            state={},
-            emit=AsyncMock(),
-            publish=None,
-        )
-        fake_main = SimpleNamespace(_execute_ai_image_background=object())
+        ctx = _make_ctx()
+        fake_main = SimpleNamespace(_execute_ai_image_background=fake_bg_worker)
 
         with patch.object(store, "list_events", return_value=[]), \
              patch.object(store, "turn_characters", return_value=[]), \
-             patch.object(tools, "MODEL_QUEUE_DELAY_SECONDS", 0.05), \
+             patch.object(ai_job_recovery, "MODEL_QUEUE_DELAY_SECONDS", 0.05), \
+             patch.object(ai_job_recovery, "load_ai_image_job", side_effect=lambda jid: jobs.get(jid)), \
+             patch.object(ai_job_recovery, "save_image_checkpoint", lambda *a, **kw: None), \
+             patch.object(ai_job_recovery.asyncio, "sleep", side_effect=fake_sleep), \
              patch.object(tools, "JOB_POLL_SECONDS", 0.01), \
              patch.object(tools, "_main", return_value=fake_main), \
              patch.object(tools, "save_ai_image_job", side_effect=fake_save_job), \
-             patch.object(tools, "load_ai_image_job", side_effect=lambda jid: jobs[jid]), \
-             patch.object(tools, "execute_image_job", side_effect=fake_execute), \
-             patch.object(tools, "create_job_artifact", side_effect=lambda j: ({"id": f"art_{j['id']}", "url": "/u"}, {})), \
-             patch.object(tools.asyncio, "sleep", side_effect=fake_sleep):
+             patch.object(tools, "load_ai_image_job", side_effect=lambda jid: jobs.get(jid)), \
+             patch.object(tools, "create_job_artifact", side_effect=lambda j: ({"id": f"art_{j['id']}", "url": "/u"}, {})):
             results = await asyncio.gather(*[
                 tools._generate_one(
                     ctx, i, {"prompt": f"p{i}", "label": f"L{i}"},
@@ -104,11 +134,12 @@ class Agent2ImageConcurrencyTests(unittest.IsolatedAsyncioTestCase):
         real_sleep = asyncio.sleep
 
         def fake_save_job(**kwargs):
-            jobs[kwargs["job_id"]] = {"id": kwargs["job_id"], "status": "processing", "model": kwargs["model"]}
+            jobs[kwargs["job_id"]] = _make_job_record(kwargs)
 
-        async def fake_execute(_runner, job_id: str, **_kwargs):
+        async def fake_bg_worker(**kwargs):
             nonlocal total_active, total_peak
-            model = jobs[job_id]["model"]
+            job_id = kwargs["job_id"]
+            model = kwargs["model"]
             per_model_active[model] = per_model_active.get(model, 0) + 1
             per_model_peak[model] = max(per_model_peak.get(model, 0), per_model_active[model])
             total_active += 1
@@ -121,25 +152,18 @@ class Agent2ImageConcurrencyTests(unittest.IsolatedAsyncioTestCase):
                 per_model_active[model] -= 1
                 total_active -= 1
 
-        ctx = SimpleNamespace(
-            user={"id": "u1", "username": "tester"},
-            session_id="s1",
-            turn_id="t1",
-            call_id="c1",
-            state={},
-            emit=AsyncMock(),
-            publish=None,
-        )
-        fake_main = SimpleNamespace(_execute_ai_image_background=object())
+        ctx = _make_ctx()
+        fake_main = SimpleNamespace(_execute_ai_image_background=fake_bg_worker)
 
         with patch.object(store, "list_events", return_value=[]), \
              patch.object(store, "turn_characters", return_value=[]), \
-             patch.object(tools, "MODEL_QUEUE_DELAY_SECONDS", 0.0), \
+             patch.object(ai_job_recovery, "MODEL_QUEUE_DELAY_SECONDS", 0.0), \
+             patch.object(ai_job_recovery, "load_ai_image_job", side_effect=lambda jid: jobs.get(jid)), \
+             patch.object(ai_job_recovery, "save_image_checkpoint", lambda *a, **kw: None), \
              patch.object(tools, "JOB_POLL_SECONDS", 0.01), \
              patch.object(tools, "_main", return_value=fake_main), \
              patch.object(tools, "save_ai_image_job", side_effect=fake_save_job), \
-             patch.object(tools, "load_ai_image_job", side_effect=lambda jid: jobs[jid]), \
-             patch.object(tools, "execute_image_job", side_effect=fake_execute), \
+             patch.object(tools, "load_ai_image_job", side_effect=lambda jid: jobs.get(jid)), \
              patch.object(tools, "create_job_artifact", side_effect=lambda j: ({"id": f"art_{j['id']}", "url": "/u"}, {})):
             models = ["gpt-image-2.6"] * 4 + ["nano-banana-pro"] * 4
             results = await asyncio.gather(*[
@@ -156,22 +180,21 @@ class Agent2ImageConcurrencyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(per_model_peak["nano-banana-pro"], 4)
         self.assertGreater(total_peak, 4)
 
-    async def test_queued_jobs_are_persisted_before_waiting_for_slot(self) -> None:
+    async def test_queued_jobs_persisted_and_recovery_scan_cannot_bypass_concurrency_limit(self) -> None:
         active = 0
         peak = 0
+        run_counts: dict[str, int] = {}
         jobs: dict[str, dict] = {}
         four_started = asyncio.Event()
         release = asyncio.Event()
 
         def fake_save_job(**kwargs):
-            jobs[kwargs["job_id"]] = {
-                "id": kwargs["job_id"],
-                "status": kwargs["status"],
-                "request_meta": kwargs["request_meta"],
-            }
+            jobs[kwargs["job_id"]] = _make_job_record(kwargs)
 
-        async def fake_execute(_runner, job_id: str, **_kwargs):
+        async def fake_bg_worker(**kwargs):
             nonlocal active, peak
+            job_id = kwargs["job_id"]
+            run_counts[job_id] = run_counts.get(job_id, 0) + 1
             active += 1
             peak = max(peak, active)
             if active == 4:
@@ -183,25 +206,18 @@ class Agent2ImageConcurrencyTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 active -= 1
 
-        ctx = SimpleNamespace(
-            user={"id": "u1", "username": "tester"},
-            session_id="s1",
-            turn_id="t1",
-            call_id="c1",
-            state={},
-            emit=AsyncMock(),
-            publish=None,
-        )
-        fake_main = SimpleNamespace(_execute_ai_image_background=object())
+        ctx = _make_ctx()
+        fake_main = SimpleNamespace(_execute_ai_image_background=fake_bg_worker)
 
         with patch.object(store, "list_events", return_value=[]), \
              patch.object(store, "turn_characters", return_value=[]), \
-             patch.object(tools, "MODEL_QUEUE_DELAY_SECONDS", 0.0), \
+             patch.object(ai_job_recovery, "MODEL_QUEUE_DELAY_SECONDS", 0.0), \
+             patch.object(ai_job_recovery, "load_ai_image_job", side_effect=lambda jid: jobs.get(jid)), \
+             patch.object(ai_job_recovery, "save_image_checkpoint", lambda *a, **kw: None), \
              patch.object(tools, "JOB_POLL_SECONDS", 0.01), \
              patch.object(tools, "_main", return_value=fake_main), \
              patch.object(tools, "save_ai_image_job", side_effect=fake_save_job), \
-             patch.object(tools, "load_ai_image_job", side_effect=lambda jid: jobs[jid]), \
-             patch.object(tools, "execute_image_job", side_effect=fake_execute), \
+             patch.object(tools, "load_ai_image_job", side_effect=lambda jid: jobs.get(jid)), \
              patch.object(tools, "create_job_artifact", side_effect=lambda j: ({"id": f"art_{j['id']}", "url": "/u"}, {})):
             tasks = [
                 asyncio.create_task(tools._generate_one(
@@ -212,16 +228,61 @@ class Agent2ImageConcurrencyTests(unittest.IsolatedAsyncioTestCase):
                 for i in range(6)
             ]
             await asyncio.wait_for(four_started.wait(), timeout=2.0)
-            # 前 4 张运行中、后 2 张排队等待空位时，6 条任务必须都已经落库，以便服务重启后恢复
+            # 1) 前 4 张运行、后 2 张排队时，6 条任务均已落库
             self.assertEqual(len(jobs), 6)
             self.assertTrue(all(j["status"] == "processing" for j in jobs.values()))
-            self.assertTrue(all(j["request_meta"]["recovery"]["phase"] == "queued" for j in jobs.values()))
+            # 2) 模拟 15 秒恢复扫描同时尝试恢复全部 6 条 processing 任务，不能绕过 4 并发或重复执行
+            await asyncio.gather(*[
+                ai_job_recovery.execute_image_job(fake_bg_worker, jid)
+                for jid in list(jobs.keys())
+            ])
+            self.assertEqual(active, 4)
+            self.assertEqual(peak, 4)
             release.set()
             results = await asyncio.gather(*tasks)
 
         self.assertEqual(len(results), 6)
         self.assertTrue(all(r.get("id") for r in results))
         self.assertEqual(peak, 4)
+        self.assertEqual(len(run_counts), 6)
+        self.assertTrue(all(c == 1 for c in run_counts.values()))
+
+    async def test_pure_recovery_scan_after_restart_also_respects_4_concurrency_limit(self) -> None:
+        active = 0
+        peak = 0
+        real_sleep = asyncio.sleep
+        jobs = {
+            f"rec_{i}": _make_job_record({
+                "job_id": f"rec_{i}", "user_id": "u1", "status": "processing",
+                "model": "gpt-image-2.6", "prompt": f"p{i}", "size": "1:1",
+                "request_meta": {"source": "agent2", "recovery": {"version": 1, "phase": "queued"}},
+                "created_at": 1.0,
+            })
+            for i in range(6)
+        }
+
+        async def fake_bg_worker(**kwargs):
+            nonlocal active, peak
+            job_id = kwargs["job_id"]
+            active += 1
+            peak = max(peak, active)
+            try:
+                await real_sleep(0.03)
+                jobs[job_id]["status"] = "done"
+                jobs[job_id]["image_url"] = f"/ai-images/{job_id}.png"
+            finally:
+                active -= 1
+
+        with patch.object(ai_job_recovery, "MODEL_QUEUE_DELAY_SECONDS", 0.0), \
+             patch.object(ai_job_recovery, "load_ai_image_job", side_effect=lambda jid: jobs.get(jid)), \
+             patch.object(ai_job_recovery, "save_image_checkpoint", lambda *a, **kw: None):
+            await asyncio.gather(*[
+                ai_job_recovery.execute_image_job(fake_bg_worker, jid)
+                for jid in jobs
+            ])
+
+        self.assertEqual(peak, 4)
+        self.assertTrue(all(j["status"] == "done" for j in jobs.values()))
 
     async def test_foreground_timeout_does_not_release_model_concurrency_slot(self) -> None:
         active = 0
@@ -230,10 +291,11 @@ class Agent2ImageConcurrencyTests(unittest.IsolatedAsyncioTestCase):
         real_sleep = asyncio.sleep
 
         def fake_save_job(**kwargs):
-            jobs[kwargs["job_id"]] = {"id": kwargs["job_id"], "status": "processing"}
+            jobs[kwargs["job_id"]] = _make_job_record(kwargs)
 
-        async def fake_execute(_runner, job_id: str, **_kwargs):
+        async def fake_bg_worker(**kwargs):
             nonlocal active, peak
+            job_id = kwargs["job_id"]
             active += 1
             peak = max(peak, active)
             try:
@@ -243,26 +305,19 @@ class Agent2ImageConcurrencyTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 active -= 1
 
-        ctx = SimpleNamespace(
-            user={"id": "u1", "username": "tester"},
-            session_id="s1",
-            turn_id="t1",
-            call_id="c1",
-            state={},
-            emit=AsyncMock(),
-            publish=None,
-        )
-        fake_main = SimpleNamespace(_execute_ai_image_background=object())
+        ctx = _make_ctx()
+        fake_main = SimpleNamespace(_execute_ai_image_background=fake_bg_worker)
 
         with patch.object(store, "list_events", return_value=[]), \
              patch.object(store, "turn_characters", return_value=[]), \
-             patch.object(tools, "MODEL_QUEUE_DELAY_SECONDS", 0.0), \
+             patch.object(ai_job_recovery, "MODEL_QUEUE_DELAY_SECONDS", 0.0), \
+             patch.object(ai_job_recovery, "load_ai_image_job", side_effect=lambda jid: jobs.get(jid)), \
+             patch.object(ai_job_recovery, "save_image_checkpoint", lambda *a, **kw: None), \
              patch.object(tools, "JOB_POLL_SECONDS", 0.01), \
              patch.object(tools, "JOB_MAX_WAIT_SECONDS", 0.015), \
              patch.object(tools, "_main", return_value=fake_main), \
              patch.object(tools, "save_ai_image_job", side_effect=fake_save_job), \
-             patch.object(tools, "load_ai_image_job", side_effect=lambda jid: jobs[jid]), \
-             patch.object(tools, "execute_image_job", side_effect=fake_execute), \
+             patch.object(tools, "load_ai_image_job", side_effect=lambda jid: jobs.get(jid)), \
              patch.object(tools, "create_job_artifact", side_effect=lambda j: ({"id": f"art_{j['id']}", "url": "/u"}, {})):
             results = await asyncio.gather(*[
                 tools._generate_one(
@@ -272,7 +327,6 @@ class Agent2ImageConcurrencyTests(unittest.IsolatedAsyncioTestCase):
                 )
                 for i in range(6)
             ])
-            # 前台已经因超时返回，但后台 worker 仍在运行；等全部后台任务结束
             self.assertTrue(any("生成超时" in (r.get("error") or "") for r in results))
             pending_workers = list(tools._BACKGROUND_WORKERS)
             if pending_workers:

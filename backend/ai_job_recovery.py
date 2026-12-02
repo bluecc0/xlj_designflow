@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+import weakref
 
 import httpx
 
@@ -19,6 +20,24 @@ from .task_checkpoint import (
 logger = logging.getLogger(__name__)
 UNKNOWN_MESSAGE = "提交后受理状态暂无法确认，请先核对任务记录，避免重复生成和扣费"
 RECOVERY_MESSAGE = "服务已恢复，正在继续原任务…"
+MAX_CONCURRENT_PER_MODEL = 4
+MODEL_QUEUE_DELAY_SECONDS = 1.0
+
+_MODEL_SEMAPHORES: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, asyncio.Semaphore]] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _model_semaphore(model: str) -> asyncio.Semaphore:
+    """每个模型独立限制最大并发数；新任务和恢复扫描共用同一套并发槽位。"""
+    loop = asyncio.get_running_loop()
+    per_model = _MODEL_SEMAPHORES.setdefault(loop, {})
+    key = str(model or "default").strip().lower()
+    sem = per_model.get(key)
+    if sem is None:
+        sem = asyncio.Semaphore(MAX_CONCURRENT_PER_MODEL)
+        per_model[key] = sem
+    return sem
 
 
 async def execute_image_job(worker, job_id: str, *, initial: dict | None = None) -> None:
@@ -134,8 +153,13 @@ async def execute_image_job(worker, job_id: str, *, initial: dict | None = None)
             if is_resume:
                 recovery.update(resuming=True, message=RECOVERY_MESSAGE)
                 persist()
-            with checkpoint_handler(on_checkpoint):
-                await worker(**kwargs)
+            sem = _model_semaphore(job.get("model") or "")
+            queued = sem.locked()
+            async with sem:
+                if queued and MODEL_QUEUE_DELAY_SECONDS > 0:
+                    await asyncio.sleep(MODEL_QUEUE_DELAY_SECONDS)
+                with checkpoint_handler(on_checkpoint):
+                    await worker(**kwargs)
         except asyncio.CancelledError:
             # Preserve the exact phase. A POST in flight is deliberately not re-queued.
             recovery.update(resuming=True, message="服务重启中，正在等待恢复任务…")

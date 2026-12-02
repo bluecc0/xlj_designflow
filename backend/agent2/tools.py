@@ -13,7 +13,6 @@ import logging
 import re
 import time
 import uuid
-import weakref
 from pathlib import Path, PurePosixPath
 from typing import Sequence
 from urllib.parse import quote
@@ -78,17 +77,12 @@ def resolve_default_image_model(user_id: str) -> str | None:
 RESOLUTIONS = ["1K", "1.5K", "2K", "4K"]
 ASPECT_RATIOS = ["auto", "1:1", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9", "2:3", "3:2", "2:1", "1:2", "21:9"]
 MAX_IMAGES_PER_CALL = 6
-MAX_CONCURRENT_PER_MODEL = 4
-MODEL_QUEUE_DELAY_SECONDS = 1.0
 MAX_REFERENCES_PER_IMAGE = 9
 JOB_POLL_SECONDS = 1.5
 JOB_MAX_WAIT_SECONDS = 15 * 60
 
 logger = logging.getLogger(__name__)
 
-_MODEL_SEMAPHORES: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, asyncio.Semaphore]] = (
-    weakref.WeakKeyDictionary()
-)
 _BACKGROUND_WORKERS: set[asyncio.Task] = set()
 
 
@@ -104,18 +98,6 @@ def _track_background_worker(task: asyncio.Task) -> None:
                 logger.exception("[agent2] background image worker failed", exc_info=exc)
 
     task.add_done_callback(_done)
-
-
-def _model_semaphore(model: str) -> asyncio.Semaphore:
-    """每个模型独立限制最大并发数；超出部分等待空位并轻微延迟后再发起。"""
-    loop = asyncio.get_running_loop()
-    per_model = _MODEL_SEMAPHORES.setdefault(loop, {})
-    key = str(model or DEFAULT_IMAGE_MODEL).strip().lower()
-    sem = per_model.get(key)
-    if sem is None:
-        sem = asyncio.Semaphore(MAX_CONCURRENT_PER_MODEL)
-        per_model[key] = sem
-    return sem
 
 
 def _main():
@@ -282,25 +264,15 @@ async def _generate_one(ctx: ToolContext, index: int, item: dict, *, model: str,
     # 和普通生图一致：2.6 文生图且提示词要动图时出 GIF
     if model in GPT_IMAGE_26_MODELS and not refs and wants_gif_output(prompt):
         meta["output_format"] = "gif"
-    # 先落库再排队，确保服务在等待并发名额期间重启时，排队中的任务也能被恢复扫描找回
+    # 先落库再交给 execute_image_job（内部统一做同模型 4 并发控制与排队延迟，新任务与恢复扫描共用）
     if refs:
         save_user_refs(uid, job_id, refs)
     save_ai_image_job(job_id=job_id, user_id=uid, status="processing", model=model, prompt=prompt, size=size,
                       provider="auto", resolution=resolution, original_prompt=written_prompt, resolved_prompt=prompt,
                       has_reference=bool(refs), reference_count=len(refs), request_meta=meta, created_at=time.time())
-    sem = _model_semaphore(model)
-
-    async def _run_with_model_slot():
-        # 名额绑定到后台执行任务的完整生命周期，避免前台超时返回时提前释放导致实际并发超限
-        queued = sem.locked()
-        async with sem:
-            if queued and MODEL_QUEUE_DELAY_SECONDS > 0:
-                await asyncio.sleep(MODEL_QUEUE_DELAY_SECONDS)
-            return await execute_image_job(
-                _main()._execute_ai_image_background, job_id,
-                initial={"refs": refs, "username": str(ctx.user.get("username") or "")})
-
-    worker = asyncio.create_task(_run_with_model_slot())
+    worker = asyncio.create_task(execute_image_job(
+        _main()._execute_ai_image_background, job_id,
+        initial={"refs": refs, "username": str(ctx.user.get("username") or "")}))
     _track_background_worker(worker)
     last_progress, waited = -1, 0.0
     try:
