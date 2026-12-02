@@ -17021,7 +17021,7 @@ function AdminPage({
       value: "estimated"
     }, "\u9884\u4F30\u8D39\u7528"), /*#__PURE__*/React.createElement("option", {
       value: "actual"
-    }, "\u4E0A\u6E38\u56DE\u62A5\u8D39\u7528")), /*#__PURE__*/React.createElement("select", {
+    }, "\u5B9E\u9645\u8D39\u7528")), /*#__PURE__*/React.createElement("select", {
       className: "df-admin-control",
       value: costFilters.currency,
       onChange: function (e) {
@@ -17072,7 +17072,7 @@ function AdminPage({
       className: "df-admin-cardtitle"
     }, "\u6A21\u578B\u4EF7\u683C\u767B\u8BB0\u4E0E\u6570\u636E\u5E93\u540C\u6B65"), /*#__PURE__*/React.createElement("div", {
       className: "df-admin-cardmeta"
-    }, "\u4E0A\u6E38\u672A\u56DE\u62A5\u8D39\u7528\u65F6\u6309\u6B64\u5904\u5355\u4EF7\u4F30\u7B97\uFF1B\u4FDD\u5B58\u540E\u540C\u6B65\u91CD\u7B97\u4F30\u7B97\u5386\u53F2\u8BB0\u5F55\uFF08USD\uFF09\uFF0C\u4EE5\u4F9B\u5E94\u5546\u8D26\u5355\u4E3A\u51C6"), pricingNotice ? /*#__PURE__*/React.createElement("span", {
+    }, "\u4E0A\u6E38\u672A\u8FD4\u56DE\u771F\u5B9E\u8D26\u5355\u65F6\u6309\u6B64\u5904\u5355\u4EF7\u8BA1\u7B97\uFF1B\u4FDD\u5B58\u540E\u540C\u6B65\u91CD\u7B97\u975E\u4E0A\u6E38\u76F4\u51FA\u5386\u53F2\u8BB0\u5F55\uFF08USD\uFF09"), pricingNotice ? /*#__PURE__*/React.createElement("span", {
       style: {
         marginLeft: 'auto',
         fontSize: 11,
@@ -17448,7 +17448,7 @@ function AdminPage({
       className: "df-admin-metricvalue"
     }, formatCostAmount(cs.total_cost)), /*#__PURE__*/React.createElement("div", {
       className: "df-admin-metricfoot"
-    }, "\u4E0A\u6E38\u56DE\u62A5 ", /*#__PURE__*/React.createElement("strong", null, cs.upstream_cost_count || 0), " \u7B14 \xB7 \u53C2\u8003\u4F30\u7B97 ", /*#__PURE__*/React.createElement("strong", null, cs.estimated_cost_count || 0), " \u7B14\uFF08\u4EE5\u4F9B\u5E94\u5546\u8D26\u5355\u4E3A\u51C6\uFF09")), /*#__PURE__*/React.createElement("div", {
+    }, "\u771F\u5B9E\u8D26\u5355 ", /*#__PURE__*/React.createElement("strong", null, cs.upstream_cost_count || 0), " \u7B14 \xB7 \u4F30\u7B97 ", /*#__PURE__*/React.createElement("strong", null, cs.estimated_cost_count || 0), " \u7B14")), /*#__PURE__*/React.createElement("div", {
       className: "df-admin-metric",
       style: {
         '--metric-color': '#188656'

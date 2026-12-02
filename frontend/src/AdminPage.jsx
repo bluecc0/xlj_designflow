@@ -1881,7 +1881,7 @@ function AdminPage({ user, onBack }) {
           </select>
           <select className="df-admin-control" value={costFilters.costMode} onChange={function(e) { setCostFilter('costMode', e.target.value); }}>
             <option value="estimated">预估费用</option>
-            <option value="actual">上游回报费用</option>
+            <option value="actual">实际费用</option>
           </select>
           <select className="df-admin-control" value={costFilters.currency} onChange={function(e) { setCostFilter('currency', e.target.value); }}>
             <option value="CNY">人民币 (CNY · 1:{costCenter.usd_to_cny || 7.2} 折算)</option>
@@ -1904,7 +1904,7 @@ function AdminPage({ user, onBack }) {
           <section className="df-admin-card" style={{ marginBottom: 10 }}>
             <div className="df-admin-cardhead">
               <div className="df-admin-cardtitle">模型价格登记与数据库同步</div>
-              <div className="df-admin-cardmeta">上游未回报费用时按此处单价估算；保存后同步重算估算历史记录（USD），以供应商账单为准</div>
+              <div className="df-admin-cardmeta">上游未返回真实账单时按此处单价计算；保存后同步重算非上游直出历史记录（USD）</div>
               {pricingNotice ? <span style={{ marginLeft: 'auto', fontSize: 11, color: '#157a4e', fontWeight: 600 }}>{pricingNotice}</span> : null}
             </div>
 
@@ -2044,7 +2044,7 @@ function AdminPage({ user, onBack }) {
             <div className="df-admin-metrichead"><span>总费用 ({costFilters.currency === 'CNY' ? 'CNY · 1:' + (costCenter.usd_to_cny || 7.2) + ' 折算' : 'USD'})</span><span className="df-admin-metricdot" /></div>
             <div className="df-admin-metricvalue">{formatCostAmount(cs.total_cost)}</div>
             <div className="df-admin-metricfoot">
-              上游回报 <strong>{cs.upstream_cost_count || 0}</strong> 笔 · 参考估算 <strong>{cs.estimated_cost_count || 0}</strong> 笔（以供应商账单为准）
+              真实账单 <strong>{cs.upstream_cost_count || 0}</strong> 笔 · 估算 <strong>{cs.estimated_cost_count || 0}</strong> 笔
             </div>
           </div>
           <div className="df-admin-metric" style={{ '--metric-color': '#188656' }}>
