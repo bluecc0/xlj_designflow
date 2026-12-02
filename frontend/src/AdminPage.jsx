@@ -158,6 +158,7 @@ const ADMIN_STATUS = {
   running: ['运行中', 'active'],
   done: ['已完成', 'success'],
   failed: ['失败', 'danger'],
+  cancelled: ['已取消', 'neutral'],
   active: ['进行中', 'active'],
 };
 
@@ -1624,7 +1625,7 @@ function AdminPage({ user, onBack }) {
             <option value="">全部业务</option><option value="ai_image">AI 生图</option><option value="agent_image">旧版 Agent 生图</option><option value="compose">模板合成</option><option value="special">特殊品</option><option value="ps_expand">Loom AI 扩图</option>
           </select>
           <select className="df-admin-control" value={taskFilters.status} onChange={function(e) { setTaskFilter('status', e.target.value); }}>
-            <option value="">全部状态</option><option value="active">进行中</option><option value="done">已完成</option><option value="failed">失败</option>
+            <option value="">全部状态</option><option value="active">进行中</option><option value="done">已完成</option><option value="failed">失败</option><option value="cancelled">已取消</option>
           </select>
           <select className="df-admin-control" value={taskFilters.userId} onChange={function(e) { setTaskFilter('userId', e.target.value); }}>
             <option value="">全部用户</option>{users.map(function(item) { return <option value={item.id} key={item.id}>{adminUserLabel(item)}</option>; })}

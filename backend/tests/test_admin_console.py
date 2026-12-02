@@ -1019,3 +1019,102 @@ class AdminPsExpandTasksTest(unittest.TestCase):
             self.assertEqual(task["result"]["worker_id"], "worker-ps-01")
             self.assertEqual(task["result"]["variant_warning"], "部分变体未生成")
             json.dumps(detail_resp)
+
+    def test_cancelled_ps_expand_preserves_cancelled_status(self) -> None:
+        job_store.upsert_ps_expand_stats_records(
+            [
+                {
+                    "task_id": "exp_biz_cancel",
+                    "status": "cancelled",
+                    "record_kind": "business",
+                    "client_id": "mac-designer:alice",
+                    "client_request_id": "req-cancel-1",
+                    "source_width": 1000,
+                    "source_height": 1000,
+                    "target_width": 1400,
+                    "target_height": 1000,
+                    "requested_variants": 3,
+                    "outputs_count": 0,
+                    "created_ts": self.now - 10,
+                    "finished_ts": self.now - 5,
+                    "updated_ts": self.now - 5,
+                }
+            ]
+        )
+
+        # 不应出现在 failed 筛选中
+        failed_tasks, failed_total = job_store.load_admin_tasks(task_type="ps_expand", status="failed")
+        self.assertEqual(failed_total, 1)
+        self.assertEqual([t["id"] for t in failed_tasks], ["exp_biz_fail"])
+
+        # 应保留为 cancelled，且可通过路由按 status=cancelled 查询
+        with patch.object(main, "_current_user", return_value={"id": "admin", "role": "admin"}):
+            cancelled_resp = main.admin_tasks(object(), task_type="ps_expand", status="cancelled")
+            self.assertEqual(cancelled_resp["total"], 1)
+            self.assertEqual(cancelled_resp["tasks"][0]["id"], "exp_biz_cancel")
+            self.assertEqual(cancelled_resp["tasks"][0]["status"], "cancelled")
+
+            detail_resp = main.admin_task_detail(object(), "ps_expand", "exp_biz_cancel")
+            self.assertEqual(detail_resp["task"]["status"], "cancelled")
+            self.assertEqual(detail_resp["task"]["raw_status"], "cancelled")
+
+    def test_many_unsynced_local_expand_tasks_do_not_hit_compound_select_limit(self) -> None:
+        with job_store._connect() as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS expand_tasks (
+                    task_id TEXT PRIMARY KEY,
+                    status TEXT NOT NULL,
+                    stage TEXT DEFAULT '',
+                    client_id TEXT DEFAULT '',
+                    client_request_id TEXT DEFAULT '',
+                    worker_id TEXT DEFAULT '',
+                    input_filename TEXT NOT NULL,
+                    spec_json TEXT NOT NULL,
+                    outputs_json TEXT DEFAULT '[]',
+                    requested_variants INTEGER DEFAULT 3,
+                    variants_complete INTEGER DEFAULT 1,
+                    variant_warning TEXT DEFAULT '',
+                    error_code TEXT,
+                    error_message TEXT,
+                    duration_ms INTEGER,
+                    created_at TEXT NOT NULL,
+                    started_at REAL,
+                    finished_at TEXT,
+                    updated_ts REAL NOT NULL
+                )
+                """
+            )
+            now_iso = datetime.now().astimezone().isoformat(timespec="seconds")
+            spec_json = '{"source_width": 800, "source_height": 800, "target_width": 1200, "target_height": 800}'
+            # 插入 550 条未同步本地业务记录（超过 SQLite 默认 500 项 compound SELECT 上限）
+            conn.executemany(
+                """
+                INSERT INTO expand_tasks (
+                    task_id, status, stage, client_id, client_request_id, worker_id,
+                    input_filename, spec_json, outputs_json, requested_variants,
+                    created_at, updated_ts
+                ) VALUES (?, ?, '', ?, ?, 'worker-ps-01', 'in.png', ?, '[]', 3, ?, ?)
+                """,
+                [
+                    (
+                        f"exp_bulk_{i:04d}",
+                        "cancelled" if i == 0 else "succeeded",
+                        "mac-designer:bulk",
+                        f"req-bulk-{i}",
+                        spec_json,
+                        now_iso,
+                        self.now + i * 0.001,
+                    )
+                    for i in range(550)
+                ],
+            )
+            conn.commit()
+
+        tasks, total = job_store.load_admin_tasks(task_type="ps_expand", limit=20)
+        self.assertEqual(total, 552)  # 2 synced + 550 unsynced
+        self.assertEqual(len(tasks), 20)
+
+        cancelled_tasks, cancelled_total = job_store.load_admin_tasks(task_type="ps_expand", status="cancelled")
+        self.assertEqual(cancelled_total, 1)
+        self.assertEqual(cancelled_tasks[0]["id"], "exp_bulk_0000")

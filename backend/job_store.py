@@ -3455,6 +3455,8 @@ def _map_ps_expand_admin_status(raw_status: str) -> str:
     st = str(raw_status or "").strip().lower()
     if st == "succeeded":
         return "done"
+    if st == "cancelled":
+        return "cancelled"
     if st in {"queued", "processing", "pending", "running"}:
         return st
     return "failed"
@@ -3495,7 +3497,7 @@ def _format_ps_expand_admin_summary(
 def _load_unsynced_local_ps_expand_admin_rows(
     conn: sqlite3.Connection,
     has_stats_table: bool,
-) -> list[tuple]:
+) -> list[dict]:
     """读取同库 expand_tasks 中尚未进入 ps_expand_stats_records 的真实业务任务（含进行中任务）。"""
     has_local_expand = bool(
         conn.execute(
@@ -3510,16 +3512,15 @@ def _load_unsynced_local_ps_expand_admin_rows(
             SELECT * FROM expand_tasks
             WHERE task_id NOT IN (SELECT task_id FROM ps_expand_stats_records)
             ORDER BY updated_ts DESC
-            LIMIT 500
             """
         ).fetchall()
     else:
         raw_rows = conn.execute(
-            "SELECT * FROM expand_tasks ORDER BY updated_ts DESC LIMIT 500"
+            "SELECT * FROM expand_tasks ORDER BY updated_ts DESC"
         ).fetchall()
 
     now = time.time()
-    result: list[tuple] = []
+    result: list[dict] = []
     for row in raw_rows:
         spec = _json_object(row["spec_json"])
         client_id = str(row["client_id"] or "").strip()
@@ -3552,25 +3553,17 @@ def _load_unsynced_local_ps_expand_admin_rows(
         )
         error = _format_ps_expand_admin_error(row["error_code"] or "", row["error_message"] or "")
         result.append(
-            (
-                "ps_expand",
-                str(row["task_id"]),
-                client_id or "ps-plugin",
-                mapped_status,
-                created_ts,
-                effective_updated,
-                error,
-                "Photoshop Generative Expand",
-                summary,
-                progress,
-                "",
-                "ps_expand",
-                0,
-                0,
-                "",
-                "",
-                "",
-            )
+            {
+                "id": str(row["task_id"]),
+                "user_id": client_id or "ps-plugin",
+                "status": mapped_status,
+                "created_at": created_ts,
+                "updated_at": effective_updated,
+                "error": error,
+                "model": "Photoshop Generative Expand",
+                "summary": summary,
+                "progress": progress,
+            }
         )
     return result
 
@@ -3662,6 +3655,7 @@ def load_admin_tasks(
                        COALESCE(NULLIF(client_id, ''), 'ps-plugin') AS user_id,
                        CASE
                            WHEN status = 'succeeded' THEN 'done'
+                           WHEN status = 'cancelled' THEN 'cancelled'
                            WHEN status IN ('queued', 'processing', 'pending', 'running') THEN status
                            ELSE 'failed'
                        END AS status,
@@ -3695,16 +3689,30 @@ def load_admin_tasks(
                 WHERE record_kind = 'business'
                 """
             )
-        for row_tuple in unsynced_local_expand:
+        if unsynced_local_expand:
             ps_expand_branches.append(
                 """
-                SELECT ? AS task_type, ? AS id, ? AS user_id, ? AS status, ? AS created_at,
-                       ? AS updated_at, ? AS error, ? AS model, ? AS summary,
-                       ? AS progress, ? AS image_url, ? AS provider,
-                       ? AS has_reference, ? AS reference_count, ? AS resolution, ? AS skill, ? AS source
+                SELECT 'ps_expand' AS task_type,
+                       json_extract(value, '$.id') AS id,
+                       json_extract(value, '$.user_id') AS user_id,
+                       json_extract(value, '$.status') AS status,
+                       CAST(json_extract(value, '$.created_at') AS REAL) AS created_at,
+                       CAST(json_extract(value, '$.updated_at') AS REAL) AS updated_at,
+                       json_extract(value, '$.error') AS error,
+                       json_extract(value, '$.model') AS model,
+                       json_extract(value, '$.summary') AS summary,
+                       CAST(json_extract(value, '$.progress') AS INTEGER) AS progress,
+                       '' AS image_url,
+                       'ps_expand' AS provider,
+                       0 AS has_reference,
+                       0 AS reference_count,
+                       '' AS resolution,
+                       '' AS skill,
+                       '' AS source
+                FROM json_each(?)
                 """
             )
-            cte_params.extend(row_tuple)
+            cte_params.append(json.dumps(unsynced_local_expand, ensure_ascii=False))
 
         ps_expand_sql = ("\n            UNION ALL\n" + "\n            UNION ALL\n".join(ps_expand_branches)) if ps_expand_branches else ""
 

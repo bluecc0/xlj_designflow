@@ -14629,6 +14629,7 @@ const ADMIN_STATUS = {
   running: ['运行中', 'active'],
   done: ['已完成', 'success'],
   failed: ['失败', 'danger'],
+  cancelled: ['已取消', 'neutral'],
   active: ['进行中', 'active']
 };
 const ADMIN_CSS = `
@@ -16555,7 +16556,9 @@ function AdminPage({
       value: "done"
     }, "\u5DF2\u5B8C\u6210"), /*#__PURE__*/React.createElement("option", {
       value: "failed"
-    }, "\u5931\u8D25")), /*#__PURE__*/React.createElement("select", {
+    }, "\u5931\u8D25"), /*#__PURE__*/React.createElement("option", {
+      value: "cancelled"
+    }, "\u5DF2\u53D6\u6D88")), /*#__PURE__*/React.createElement("select", {
       className: "df-admin-control",
       value: taskFilters.userId,
       onChange: function (e) {

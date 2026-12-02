@@ -7686,7 +7686,7 @@ def admin_tasks(
     user = _current_user(request)
     if not _is_admin(user):
         raise HTTPException(403, "需要管理员权限")
-    allowed_statuses = {"", "active", "pending", "queued", "processing", "running", "done", "failed"}
+    allowed_statuses = {"", "active", "pending", "queued", "processing", "running", "done", "failed", "cancelled"}
     allowed_types = {"", "compose", "special", "ai_image", "agent_image", "ps_expand"}
     allowed_references = {"", "yes", "no"}
     if status not in allowed_statuses:
