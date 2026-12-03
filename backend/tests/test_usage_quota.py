@@ -244,6 +244,59 @@ class UsageQuotaTest(unittest.TestCase):
                     model="nano-banana-pro", prompt="cat", resolution="1K", user_id="paused",
                 ))
 
+    def test_sub2api_failover_bills_paid_provider_and_stops_if_quota_exhausted_midflight(self):
+        from backend import ai_image
+
+        now = time.time()
+        with patch.dict(os.environ, {"COST_CENTER_USD_TO_CNY": "7.2"}), \
+             patch.object(settings, "cliproxy_base_url", "https://sub2.example"), \
+             patch.object(settings, "cliproxy_api_key", "sub-key"), \
+             patch.object(settings, "ai_image_base_url", "https://apimart.example"), \
+             patch.object(settings, "ai_image_api_key", "api-key"):
+            # Case 1: Under quota -> Sub2API fails -> fails over to APIMart -> job billed as paid
+            job_store.save_ai_image_job(
+                job_id="failover-job", user_id="alice", status="processing",
+                model="gpt-image-2.6", provider="sub2api", prompt="poster", size="1024x1024",
+                created_at=now,
+            )
+            # Initially on sub2api -> ¥0.00
+            self.assertEqual(usage_quota.get_user_daily_quota_status("alice", now=now)["used_cny"], 0.0)
+            # Fails over to apimart and finishes with $0.50 = ¥3.60
+            job_store.save_ai_image_job(
+                job_id="failover-job", user_id="alice", status="done",
+                model="gpt-image-2.6", provider="apimart", prompt="poster", size="1024x1024",
+                created_at=now,
+            )
+            job_store.update_ai_image_job_cost("failover-job", cost=0.50)
+            self.assertEqual(usage_quota.get_user_daily_quota_status("alice", now=now)["used_cny"], 3.6)
+
+            # Case 2: Under quota at start, Sub2API fails, and while failing user exhausts quota ->
+            # paid failover MUST NOT be invoked.
+            paid_called = {"count": 0}
+
+            async def fake_sub2api_fail(*args, **kwargs):
+                # Exhaust alice's remaining quota during the sub2api attempt
+                job_store.save_ai_image_job(
+                    job_id="other-paid-job", user_id="alice", status="done",
+                    model="gpt-image-2.6", provider="apimart", prompt="other", size="1024x1024",
+                    created_at=now,
+                )
+                job_store.update_ai_image_job_cost("other-paid-job", cost=2.0)  # +¥14.40 -> over ¥10.00
+                raise RuntimeError("sub2api temporary outage")
+
+            async def fake_paid_should_not_run(*args, **kwargs):
+                paid_called["count"] += 1
+                return {"url": "/output/x.png", "provider": "apimart"}
+
+            with patch.object(ai_image, "generate_sub2api_async", side_effect=fake_sub2api_fail), \
+                 patch.object(ai_image, "generate_image_async", side_effect=fake_paid_should_not_run), \
+                 patch.object(ai_image, "generate_image_with_reference_async", side_effect=fake_paid_should_not_run):
+                with self.assertRaises(usage_quota.QuotaExceededError):
+                    asyncio.run(ai_image.smart_generate_image_async(
+                        model="gpt-image-2.6", prompt="cat", resolution="1K", user_id="alice",
+                    ))
+            self.assertEqual(paid_called["count"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

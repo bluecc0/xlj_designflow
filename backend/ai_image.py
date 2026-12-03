@@ -3008,6 +3008,7 @@ async def smart_generate_image_async(
     accepted: dict[str, str] = {}
     last_provider = primary_provider
     attempt_count = 0
+    quota_blocked_paid = False
 
     def _make_on_accepted(provider_name: str):
         def _inner(upstream_id: str = "") -> None:
@@ -3030,6 +3031,15 @@ async def smart_generate_image_async(
                 "[smart-routing] Skip provider %s on round %d: already accepted upstream",
                 provider, round_no,
             )
+            continue
+
+        # 故障切换（如 Sub2API 失败切 APIMart）前再次复核额度，防止并发/耗时期间额度用尽仍误切付费线路
+        if provider != PROVIDER_SUB2API and is_user_quota_exceeded(user_id):
+            logger.warning(
+                "[smart-routing] Skip paid provider %s on round %d for user=%s: daily quota exceeded during failover",
+                provider, round_no, user_id,
+            )
+            quota_blocked_paid = True
             continue
 
         provider_on_accepted = _make_on_accepted(provider)
@@ -3192,6 +3202,8 @@ async def smart_generate_image_async(
             )
             continue
 
+    if quota_blocked_paid:
+        check_user_quota(user_id, action="AI 生图", allow_free_route=False, free_route_hint="免费 Sub2API 线路暂不可用，且今日付费额度已用尽")
     final = AllProvidersFailedError(public_generation_error())
     final.provider = last_provider  # type: ignore[attr-defined]
     final.task_id = next((task_id for task_id in reversed(tuple(accepted.values())) if task_id), "")  # type: ignore[attr-defined]

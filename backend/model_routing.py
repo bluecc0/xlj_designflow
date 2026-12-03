@@ -270,6 +270,13 @@ async def routed_chat_completion(
     for route in get_model_routes(purpose):
         if route.provider in down:
             continue
+        if route.provider != "sub2api":
+            uid = get_usage_user()
+            if uid:
+                from .usage_quota import is_user_quota_exceeded
+                if is_user_quota_exceeded(uid):
+                    errors.append(f"{route.provider}/{route.model}: 今日付费额度已达上限，已跳过付费兜底")
+                    continue
         try:
             async with httpx.AsyncClient(**_client_options(route, timeout)) as client:
                 response = await client.post(
@@ -332,6 +339,13 @@ async def routed_chat_stream(
     for route in get_model_routes(purpose):
         if route.provider in down:
             continue
+        if route.provider != "sub2api":
+            uid = get_usage_user()
+            if uid:
+                from .usage_quota import is_user_quota_exceeded
+                if is_user_quota_exceeded(uid):
+                    errors.append(f"{route.provider}/{route.model}: 今日付费额度已达上限，已跳过付费兜底")
+                    continue
         if emitted:
             yield {"_route_reset": True}
             emitted = False
