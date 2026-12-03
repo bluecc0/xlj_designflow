@@ -427,8 +427,10 @@ def _legacy_execution(user: dict, session_id: str, turn_id: str) -> dict:
             except ValueError:
                 logger.warning("[agent2] cannot restore removed skill for turn %s", turn_id)
         if payload.get("tool") == "use_skill_image":
-            state["skill_ref_attempted"] = True
-            state["skill_refs"].extend(image["id"] for image in result.get("images", []))
+            call_args = calls.get(payload.get("call_id")) or {}
+            if str(call_args.get("purpose") or "reference").strip().lower() != "inspect":
+                state["skill_ref_attempted"] = True
+                state["skill_refs"].extend(image["id"] for image in result.get("images", []))
         if payload.get("tool") != "generate_image":
             continue
         args = calls.get(payload.get("call_id")) or {}

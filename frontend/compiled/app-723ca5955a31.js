@@ -6118,9 +6118,10 @@ const groupAgentSteps = function (messages) {
   var out = [];
   messages.forEach(function (m) {
     var last = out[out.length - 1];
-    // 只作参考、不展示的素材库取图也是准备步骤
+    // 只作参考、不展示的素材库取图也是准备步骤；但已产出成品图/文件的卡片（例如 run_skill_script 拼版）不折叠，保证对话与灯箱可见
     var hiddenFetch = (m.tool === 'find_product_images' || m.tool === 'use_shared_images') && m.args && m.args.show === false;
-    if (m.type === 'agent2-tool' && (AGENT2_STEP_TOOLS[m.tool] || hiddenFetch)) {
+    var hasDeliverableMedia = Array.isArray(m.images) && m.images.length > 0 || Array.isArray(m.files) && m.files.length > 0 || m.result && (Array.isArray(m.result.images) && m.result.images.length > 0 || Array.isArray(m.result.files) && m.result.files.length > 0);
+    if (m.type === 'agent2-tool' && (hiddenFetch || AGENT2_STEP_TOOLS[m.tool] && !hasDeliverableMedia)) {
       if (last && last.type === 'agent2-steps') {
         last.steps.push(m);
         return;

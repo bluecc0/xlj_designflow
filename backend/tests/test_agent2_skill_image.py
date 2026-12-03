@@ -99,6 +99,123 @@ class UseSkillImageTest(unittest.TestCase):
             ok = asyncio.run(a2tools.generate_image(self.ctx, {"images": per_item}))
         self.assertEqual(len(ok["images"]), 2)
 
+    def test_inspect_purpose_does_not_force_generation_reference(self):
+        ref = asyncio.run(a2tools.use_skill_image(self.ctx, {
+            "name": "kids-lookbook", "paths": ["assets/0007.jpg"], "purpose": "inspect"}))
+        ref_id = ref["images"][0]["id"]
+        self.assertEqual(store.get_artifact(ref_id, "u1")["kind"], "skill_inspect")
+        self.assertFalse(self.ctx.state.get("skill_ref_attempted"))
+        self.assertEqual(self.ctx.state.get("skill_refs") or [], [])
+
+        async def fake_one(ctx, index, item, **kw):
+            return {"index": index, "id": f"img_{index}", "url": "/x"}
+
+        with patch.object(a2tools, "_generate_one", fake_one):
+            ok = asyncio.run(a2tools.generate_image(self.ctx, {"images": [{"prompt": "单格人像"}]}))
+        self.assertEqual(len(ok["images"]), 1)
+
+    def test_model_card_set_assemble_script_end_to_end(self):
+        repo_root = Path(__file__).resolve().parents[2]
+        skill = a2tools.load_agent_skill(str(repo_root / "skills"), repo_root, "model-card-set")
+        self.assertIsNotNone(skill)
+        img_ids = []
+        for idx, (w, h, color) in enumerate([(80, 120, "gray"), (60, 80, "silver"), (90, 160, "lightgray")]):
+            p = Path(self.tmp.name) / f"src_{idx}.png"
+            Image.new("RGB", (w, h), color).save(p, format="PNG")
+            art = store.create_artifact(
+                session_id=self.ctx.session_id, user_id="u1", kind="generated",
+                url=f"/ai-images/u1/{p.name}", path=str(p), label=f"图{idx}",
+            )
+            img_ids.append(art["id"])
+        with patch.object(a2tools, "_load_skill", lambda ctx, name: skill):
+            res = asyncio.run(a2tools.run_skill_script(self.ctx, {
+                "name": "model-card-set",
+                "script": "scripts/assemble_card.py",
+                "args": [
+                    "--layout", "card", "--name", "小葵", "--age", "20岁",
+                    "--height", "175cm", "--bwh", "74-59-82",
+                    "--hero", img_ids[0], "--head-front", img_ids[1], "--full-front", img_ids[2],
+                    "--ai-label", "--out", "{output_file}",
+                ],
+                "output_label": "小葵 A 版模卡总览",
+            }))
+        self.assertEqual(res.get("exit_code"), 0, res)
+        self.assertEqual(len(res.get("images") or []), 1)
+        out_id = res["images"][0]["id"]
+        self.assertEqual(res["images"][0]["label"], "小葵 A 版模卡总览")
+        out_art = store.get_artifact(out_id, "u1")
+        self.assertTrue(Path(out_art["path"]).is_file())
+        with Image.open(out_art["path"]) as im:
+            self.assertEqual(im.size, (2687, 1396))
+        self.assertTrue(any(ev and ev[0].get("type") == "artifact.created" for ev in self.events))
+
+        # 校验 user_facing 保留 run_skill_script 的成品图（带 url），同时剥离 use_skill_image 的内部参考图（无 url）
+        from backend.agent2.user_facing import sanitize_event_for_client
+        sanitized_script = sanitize_event_for_client({
+            "type": "tool.finished",
+            "payload": {"call_id": "c1", "tool": "run_skill_script", "ok": True, "result": res},
+        })
+        self.assertEqual(len(sanitized_script["payload"]["result"].get("images") or []), 1)
+        self.assertEqual(sanitized_script["payload"]["result"]["images"][0]["id"], out_id)
+        sanitized_ref = sanitize_event_for_client({
+            "type": "tool.finished",
+            "payload": {"call_id": "c2", "tool": "use_skill_image", "ok": True,
+                        "result": {"images": [{"id": "img_ref", "path": "assets/0007.jpg"}]}},
+        })
+        self.assertNotIn("images", sanitized_ref["payload"]["result"])
+
+    def test_in_place_repair_of_succeeds_with_failed_output_image(self):
+        # 模拟本轮用户上传了 1 张图，已生成 A1 输出 out_a1 且验收 fail（仅发丝问题），现基于 out_a1 原位精修
+        upload_p = Path(self.tmp.name) / "upload.png"
+        Image.new("RGB", (40, 40), "white").save(upload_p, format="PNG")
+        upload_art = store.create_artifact(
+            session_id=self.ctx.session_id, user_id="u1", kind="upload",
+            url="/ai-images/u1/upload.png", path=str(upload_p), label="模特正面图",
+        )
+        out_p = Path(self.tmp.name) / "out_a1.png"
+        Image.new("RGB", (40, 40), "gray").save(out_p, format="PNG")
+        out_art = store.create_artifact(
+            session_id=self.ctx.session_id, user_id="u1", kind="generated",
+            url="/ai-images/u1/out_a1.png", path=str(out_p), label="A1 正面头像",
+        )
+        store.append_event(self.ctx.session_id, self.ctx.turn_id, "turn.started", {
+            "text": "按图1出模卡", "uploads": [{"id": upload_art["id"], "kind": "image"}],
+        })
+        self.ctx.state.update(
+            images=1,
+            skill_repair_limit=2,
+            outputs={out_art["id"]: {
+                "label": "A1 正面头像",
+                "reference_image_ids": [upload_art["id"]],
+                "submission_contract": {"reference_roles": {upload_art["id"]: "模特身份"}},
+            }},
+            inspections={out_art["id"]: {
+                "status": "fail",
+                "issues": [{"requirement": "发丝整洁无飞丝", "evidence": "左侧有明显飞丝"}],
+            }},
+        )
+
+        async def fake_one(ctx, index, item, **kw):
+            return {"index": index, "id": "img_repaired_1", "url": "/x"}
+
+        with patch.object(a2tools, "_generate_one", fake_one):
+            res_only_parent = asyncio.run(a2tools.generate_image(self.ctx, {"images": [{
+                "prompt": "仅整理发丝，保持人物五官与光线不变",
+                "repair_of": out_art["id"],
+                "reference_image_ids": [out_art["id"]],
+            }]}))
+        self.assertNotIn("error", res_only_parent, res_only_parent)
+        self.assertEqual(len(res_only_parent.get("images") or []), 1)
+
+        with patch.object(a2tools, "_generate_one", fake_one):
+            res_with_orig = asyncio.run(a2tools.generate_image(self.ctx, {"images": [{
+                "prompt": "仅整理发丝，保持人物五官与光线不变",
+                "repair_of": out_art["id"],
+                "reference_image_ids": [upload_art["id"], out_art["id"]],
+            }]}))
+        self.assertNotIn("error", res_with_orig, res_with_orig)
+        self.assertEqual(len(res_with_orig.get("images") or []), 1)
+
     def test_tool_and_platform_note_registered(self):
         self.assertIn("use_skill_image", a2tools.build_tools())
         self.assertIn("use_skill_image", a2tools.SKILL_PLATFORM_NOTE)
