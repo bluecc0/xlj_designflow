@@ -442,8 +442,62 @@ const ADMIN_CSS = `
     text-overflow: ellipsis; white-space: nowrap;
   }
   .df-admin-form {
-    display: grid; grid-template-columns: 1fr 1fr 1fr 110px auto auto; gap: 8px; align-items: center;
+    display: grid; grid-template-columns: 1fr 1fr 1fr 100px 145px auto auto; gap: 8px; align-items: center;
     padding: 14px; border-bottom: 1px solid var(--admin-line); background: #fafaf8;
+  }
+  .df-admin-modalmask {
+    position: fixed; inset: 0; z-index: 320; background: rgba(15, 23, 42, 0.34);
+    backdrop-filter: blur(2px); display: grid; place-items: center; padding: 16px;
+  }
+  .df-admin-modal {
+    width: 440px; max-width: 100%; background: #ffffff; border: 1px solid var(--admin-line);
+    border-radius: 14px; box-shadow: 0 22px 54px rgba(15, 23, 42, 0.2); overflow: hidden;
+  }
+  .df-admin-modalhead {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 16px 20px 12px; border-bottom: 1px solid var(--admin-line);
+  }
+  .df-admin-modaltitle { font-size: 14px; font-weight: 600; color: var(--admin-ink); }
+  .df-admin-modalclose {
+    width: 28px; height: 28px; border-radius: 8px; border: 0; background: transparent;
+    color: var(--admin-muted); font-size: 18px; line-height: 1; cursor: pointer; display: grid; place-items: center;
+  }
+  .df-admin-modalclose:hover { background: #f3f4f2; color: var(--admin-ink); }
+  .df-admin-modalbody { padding: 16px 20px; display: flex; flex-direction: column; gap: 14px; }
+  .df-admin-quotauser {
+    padding: 12px 14px; border-radius: 10px; background: #f8f9f7; border: 1px solid var(--admin-line);
+    display: flex; flex-direction: column; gap: 8px;
+  }
+  .df-admin-quotainputwrap {
+    display: flex; align-items: center; border: 1px solid var(--admin-line); border-radius: 9px;
+    background: #fff; padding: 0 12px; height: 40px; transition: border-color .15s, box-shadow .15s;
+  }
+  .df-admin-quotainputwrap:focus-within {
+    border-color: #0f766e; box-shadow: 0 0 0 3px rgba(15, 118, 110, 0.12);
+  }
+  .df-admin-quotaprefix { font-size: 14px; font-weight: 600; color: var(--admin-muted); margin-right: 6px; }
+  .df-admin-quotainput {
+    flex: 1; min-width: 0; border: 0; outline: none; background: transparent;
+    font-size: 14px; font-weight: 600; color: var(--admin-ink); font-family: inherit;
+  }
+  .df-admin-quotasuffix { font-size: 12px; color: var(--admin-muted); margin-left: 6px; white-space: nowrap; }
+  .df-admin-quotachips { display: flex; flex-wrap: wrap; gap: 6px; }
+  .df-admin-quotachip {
+    height: 28px; padding: 0 10px; border-radius: 999px; border: 1px solid var(--admin-line);
+    background: #fff; color: var(--admin-ink); font-size: 11px; font-weight: 500; cursor: pointer;
+    transition: all .12s;
+  }
+  .df-admin-quotachip:hover { border-color: #9ca3af; background: #f8f9f7; }
+  .df-admin-quotachip.is-active {
+    border-color: #0f766e; background: #ecfdf5; color: #0f766e; font-weight: 600;
+  }
+  .df-admin-quotahint {
+    font-size: 11px; color: var(--admin-muted); line-height: 1.55;
+    padding: 9px 11px; border-radius: 8px; background: #fafaf8; border: 1px dashed var(--admin-line);
+  }
+  .df-admin-modalfoot {
+    display: flex; align-items: center; justify-content: flex-end; gap: 8px;
+    padding: 12px 20px 16px; border-top: 1px solid var(--admin-line); background: #fafaf8;
   }
   .df-admin-useridentity strong { display: block; font-size: 11px; }
   .df-admin-useridentity span { display: block; margin-top: 3px; color: var(--admin-faint); font: 11px "JetBrains Mono", monospace; }
@@ -773,10 +827,150 @@ function AdminServiceCard({ name, desc, connected, configured, probing, throttle
   );
 }
 
+function AdminQuotaModal({ item, busy, onClose, onSave }) {
+  var initialVal = item && item.daily_cost_limit_cny != null ? String(item.daily_cost_limit_cny) : '';
+  var [raw, setRaw] = React.useState(initialVal);
+  var [localErr, setLocalErr] = React.useState('');
+
+  React.useEffect(function() {
+    var onKey = function(e) {
+      if (e.key === 'Escape' && !busy) onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return function() { window.removeEventListener('keydown', onKey); };
+  }, [busy, onClose]);
+
+  if (!item) return null;
+
+  var presets = [
+    { label: '不限制', value: '' },
+    { label: '¥0 暂停付费', value: '0' },
+    { label: '¥5', value: '5' },
+    { label: '¥10', value: '10' },
+    { label: '¥20', value: '20' },
+    { label: '¥50', value: '50' },
+    { label: '¥100', value: '100' },
+  ];
+
+  var hasCurrentLimit = item.daily_cost_limit_cny !== null && item.daily_cost_limit_cny !== undefined;
+  var todayCost = Number(item.today_cost_cny || 0);
+  var pct = hasCurrentLimit ? Math.min(100, Number(item.today_usage_pct || 0)) : 0;
+  var barColor = item.today_quota_exceeded ? '#dc2626' : (pct >= 80 ? '#d97706' : '#0f766e');
+
+  var submit = function(e) {
+    if (e) e.preventDefault();
+    if (busy) return;
+    var trimmed = String(raw == null ? '' : raw).trim();
+    var limitVal = null;
+    if (trimmed !== '') {
+      var parsed = Number(trimmed);
+      if (!Number.isFinite(parsed) || parsed < 0) {
+        setLocalErr('请输入大于等于 0 的数字，或留空表示不限制');
+        return;
+      }
+      if (parsed > 1000000) {
+        setLocalErr('限额数值过大，请重新输入');
+        return;
+      }
+      limitVal = Math.round(parsed * 100) / 100;
+    }
+    setLocalErr('');
+    onSave(item, limitVal);
+  };
+
+  return (
+    <div className="df-admin-modalmask" onMouseDown={function(e) { if (e.target === e.currentTarget && !busy) onClose(); }}>
+      <form className="df-admin-modal" role="dialog" aria-modal="true" aria-label="设置每日付费额度" onSubmit={submit}>
+        <div className="df-admin-modalhead">
+          <span className="df-admin-modaltitle">设置每日付费额度</span>
+          <button type="button" className="df-admin-modalclose" disabled={busy} onClick={onClose} aria-label="关闭">×</button>
+        </div>
+        <div className="df-admin-modalbody">
+          <div className="df-admin-quotauser">
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+              <div>
+                <div style={{ fontSize: 13, fontWeight: 600, color: 'var(--admin-ink)' }}>{adminUserLabel(item)}</div>
+                <div style={{ fontSize: 11, color: 'var(--admin-muted)', marginTop: 2 }}>{item.username} · {item.role === 'admin' ? '管理员' : '普通用户'}</div>
+              </div>
+              <div style={{ textAlign: 'right' }}>
+                <div style={{ fontSize: 11, color: 'var(--admin-muted)' }}>今日已用 / 当前上限</div>
+                <div style={{ fontSize: 13, fontWeight: 600, marginTop: 2, color: item.today_quota_exceeded ? '#dc2626' : 'var(--admin-ink)' }}>
+                  ¥{todayCost.toFixed(2)} / {hasCurrentLimit ? ('¥' + Number(item.daily_cost_limit_cny).toFixed(2)) : '不限'}
+                </div>
+              </div>
+            </div>
+            {hasCurrentLimit ? (
+              <div style={{ height: 5, borderRadius: 99, background: 'rgba(15,23,42,0.08)', overflow: 'hidden' }}>
+                <div style={{ width: pct + '%', height: '100%', background: barColor, borderRadius: 99 }} />
+              </div>
+            ) : null}
+          </div>
+
+          <div>
+            <label style={{ display: 'block', fontSize: 12, fontWeight: 600, color: 'var(--admin-ink)', marginBottom: 6 }}>
+              每日付费上限（人民币）
+            </label>
+            <div className="df-admin-quotainputwrap">
+              <span className="df-admin-quotaprefix">¥</span>
+              <input
+                className="df-admin-quotainput"
+                type="number"
+                min="0"
+                step="0.5"
+                autoFocus
+                disabled={busy}
+                value={raw}
+                placeholder="留空表示不限制"
+                onChange={function(e) { setRaw(e.target.value); setLocalErr(''); }}
+              />
+              <span className="df-admin-quotasuffix">元 / 天</span>
+            </div>
+          </div>
+
+          <div>
+            <div style={{ fontSize: 11, color: 'var(--admin-muted)', marginBottom: 6 }}>快捷选择</div>
+            <div className="df-admin-quotachips">
+              {presets.map(function(p) {
+                var active = String(raw).trim() === p.value || (p.value !== '' && String(raw).trim() !== '' && Number(raw) === Number(p.value));
+                return (
+                  <button
+                    key={p.label}
+                    type="button"
+                    disabled={busy}
+                    className={'df-admin-quotachip' + (active ? ' is-active' : '')}
+                    onClick={function() { setRaw(p.value); setLocalErr(''); }}
+                  >
+                    {p.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {localErr ? <div className="df-admin-error" style={{ margin: 0 }}>{localErr}</div> : null}
+
+          <div className="df-admin-quotahint">
+            • 达到上限后将拦截付费生图、高分辨率、扩图、分层等按量计费请求。<br/>
+            • 免费 Sub2API 线路与本地操作（抠图 / 放大 / 矢量化）不计入限额，超额后仍可继续使用。<br/>
+            • 设为 0 表示暂停付费请求，留空表示不限制；每日 00:00 自动重置。
+          </div>
+        </div>
+        <div className="df-admin-modalfoot">
+          <button type="button" className="df-admin-control" disabled={busy} onClick={onClose}>取消</button>
+          <button type="submit" className="df-admin-control df-admin-primary" disabled={busy}>
+            {busy ? '保存中…' : '保存限额'}
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+}
+
 function AdminUserManagement({ currentUser, users, onReload, showTestUsers, onToggleShowTest }) {
   var [form, setForm] = React.useState({ username: '', displayName: '', role: 'user', password: '', isTest: false, dailyLimit: '' });
   var [busy, setBusy] = React.useState(false);
   var [error, setError] = React.useState('');
+  var [quotaModalUser, setQuotaModalUser] = React.useState(null);
 
   var createUser = function() {
     if (!form.username.trim() || !form.password.trim() || busy) return;
@@ -849,27 +1043,18 @@ function AdminUserManagement({ currentUser, users, onReload, showTestUsers, onTo
       .finally(function() { setBusy(false); });
   };
 
-  var updateDailyLimit = function(item) {
+  var openDailyLimitModal = function(item) {
     if (busy) return;
-    var currentStr = item.daily_cost_limit_cny == null ? '' : String(item.daily_cost_limit_cny);
-    var nextRaw = window.prompt(
-      '设置「' + adminUserLabel(item) + '」的每日费用上限（人民币元，例如 10）。留空表示不限制，填 0 表示暂停该账号的付费请求。',
-      currentStr
-    );
-    if (nextRaw == null) return;
-    var trimmed = nextRaw.trim();
-    var limitVal = null;
-    if (trimmed !== '') {
-      var parsed = Number(trimmed);
-      if (!Number.isFinite(parsed) || parsed < 0) {
-        setError('每日限额必须是大于等于 0 的数字（留空表示不限制）');
-        return;
-      }
-      limitVal = Math.round(parsed * 100) / 100;
-    }
+    setError('');
+    setQuotaModalUser(item);
+  };
+
+  var saveDailyLimit = function(item, limitVal) {
+    if (busy) return;
     setBusy(true); setError('');
     window.API.updateAdminUser(item.id, { daily_cost_limit_cny: limitVal })
       .then(function() {
+        setQuotaModalUser(null);
         window.dfToast(
           limitVal == null
             ? '已取消「' + adminUserLabel(item) + '」的每日费用上限'
@@ -976,7 +1161,7 @@ function AdminUserManagement({ currentUser, users, onReload, showTestUsers, onTo
                     <td className="df-admin-muted df-admin-nowrap">{item.last_action ? adminActionMeta(item.last_action.action)[0] + ' · ' + adminFormatTime(item.last_action.created_at) : '-'}</td>
                     <td className="df-admin-muted df-admin-nowrap">{adminFormatTime(item.created_at)}</td>
                     <td className="df-admin-actions">
-                      <button className="df-admin-linkbutton" disabled={busy} onClick={function() { updateDailyLimit(item); }}>设限额</button>
+                      <button className="df-admin-linkbutton" disabled={busy} onClick={function() { openDailyLimitModal(item); }}>设限额</button>
                       <button className="df-admin-linkbutton" disabled={busy} onClick={function() { updateDisplayName(item); }}>编辑名称</button>
                       <button className="df-admin-linkbutton" disabled={isSelf || busy} onClick={function() { toggleTestStatus(item); }}>{item.is_test ? '设为正常' : '设为测试'}</button>
                       <button className="df-admin-linkbutton" disabled={isSelf || busy} onClick={function() { updateRole(item); }}>切角色</button>
@@ -990,6 +1175,14 @@ function AdminUserManagement({ currentUser, users, onReload, showTestUsers, onTo
           </table>
         </div>
       </div>
+      {quotaModalUser ? (
+        <AdminQuotaModal
+          item={quotaModalUser}
+          busy={busy}
+          onClose={function() { setQuotaModalUser(null); }}
+          onSave={saveDailyLimit}
+        />
+      ) : null}
     </div>
   );
 }

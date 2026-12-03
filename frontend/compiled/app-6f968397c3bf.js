@@ -1574,7 +1574,7 @@ const PersonalSettingsModal = ({
     title: "\u4ECA\u65E5\u8D39\u7528\u989D\u5EA6"
   }, /*#__PURE__*/React.createElement(SettingsRow, {
     label: "\u4ECA\u65E5\u5DF2\u7528 / \u6BCF\u65E5\u4E0A\u9650",
-    hint: quota && quota.limit_cny != null ? quota.exceeded ? '今日额度已用完，付费生图与对话请求已暂停，如需调整请联系管理员' : '今日剩余约 ¥' + Number(quota.remaining_cny || 0).toFixed(2) + '（每日 00:00 自动重置）' : '当前账号未设置每日上限（每日 00:00 按自然日统计）'
+    hint: quota && quota.limit_cny != null ? quota.exceeded ? '今日付费额度已用完，付费模型与线路已暂停（仍可使用免费 Sub2API 线路），如需调整请联系管理员' : '今日剩余约 ¥' + Number(quota.remaining_cny || 0).toFixed(2) + '（免费 Sub2API 不计入，每日 00:00 重置）' : '当前账号未设置每日上限（免费 Sub2API 不计入，每日 00:00 按自然日统计）'
   }, /*#__PURE__*/React.createElement("div", {
     style: {
       textAlign: 'right',
@@ -15033,8 +15033,62 @@ const ADMIN_CSS = `
     text-overflow: ellipsis; white-space: nowrap;
   }
   .df-admin-form {
-    display: grid; grid-template-columns: 1fr 1fr 1fr 110px auto auto; gap: 8px; align-items: center;
+    display: grid; grid-template-columns: 1fr 1fr 1fr 100px 145px auto auto; gap: 8px; align-items: center;
     padding: 14px; border-bottom: 1px solid var(--admin-line); background: #fafaf8;
+  }
+  .df-admin-modalmask {
+    position: fixed; inset: 0; z-index: 320; background: rgba(15, 23, 42, 0.34);
+    backdrop-filter: blur(2px); display: grid; place-items: center; padding: 16px;
+  }
+  .df-admin-modal {
+    width: 440px; max-width: 100%; background: #ffffff; border: 1px solid var(--admin-line);
+    border-radius: 14px; box-shadow: 0 22px 54px rgba(15, 23, 42, 0.2); overflow: hidden;
+  }
+  .df-admin-modalhead {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 16px 20px 12px; border-bottom: 1px solid var(--admin-line);
+  }
+  .df-admin-modaltitle { font-size: 14px; font-weight: 600; color: var(--admin-ink); }
+  .df-admin-modalclose {
+    width: 28px; height: 28px; border-radius: 8px; border: 0; background: transparent;
+    color: var(--admin-muted); font-size: 18px; line-height: 1; cursor: pointer; display: grid; place-items: center;
+  }
+  .df-admin-modalclose:hover { background: #f3f4f2; color: var(--admin-ink); }
+  .df-admin-modalbody { padding: 16px 20px; display: flex; flex-direction: column; gap: 14px; }
+  .df-admin-quotauser {
+    padding: 12px 14px; border-radius: 10px; background: #f8f9f7; border: 1px solid var(--admin-line);
+    display: flex; flex-direction: column; gap: 8px;
+  }
+  .df-admin-quotainputwrap {
+    display: flex; align-items: center; border: 1px solid var(--admin-line); border-radius: 9px;
+    background: #fff; padding: 0 12px; height: 40px; transition: border-color .15s, box-shadow .15s;
+  }
+  .df-admin-quotainputwrap:focus-within {
+    border-color: #0f766e; box-shadow: 0 0 0 3px rgba(15, 118, 110, 0.12);
+  }
+  .df-admin-quotaprefix { font-size: 14px; font-weight: 600; color: var(--admin-muted); margin-right: 6px; }
+  .df-admin-quotainput {
+    flex: 1; min-width: 0; border: 0; outline: none; background: transparent;
+    font-size: 14px; font-weight: 600; color: var(--admin-ink); font-family: inherit;
+  }
+  .df-admin-quotasuffix { font-size: 12px; color: var(--admin-muted); margin-left: 6px; white-space: nowrap; }
+  .df-admin-quotachips { display: flex; flex-wrap: wrap; gap: 6px; }
+  .df-admin-quotachip {
+    height: 28px; padding: 0 10px; border-radius: 999px; border: 1px solid var(--admin-line);
+    background: #fff; color: var(--admin-ink); font-size: 11px; font-weight: 500; cursor: pointer;
+    transition: all .12s;
+  }
+  .df-admin-quotachip:hover { border-color: #9ca3af; background: #f8f9f7; }
+  .df-admin-quotachip.is-active {
+    border-color: #0f766e; background: #ecfdf5; color: #0f766e; font-weight: 600;
+  }
+  .df-admin-quotahint {
+    font-size: 11px; color: var(--admin-muted); line-height: 1.55;
+    padding: 9px 11px; border-radius: 8px; background: #fafaf8; border: 1px dashed var(--admin-line);
+  }
+  .df-admin-modalfoot {
+    display: flex; align-items: center; justify-content: flex-end; gap: 8px;
+    padding: 12px 20px 16px; border-top: 1px solid var(--admin-line); background: #fafaf8;
   }
   .df-admin-useridentity strong { display: block; font-size: 11px; }
   .df-admin-useridentity span { display: block; margin-top: 3px; color: var(--admin-faint); font: 11px "JetBrains Mono", monospace; }
@@ -15422,6 +15476,212 @@ function AdminServiceCard({
     className: "df-admin-servicebody"
   }, stateText, detail ? /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("br", null), detail) : null));
 }
+function AdminQuotaModal({
+  item,
+  busy,
+  onClose,
+  onSave
+}) {
+  var initialVal = item && item.daily_cost_limit_cny != null ? String(item.daily_cost_limit_cny) : '';
+  var [raw, setRaw] = React.useState(initialVal);
+  var [localErr, setLocalErr] = React.useState('');
+  React.useEffect(function () {
+    var onKey = function (e) {
+      if (e.key === 'Escape' && !busy) onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return function () {
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [busy, onClose]);
+  if (!item) return null;
+  var presets = [{
+    label: '不限制',
+    value: ''
+  }, {
+    label: '¥0 暂停付费',
+    value: '0'
+  }, {
+    label: '¥5',
+    value: '5'
+  }, {
+    label: '¥10',
+    value: '10'
+  }, {
+    label: '¥20',
+    value: '20'
+  }, {
+    label: '¥50',
+    value: '50'
+  }, {
+    label: '¥100',
+    value: '100'
+  }];
+  var hasCurrentLimit = item.daily_cost_limit_cny !== null && item.daily_cost_limit_cny !== undefined;
+  var todayCost = Number(item.today_cost_cny || 0);
+  var pct = hasCurrentLimit ? Math.min(100, Number(item.today_usage_pct || 0)) : 0;
+  var barColor = item.today_quota_exceeded ? '#dc2626' : pct >= 80 ? '#d97706' : '#0f766e';
+  var submit = function (e) {
+    if (e) e.preventDefault();
+    if (busy) return;
+    var trimmed = String(raw == null ? '' : raw).trim();
+    var limitVal = null;
+    if (trimmed !== '') {
+      var parsed = Number(trimmed);
+      if (!Number.isFinite(parsed) || parsed < 0) {
+        setLocalErr('请输入大于等于 0 的数字，或留空表示不限制');
+        return;
+      }
+      if (parsed > 1000000) {
+        setLocalErr('限额数值过大，请重新输入');
+        return;
+      }
+      limitVal = Math.round(parsed * 100) / 100;
+    }
+    setLocalErr('');
+    onSave(item, limitVal);
+  };
+  return /*#__PURE__*/React.createElement("div", {
+    className: "df-admin-modalmask",
+    onMouseDown: function (e) {
+      if (e.target === e.currentTarget && !busy) onClose();
+    }
+  }, /*#__PURE__*/React.createElement("form", {
+    className: "df-admin-modal",
+    role: "dialog",
+    "aria-modal": "true",
+    "aria-label": "\u8BBE\u7F6E\u6BCF\u65E5\u4ED8\u8D39\u989D\u5EA6",
+    onSubmit: submit
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "df-admin-modalhead"
+  }, /*#__PURE__*/React.createElement("span", {
+    className: "df-admin-modaltitle"
+  }, "\u8BBE\u7F6E\u6BCF\u65E5\u4ED8\u8D39\u989D\u5EA6"), /*#__PURE__*/React.createElement("button", {
+    type: "button",
+    className: "df-admin-modalclose",
+    disabled: busy,
+    onClick: onClose,
+    "aria-label": "\u5173\u95ED"
+  }, "\xD7")), /*#__PURE__*/React.createElement("div", {
+    className: "df-admin-modalbody"
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "df-admin-quotauser"
+  }, /*#__PURE__*/React.createElement("div", {
+    style: {
+      display: 'flex',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      gap: 10
+    }
+  }, /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("div", {
+    style: {
+      fontSize: 13,
+      fontWeight: 600,
+      color: 'var(--admin-ink)'
+    }
+  }, adminUserLabel(item)), /*#__PURE__*/React.createElement("div", {
+    style: {
+      fontSize: 11,
+      color: 'var(--admin-muted)',
+      marginTop: 2
+    }
+  }, item.username, " \xB7 ", item.role === 'admin' ? '管理员' : '普通用户')), /*#__PURE__*/React.createElement("div", {
+    style: {
+      textAlign: 'right'
+    }
+  }, /*#__PURE__*/React.createElement("div", {
+    style: {
+      fontSize: 11,
+      color: 'var(--admin-muted)'
+    }
+  }, "\u4ECA\u65E5\u5DF2\u7528 / \u5F53\u524D\u4E0A\u9650"), /*#__PURE__*/React.createElement("div", {
+    style: {
+      fontSize: 13,
+      fontWeight: 600,
+      marginTop: 2,
+      color: item.today_quota_exceeded ? '#dc2626' : 'var(--admin-ink)'
+    }
+  }, "\xA5", todayCost.toFixed(2), " / ", hasCurrentLimit ? '¥' + Number(item.daily_cost_limit_cny).toFixed(2) : '不限'))), hasCurrentLimit ? /*#__PURE__*/React.createElement("div", {
+    style: {
+      height: 5,
+      borderRadius: 99,
+      background: 'rgba(15,23,42,0.08)',
+      overflow: 'hidden'
+    }
+  }, /*#__PURE__*/React.createElement("div", {
+    style: {
+      width: pct + '%',
+      height: '100%',
+      background: barColor,
+      borderRadius: 99
+    }
+  })) : null), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("label", {
+    style: {
+      display: 'block',
+      fontSize: 12,
+      fontWeight: 600,
+      color: 'var(--admin-ink)',
+      marginBottom: 6
+    }
+  }, "\u6BCF\u65E5\u4ED8\u8D39\u4E0A\u9650\uFF08\u4EBA\u6C11\u5E01\uFF09"), /*#__PURE__*/React.createElement("div", {
+    className: "df-admin-quotainputwrap"
+  }, /*#__PURE__*/React.createElement("span", {
+    className: "df-admin-quotaprefix"
+  }, "\xA5"), /*#__PURE__*/React.createElement("input", {
+    className: "df-admin-quotainput",
+    type: "number",
+    min: "0",
+    step: "0.5",
+    autoFocus: true,
+    disabled: busy,
+    value: raw,
+    placeholder: "\u7559\u7A7A\u8868\u793A\u4E0D\u9650\u5236",
+    onChange: function (e) {
+      setRaw(e.target.value);
+      setLocalErr('');
+    }
+  }), /*#__PURE__*/React.createElement("span", {
+    className: "df-admin-quotasuffix"
+  }, "\u5143 / \u5929"))), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("div", {
+    style: {
+      fontSize: 11,
+      color: 'var(--admin-muted)',
+      marginBottom: 6
+    }
+  }, "\u5FEB\u6377\u9009\u62E9"), /*#__PURE__*/React.createElement("div", {
+    className: "df-admin-quotachips"
+  }, presets.map(function (p) {
+    var active = String(raw).trim() === p.value || p.value !== '' && String(raw).trim() !== '' && Number(raw) === Number(p.value);
+    return /*#__PURE__*/React.createElement("button", {
+      key: p.label,
+      type: "button",
+      disabled: busy,
+      className: 'df-admin-quotachip' + (active ? ' is-active' : ''),
+      onClick: function () {
+        setRaw(p.value);
+        setLocalErr('');
+      }
+    }, p.label);
+  }))), localErr ? /*#__PURE__*/React.createElement("div", {
+    className: "df-admin-error",
+    style: {
+      margin: 0
+    }
+  }, localErr) : null, /*#__PURE__*/React.createElement("div", {
+    className: "df-admin-quotahint"
+  }, "\u2022 \u8FBE\u5230\u4E0A\u9650\u540E\u5C06\u62E6\u622A\u4ED8\u8D39\u751F\u56FE\u3001\u9AD8\u5206\u8FA8\u7387\u3001\u6269\u56FE\u3001\u5206\u5C42\u7B49\u6309\u91CF\u8BA1\u8D39\u8BF7\u6C42\u3002", /*#__PURE__*/React.createElement("br", null), "\u2022 \u514D\u8D39 Sub2API \u7EBF\u8DEF\u4E0E\u672C\u5730\u64CD\u4F5C\uFF08\u62A0\u56FE / \u653E\u5927 / \u77E2\u91CF\u5316\uFF09\u4E0D\u8BA1\u5165\u9650\u989D\uFF0C\u8D85\u989D\u540E\u4ECD\u53EF\u7EE7\u7EED\u4F7F\u7528\u3002", /*#__PURE__*/React.createElement("br", null), "\u2022 \u8BBE\u4E3A 0 \u8868\u793A\u6682\u505C\u4ED8\u8D39\u8BF7\u6C42\uFF0C\u7559\u7A7A\u8868\u793A\u4E0D\u9650\u5236\uFF1B\u6BCF\u65E5 00:00 \u81EA\u52A8\u91CD\u7F6E\u3002")), /*#__PURE__*/React.createElement("div", {
+    className: "df-admin-modalfoot"
+  }, /*#__PURE__*/React.createElement("button", {
+    type: "button",
+    className: "df-admin-control",
+    disabled: busy,
+    onClick: onClose
+  }, "\u53D6\u6D88"), /*#__PURE__*/React.createElement("button", {
+    type: "submit",
+    className: "df-admin-control df-admin-primary",
+    disabled: busy
+  }, busy ? '保存中…' : '保存限额'))));
+}
 function AdminUserManagement({
   currentUser,
   users,
@@ -15439,6 +15699,7 @@ function AdminUserManagement({
   });
   var [busy, setBusy] = React.useState(false);
   var [error, setError] = React.useState('');
+  var [quotaModalUser, setQuotaModalUser] = React.useState(null);
   var createUser = function () {
     if (!form.username.trim() || !form.password.trim() || busy) return;
     var rawLimit = String(form.dailyLimit || '').trim();
@@ -15543,26 +15804,19 @@ function AdminUserManagement({
       setBusy(false);
     });
   };
-  var updateDailyLimit = function (item) {
+  var openDailyLimitModal = function (item) {
     if (busy) return;
-    var currentStr = item.daily_cost_limit_cny == null ? '' : String(item.daily_cost_limit_cny);
-    var nextRaw = window.prompt('设置「' + adminUserLabel(item) + '」的每日费用上限（人民币元，例如 10）。留空表示不限制，填 0 表示暂停该账号的付费请求。', currentStr);
-    if (nextRaw == null) return;
-    var trimmed = nextRaw.trim();
-    var limitVal = null;
-    if (trimmed !== '') {
-      var parsed = Number(trimmed);
-      if (!Number.isFinite(parsed) || parsed < 0) {
-        setError('每日限额必须是大于等于 0 的数字（留空表示不限制）');
-        return;
-      }
-      limitVal = Math.round(parsed * 100) / 100;
-    }
+    setError('');
+    setQuotaModalUser(item);
+  };
+  var saveDailyLimit = function (item, limitVal) {
+    if (busy) return;
     setBusy(true);
     setError('');
     window.API.updateAdminUser(item.id, {
       daily_cost_limit_cny: limitVal
     }).then(function () {
+      setQuotaModalUser(null);
       window.dfToast(limitVal == null ? '已取消「' + adminUserLabel(item) + '」的每日费用上限' : '已将「' + adminUserLabel(item) + '」的每日上限设为 ¥' + limitVal.toFixed(2), {
         tone: 'ok'
       });
@@ -15777,7 +16031,7 @@ function AdminUserManagement({
       className: "df-admin-linkbutton",
       disabled: busy,
       onClick: function () {
-        updateDailyLimit(item);
+        openDailyLimitModal(item);
       }
     }, "\u8BBE\u9650\u989D"), /*#__PURE__*/React.createElement("button", {
       className: "df-admin-linkbutton",
@@ -15810,7 +16064,14 @@ function AdminUserManagement({
         deleteUser(item);
       }
     }, "\u5220\u9664")));
-  }))))));
+  }))))), quotaModalUser ? /*#__PURE__*/React.createElement(AdminQuotaModal, {
+    item: quotaModalUser,
+    busy: busy,
+    onClose: function () {
+      setQuotaModalUser(null);
+    },
+    onSave: saveDailyLimit
+  }) : null);
 }
 function AdminReferenceImage({
   image,

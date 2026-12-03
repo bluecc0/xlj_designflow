@@ -297,6 +297,142 @@ class UsageQuotaTest(unittest.TestCase):
                     ))
             self.assertEqual(paid_called["count"], 0)
 
+    def test_all_remaining_paid_endpoints_and_midfailover_llm_guard(self):
+        from backend import ai_image, model_routing
+        from backend.agent2 import image_ops as agent2_image_ops
+
+        paused_user = {"id": "paused", "username": "Paused", "role": "user"}
+        paused_req = _make_request(paused_user)
+        non_admin_req = _make_request({"id": "alice", "username": "Alice", "role": "user"})
+
+        # Non-admin cannot modify user quotas
+        with self.assertRaises(HTTPException) as forb:
+            main.admin_update_user(non_admin_req, "bob", {"daily_cost_limit_cny": 5})
+        self.assertEqual(forb.exception.status_code, 403)
+
+        # submit_outpainting_job (BFL paid-only) blocked with 429
+        with self.assertRaises(HTTPException) as outp:
+            asyncio.run(main.submit_outpainting_job(
+                paused_user, {"outpaint": {"left": 100}},
+                source=Path("/tmp/a.png"), source_kind="internal_url",
+                source_image_url="/output/a.png", client_request_id="req-1", mode="standard",
+            ))
+        self.assertEqual(outp.exception.status_code, 429)
+
+        # /ai-image: paid-only model blocked with 429 even when Sub2API is configured
+        with patch.object(settings, "cliproxy_base_url", "https://sub2.example"), \
+             patch.object(settings, "cliproxy_api_key", "sub-key"), \
+             patch.object(settings, "ai_image_api_key", "api-key"):
+            with self.assertRaises(HTTPException) as img_exc:
+                asyncio.run(main.ai_image_endpoint(
+                    request=paused_req,
+                    model="nano-banana-pro",
+                    provider="",
+                    prompt="poster",
+                    display_prompt="",
+                    size="1024x1024",
+                    resolution="1K",
+                    variant="flare",
+                    quality="auto",
+                    skill="",
+                    planned_prompt="",
+                    prompt_trace="",
+                    chat_session_id="",
+                    image=[],
+                    ref_previews="",
+                    batch_count=1,
+                    client_request_id="",
+                    character_ids="",
+                ))
+            self.assertEqual(img_exc.exception.status_code, 429)
+
+            # /ai-image/retry: FLUX VTO job blocked with 429
+            job_store.save_ai_image_job(
+                job_id="flux-retry-1", user_id="paused", status="failed",
+                model=main.FLUX_VTO_MODEL, provider=main.PROVIDER_BFL,
+                prompt="vto", size="1024x1024",
+            )
+            async def _retry_json():
+                return {"job_id": "flux-retry-1"}
+            retry_req = SimpleNamespace(state=SimpleNamespace(user=paused_user), headers={}, json=_retry_json)
+            with self.assertRaises(HTTPException) as retry_exc:
+                asyncio.run(main.ai_image_retry(retry_req))
+            self.assertEqual(retry_exc.exception.status_code, 429)
+
+        # /inspiration/{id}/describe: cached describe is still FREE & allowed; uncached without Sub2API is 429
+        cached_post = {"id": "p-cached", "vlm_prompt": "cached prompt", "vlm_description": "desc"}
+        with patch.object(main, "get_inspiration_post", return_value=cached_post):
+            res = asyncio.run(main.describe_inspiration(paused_req, "p-cached"))
+            self.assertTrue(res["cached"])
+            self.assertEqual(res["prompt"], "cached prompt")
+
+        uncached_post = {"id": "p-new", "vlm_prompt": "", "image_url": "/output/a.png", "job_id": ""}
+        with patch.object(main, "get_inspiration_post", return_value=uncached_post), \
+             patch.object(main, "find_inspiration_vlm_cache", return_value=None), \
+             patch.object(main, "get_model_routes", return_value=[SimpleNamespace(provider="apimart")]), \
+             patch.object(main, "has_free_model_route", return_value=False):
+            with self.assertRaises(HTTPException) as desc_exc:
+                asyncio.run(main.describe_inspiration(paused_req, "p-new"))
+            self.assertEqual(desc_exc.exception.status_code, 429)
+
+        # /agent-skills/{name}/plan/stream blocked with 429 when no Sub2API
+        with patch.object(main, "has_free_model_route", return_value=False):
+            with self.assertRaises(HTTPException) as plan_exc:
+                asyncio.run(main.agent_skill_plan_stream_endpoint(paused_req, "demo-skill", prompt="plan this"))
+            self.assertEqual(plan_exc.exception.status_code, 429)
+
+        # /agent2/turns/{id}/answer blocked with 429 when no Sub2API
+        with patch.object(agent2_routes, "has_free_model_route", return_value=False), \
+             patch.object(agent2_routes.store, "get_turn", return_value={"id": "t1", "session_id": "s1"}), \
+             patch.object(agent2_routes.store, "get_session", return_value={"id": "s1", "user_id": "paused"}):
+            with self.assertRaises(HTTPException) as ans_exc:
+                asyncio.run(agent2_routes.answer(paused_req, "t1", answer="继续"))
+            self.assertEqual(ans_exc.exception.status_code, 429)
+
+        # Agent2 analyze_image & outfit_change_tool return quota_exceeded when no Sub2API
+        ctx = SimpleNamespace(user=paused_user, state={})
+        with patch.object(model_routing, "has_free_model_route", return_value=False):
+            res_analyze = asyncio.run(agent2_tools.analyze_image(ctx, {"image_id": "img_1"}))
+            self.assertEqual(res_analyze.get("code"), "quota_exceeded")
+
+        with patch.object(settings, "cliproxy_base_url", ""), patch.object(settings, "cliproxy_api_key", ""):
+            res_outfit = asyncio.run(agent2_image_ops.outfit_change_tool(ctx, {"person_image_id": "img_1"}))
+            self.assertEqual(res_outfit.get("code"), "quota_exceeded")
+
+        # routed_chat_completion mid-failover guard: Sub2API fails and user exhausts quota -> skips paid APIMart
+        sub_route = model_routing.ModelRoute("sub2api", "https://sub2.example", "k1", "m1", "")
+        paid_route = model_routing.ModelRoute("apimart", "https://api.example", "k2", "m2", "")
+        called_providers: list[str] = []
+
+        class _FakeClient:
+            def __init__(self, **kwargs):
+                pass
+            async def __aenter__(self):
+                return self
+            async def __aexit__(self, *a):
+                return False
+            async def post(self, url, **kwargs):
+                if "sub2.example" in url:
+                    called_providers.append("sub2api")
+                    # Exhaust alice's quota during sub2api failure
+                    job_store.save_ai_image_job(
+                        job_id="llm-midflight-exhaust", user_id="alice", status="done",
+                        model="gpt-image-2.6", provider="apimart", prompt="p", size="1024x1024",
+                        created_at=time.time(),
+                    )
+                    job_store.update_ai_image_job_cost("llm-midflight-exhaust", cost=5.0)
+                    raise model_routing.ModelRoutingError("sub2api down")
+                called_providers.append("apimart")
+                raise AssertionError("Paid apimart route must not be called once quota is exhausted")
+
+        model_routing.set_usage_user("alice")
+        with patch.object(model_routing, "get_model_routes", return_value=[sub_route, paid_route]), \
+             patch.object(model_routing.httpx, "AsyncClient", _FakeClient):
+            with self.assertRaises(model_routing.ModelRoutingError) as llm_exc:
+                asyncio.run(model_routing.routed_chat_completion("chat_llm", {"messages": [{"role": "user", "content": "hi"}]}))
+            self.assertIn("今日付费额度已达上限", str(llm_exc.exception))
+        self.assertEqual(called_providers, ["sub2api"])
+
 
 if __name__ == "__main__":
     unittest.main()

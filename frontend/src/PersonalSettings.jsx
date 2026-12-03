@@ -347,9 +347,9 @@ const PersonalSettingsModal = ({ user, onClose, onUserChange }) => {
             hint={
               quota && quota.limit_cny != null
                 ? (quota.exceeded
-                    ? '今日额度已用完，付费生图与对话请求已暂停，如需调整请联系管理员'
-                    : '今日剩余约 ¥' + Number(quota.remaining_cny || 0).toFixed(2) + '（每日 00:00 自动重置）')
-                : '当前账号未设置每日上限（每日 00:00 按自然日统计）'
+                    ? '今日付费额度已用完，付费模型与线路已暂停（仍可使用免费 Sub2API 线路），如需调整请联系管理员'
+                    : '今日剩余约 ¥' + Number(quota.remaining_cny || 0).toFixed(2) + '（免费 Sub2API 不计入，每日 00:00 重置）')
+                : '当前账号未设置每日上限（免费 Sub2API 不计入，每日 00:00 按自然日统计）'
             }
           >
             <div style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
