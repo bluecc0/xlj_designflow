@@ -40,6 +40,26 @@ test('discarding an unpublished draft never deletes an accepted explanation', ()
   assert.equal(msgs.length, 2)
 })
 
+test('legacy reset and differing final summary never retract a visible reply', () => {
+  const events = [
+    { type: 'turn.started', payload: { text: '为什么生成了3张？' } },
+    { type: 'message.delta', payload: { text: '其中一张是头像返修版，实际是两个镜头。' } },
+    { type: 'message.reset', payload: {} },
+    { type: 'turn.finished', payload: { text: '其余五个镜头尚未生成。' } },
+  ]
+  const messages = events.reduce(agent2Reduce, [])
+  assert.ok(messages.some(m => m.text === '其中一张是头像返修版，实际是两个镜头。'))
+  assert.ok(messages.some(m => m.text === '其余五个镜头尚未生成。'))
+  assert.equal(messages.filter(m => m.a2Text).length, 2)
+})
+
+test('same final summary closes a reply without duplicating it', () => {
+  let messages = agent2Reduce([], { type: 'message.delta', payload: { text: '已保留原图，未返修。' } })
+  messages = agent2Reduce(messages, { type: 'turn.finished', payload: { text: '已保留原图，未返修。' } })
+  assert.equal(messages.length, 1)
+  assert.equal(messages[0].a2Closed, true)
+})
+
 test('questions and answers survive hidden preparation errors and terminal failure during replay', () => {
   const events = [{ type: 'turn.started', turn_id: 't', payload: { text: '生成6张', uploads: [] } }]
   for (let i = 0; i < 3; i++) {

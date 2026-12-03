@@ -177,24 +177,23 @@ class SubmissionRegressionTests(unittest.IsolatedAsyncioTestCase):
             self.ctx.state["request"] = "人物是大童，动作不限年龄"
             self.assertIsNone(tools._action_category_error(self.ctx, ["pose"]))
 
-    async def test_repair_budget_survives_resume_and_is_per_output(self):
+    async def test_user_can_request_more_than_two_repairs_across_resumes(self):
         self.ctx.state.update(images=4, skill_repair_limit=2, outputs={"out": {
             "label": "0293", "reference_image_ids": ["pose"]}},
             inspections={"out": {"status": "fail", "issues": [{"requirement": "手扶板", "evidence": "未接触"}]}},
             skill_reference_generations={("pose",): 1})
-        self.ctx.state = {**execution_state.restore(execution_state.snapshot(self.ctx.state)), "request": "生成4张"}
         async def generate(ctx, index, item, **kw):
             return {"id": "v" + str(ctx.state["images"]), "index": index}
         with patch.object(tools, "_generate_one", generate):
-            first = await tools.generate_image(self.ctx, {"images": [{"prompt": "修正手接触", "repair_of": "out",
-                                                                      "reference_image_ids": ["pose"]}]})
-            self.assertNotIn("error", first)
-            second = await tools.generate_image(self.ctx, {"images": [{"prompt": "修正手接触", "repair_of": "out",
-                                                                       "reference_image_ids": ["pose"]}]})
-            self.assertNotIn("error", second)
-            third = await tools.generate_image(self.ctx, {"images": [{"prompt": "继续修", "repair_of": "out",
-                                                                      "reference_image_ids": ["pose"]}]})
-            self.assertIn("返修上限", third["error"])
+            for index in range(5):
+                events = [{'seq': index + 1, 'turn_id': 't', 'type': 'input.answered',
+                           'payload': {'answer': '返修0293，修正手接触'}}]
+                self.ctx.state = {**execution_state.restore(execution_state.snapshot(self.ctx.state)),
+                                  'request': '生成4张', 'current_request': '返修0293，修正手接触'}
+                with patch.object(store, 'list_events', return_value=events):
+                    result = await tools.generate_image(self.ctx, {'images': [{'prompt': '修正手接触',
+                        'repair_of': 'out', 'reference_image_ids': ['pose']}]})
+                self.assertNotIn('error', result)
 
     async def test_uncertain_inspection_never_authorizes_paid_repair(self):
         self.ctx.state.update(images=4, skill_repair_limit=2, outputs={"out": {"reference_image_ids": ["pose"]}},
@@ -202,7 +201,7 @@ class SubmissionRegressionTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(tools, "_generate_one", AsyncMock()) as paid:
             result = await tools.generate_image(self.ctx, {"images": [{"prompt": "修", "repair_of": "out",
                                                                       "reference_image_ids": ["pose"]}]})
-        self.assertIn("明确验收偏差", result["error"])
+        self.assertEqual(result['clarification']['confirmation_type'], 'repair')
         paid.assert_not_awaited()
 
     async def test_real_dimensions_and_scoped_contract_are_authoritative(self):
@@ -276,6 +275,10 @@ class EngineContinuationRegressions(unittest.TestCase):
             row = store.get_turn(turn["id"], "u1")
             with patch.object(service, "model_factory", lambda: model):
                 events = _events(asyncio.run(_collect(service.resume_turn(self.user, self.session, row, "同意加入普通竖板"))))
+                self.assertEqual(len(executed), 1)
+                self.assertEqual(events[-1]['type'], 'input.required')
+                row = store.get_turn(turn['id'], 'u1')
+                events = _events(asyncio.run(_collect(service.resume_turn(self.user, self.session, row, '返修这张图'))))
         self.assertEqual(len(executed), 2)
         self.assertEqual(events[-1]["type"], "turn.finished")
         final_text = events[-1]["payload"]["text"]

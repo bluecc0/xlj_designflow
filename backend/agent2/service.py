@@ -143,7 +143,8 @@ async def _prepare_with_memory(
 
 async def _drive(*, user: dict, session: dict, turn_id: str, messages: list[dict],
                  tools: dict[str, Tool], model: ModelClient, request: str = "", selected_skill: str = "",
-                 execution_state: dict | None = None) -> AsyncIterator[str]:
+                 execution_state: dict | None = None, current_request: str | None = None,
+                 return_pending: dict | None = None) -> AsyncIterator[str]:
     """运行引擎；事件先落库，再通过队列按顺序推给前端。"""
     queue: asyncio.Queue = asyncio.Queue()
     session_id = session["id"]
@@ -169,25 +170,32 @@ async def _drive(*, user: dict, session: dict, turn_id: str, messages: list[dict
     context = ContextManager(session, emit)
 
     full = [system] + messages
-    state = {**restore(execution_state or {}), "request": request, "selected_skill": selected_skill}
+    current_request = request if current_request is None else current_request
+    state = {**restore(execution_state or {}), "request": request, "current_request": current_request,
+             "selected_skill": selected_skill}
     state['skill_context'] = active_context(store.list_events(session_id), turn_id)
     plan = skill_plan.project(store.list_events(session_id))
     if skill_plan.related(plan, request, selected_skill, turn_id):
         state['workflow_id'] = plan['id']
         if not state['skill_context']:
             state['skill_context'] = plan.get('skill_context') or {}
-        if plan.get('pending') and not diagnostic_request(request):
-            await skill_plan.record_answer(session_id, turn_id, plan['pending'], request)
+        if plan.get('pending') and not diagnostic_request(current_request):
+            await skill_plan.record_answer(session_id, turn_id, plan['pending'], current_request)
 
     async def prepare(msgs, force=False):
         view = await _prepare_with_memory(
             context, msgs, force, user["id"], _user_skill_dir(user), include_hidden_skills=is_admin,
         )
-        if diagnostic_request(request):
+        intent_note = ('用户当前输入：' + current_request
+            + '。以当前输入判断本次行动；完整历史只用于保留素材与既有条件，未完成的旧步骤不是新增授权。'
+            '用户只要求返修某张时只调整对应图片，不顺带继续旧批次；每次返修前说明问题，用户发起才执行。')
+        view = [{**view[0], 'content': view[0]['content'] + '\n' + intent_note}, *view[1:]]
+        if diagnostic_request(current_request):
             names = list((state.get('skill_context') or {}).get('skills') or {})
             view = view + [{'role': 'system', 'content':
                 '本轮是核查原因，不授权新建付费任务。依据实际工具调用参数和结果解释，不要用看图推测制作流程。'
                 '历史错误只说明当时情况，不得当成本轮新发生的错误；没有证据不得声称技能被截断或已更新。'
+                '用户当前追问是：' + current_request + '。先直接回答，不能被之前的生成指令覆盖；不重新出图、不索要重复确认。'
                 '用户在已展示的阶段结果后说继续，可视为确认该阶段并授权原流程下一步，不能据此指责未确认；但不能扩大为接受未提出的替代方案。'
                 + ('本轮允许用load_skill/read_skill_file只读检查本会话曾成功加载的这些技能：'
                    + '、'.join(names) + '。这不授权运行脚本、引入素材或重新生图。' if names else '')}]
@@ -217,6 +225,14 @@ async def _drive(*, user: dict, session: dict, turn_id: str, messages: list[dict
                                         ctx_base={"user": user, "session_id": session_id, "turn_id": turn_id,
                                                   "state": state, "publish": publish},
                                         prepare=prepare, checkpoint=save)
+                if result.status == 'done' and return_pending:
+                    pending = {**return_pending, 'call_id': 'followup_' + uuid.uuid4().hex}
+                    question = {k: v for k, v in pending.items() if k not in {'call_id', 'tool'}}
+                    result.messages.append({'role': 'assistant', 'content': None, 'tool_calls': [{
+                        'id': pending['call_id'], 'type': 'function', 'function': {'name': 'ask_user',
+                        'arguments': json.dumps(question, ensure_ascii=False)}}]})
+                    await emit('input.required', pending)
+                    result.status, result.pending = 'waiting_user', pending
                 save(result.messages)
                 if result.status == "waiting_user":
                     store.update_turn(turn_id, status="waiting_user", engine_state={"pending": result.pending,
@@ -384,6 +400,21 @@ async def resume_turn(user: dict, session: dict, turn: dict, answer: str, claime
     execution = state.get("execution")
     if execution is None:
         execution = _legacy_execution(user, session["id"], turn["id"])
+    if diagnostic_request(answer):
+        # Explain the latest question without inheriting old generation intent or
+        # consuming the outstanding decision. The same choices remain available.
+        async for chunk in _drive(user=user, session=session, turn_id=turn['id'], messages=messages,
+                                  tools=tools_factory(), model=model_factory(), request=request,
+                                  current_request=answer, return_pending=pending,
+                                  selected_skill=store.turn_skill(turn['id']), execution_state=execution):
+            yield chunk
+        return
+    if confirmation and confirmation.get('confirmation_type') == 'repair':
+        # The repair guard validates the answer against its durable question.
+        execution.pop('submission_confirmation', None)
+        execution['submission_blocked'] = False
+        execution['submission_corrections'] = 0
+        confirmation = None
     if confirmation and workflow_answer in {'approve', 'confirm', 'resume'}:
         execution.pop('submission_confirmation', None)
     elif confirmation:
@@ -421,6 +452,7 @@ async def resume_turn(user: dict, session: dict, turn: dict, answer: str, claime
         execution["continuation_required"] = True
     async for chunk in _drive(user=user, session=session, turn_id=turn["id"], messages=messages,
                               tools=tools_factory(), model=model_factory(), request=request,
+                              current_request=answer,
                               selected_skill=store.turn_skill(turn['id']), execution_state=execution):
         yield chunk
 

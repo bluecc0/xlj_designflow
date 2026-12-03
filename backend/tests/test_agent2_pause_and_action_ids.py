@@ -24,6 +24,7 @@ class ActionPackIdTests(unittest.IsolatedAsyncioTestCase):
                     "args": ["--id", selector, "--scene", "用户指定的场景"]}
             with patch.object(tools, "_load_skill", return_value=skill), \
                  patch.object(tools, "allowed_scripts", return_value=["scripts/build_prompt_context.py"]), \
+                 patch.object(tools, "image_output_scripts", return_value=[]), \
                  patch.object(tools, "_run_skill_script", return_value={"exit_code": 0, "output": "ok"}) as run:
                 result = await tools.run_skill_script(ctx, args)
             self.assertEqual(args["args"][1], selector)

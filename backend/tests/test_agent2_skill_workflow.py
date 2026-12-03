@@ -185,11 +185,11 @@ class CapabilityConsentTests(unittest.TestCase):
         events = self._run(FakeModel([[('call', 'generate_image', {
             'images': [{'prompt': '商品图'}], 'aspect_ratio': '5:6'})]]), '生成一张商品图，5:6')
         turn = store.get_turn(events[0]['turn_id'], 'u1')
-        factory = AsyncMock()
-        with patch.object(service, 'model_factory', factory):
+        model = FakeModel([[('text', '因为平台不支持5:6；是否改用4:5仍由你决定，尚未提交图片。')]])
+        with patch.object(service, 'model_factory', lambda: model):
             resumed = _events(asyncio.run(_collect(service.resume_turn(self.user,
                 store.get_session(self.session['id'], 'u1'), turn, '为什么改用4:5？'))))
-        factory.assert_not_called()
+        self.assertTrue(any(e['type'] == 'message.delta' and '尚未提交' in e['payload']['text'] for e in resumed))
         self.assertEqual(resumed[-1]['type'], 'input.required')
         self.assertEqual(store.get_turn(turn['id'], 'u1')['status'], 'waiting_user')
 

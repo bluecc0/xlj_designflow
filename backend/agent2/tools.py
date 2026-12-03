@@ -52,6 +52,7 @@ from .image_constraints import explicit_output_parameters, requested_image_count
 from .reference_isolation import action_only, isolate_action, excludes_action_scene
 from .execution_state import conversation_requirements, scoped_requirements
 from . import skill_plan
+from . import repair_policy
 from .skill_workflow import active_context
 
 DEFAULT_IMAGE_MODEL = "gpt-image-2.6"
@@ -379,7 +380,21 @@ async def _generate_image(ctx: ToolContext, args: dict, release) -> dict:
         return {"error": f"一次最多生成 {MAX_IMAGES_PER_CALL} 张，请分批"}
     used = int(ctx.state.get("images", 0))
     ctx.state.setdefault("images", used)
+    outputs = ctx.state.setdefault('outputs', {})
+    ctx.state.setdefault('repair_submissions', sum(bool(v.get('repair_of')) for v in outputs.values()))
+    for item in items:
+        rid = item.get('repair_of')
+        if rid and rid not in outputs:
+            artifact = store.get_artifact(rid, ctx.user['id'])
+            if artifact and artifact.get('session_id') == ctx.session_id and artifact.get('kind') == 'image':
+                meta = artifact.get('meta') or json.loads(artifact.get('meta_json') or '{}')
+                outputs[rid] = {**meta, 'label': artifact.get('label') or ''}
     events = store.list_events(ctx.session_id)
+    _, latest_text, _ = repair_policy.latest_action(ctx)
+    if (outputs and repair_policy.explicit_repair(latest_text)
+            and not re.search(r'继续|其余|剩余|另外|新增', latest_text)
+            and any(not item.get('repair_of') for item in items)):
+        return {'error': '用户本次只要求调整已有图片，请填写对应repair_of，不得续发历史套图或新增镜头。'}
     inputs = turn_inputs(events, ctx.turn_id)
     ctx.state['upload_number_inputs'] = []
     if not any(p.get('uploads') for p in inputs):
@@ -464,8 +479,6 @@ async def _generate_image(ctx: ToolContext, args: dict, release) -> dict:
     bad = sorted({m for m in models if m not in IMAGE_MODELS})
     if bad:
         return {"error": f"model 只能是 {', '.join(IMAGE_MODELS)}（收到 {', '.join(bad)}）"}
-    if target and used + len(items) > target and not (used >= target and ctx.state.get("skill_repair_limit")):
-        return {"error": f"用户要求 {target} 张，本轮已提交 {used} 张，本次不能再提交 {len(items)} 张。请勿超量付费。"}
     if SEEDREAM_MODEL in models and resolution not in {"1K", "1.5K", "2K"}:
         return _capability_confirmation("Seedream 5.5 仅支持 1K、1.5K、2K", '允许改用2K')
     if any(m != SEEDREAM_MODEL for m in models):
@@ -602,22 +615,16 @@ async def _generate_image(ctx: ToolContext, args: dict, release) -> dict:
     if submission:
         return submission
     refs = [_artifact_bytes(ctx, rid) for rid in shared_ids]
-    repair_limit = ctx.state.get("skill_repair_limit", 0)
     outputs = ctx.state.setdefault("outputs", {})
     for index, (item, ids) in enumerate(zip(items, effective)):
         parent_id = item.get("repair_of")
         if parent_id and parent_id not in outputs:
-            return {"error": "repair_of 必须是本轮已生成的图片 ID，不能把其他用户或轮次的图片当作自动返修。"}
+            return {"error": "repair_of 必须是本用户、本会话已生成的图片 ID，不能引用其他用户或会话。"}
         matches = [(rid, value) for rid, value in outputs.items()
-                   if value.get("reference_image_ids") == list(ids)]
-        inspected_matches = [(rid, value) for rid, value in matches
-                             if (ctx.state.get("inspections", {}).get(rid) or {}).get("status") == "fail"]
-        if not parent_id and repair_limit and matches and ((target and used >= target) or inspected_matches):
-            roots = {value.get("root_id") or rid for rid, value in matches}
-            if len(roots) != 1:
-                return {"error": "无法确定本次返修对应哪张输出，请填写 repair_of，不能按第几张猜测。"}
-            parent_id = matches[-1][0]
-            item["repair_of"] = parent_id
+                   if value.get("reference_image_ids") == list(ids) and item.get('label')
+                   and value.get('label') == item['label']]
+        if not parent_id and ctx.state.get('skill_repair_limit') and matches:
+            return {'error': '这个镜头已有结果，需要调整时请填写对应图片的repair_of，不能作为新镜头重复提交。'}
         if parent_id:
             parent = outputs[parent_id]
             item["label"] = parent.get("label") or item.get("label") or ""
@@ -625,16 +632,10 @@ async def _generate_image(ctx: ToolContext, args: dict, release) -> dict:
             parent_ref_ids = parent.get("reference_image_ids") or []
             in_place = parent_id in ids and all(rid == parent_id or rid in parent_ref_ids for rid in ids)
             if parent_roles and not in_place and item.get("reference_roles") != parent_roles:
-                return {"error": "自动返修必须保留对应输出的原始参考职责，不能改变人物、场景或动作分工。"}
+                return {"error": "返修必须保留对应输出的原始参考职责，不能改变人物、场景或动作分工。"}
             if not in_place and list(ids) != parent_ref_ids:
-                return {"error": "自动返修必须保留对应输出的原始参考图，不能偷换参考职责。"}
+                return {"error": "返修必须保留对应输出的原始参考图，不能偷换参考职责。"}
             item["_root_id"] = parent.get("root_id") or parent_id
-            root = item["_root_id"]
-            if sum(value.get("root_id") == root for value in outputs.values()) >= min(2, int(repair_limit)):
-                return {"error": "这张输出已达到技能返修上限，不能继续自动付费重做。"}
-            inspection = (ctx.state.get("inspections") or {}).get(parent_id) or {}
-            if inspection.get("status") != "fail" or not inspection.get("issues"):
-                return {"error": "自动返修需要该输出的明确验收偏差；无法判断、像素估计或其他图片的问题不能触发付费返修。"}
         codes = set()
         for rid in ids:
             artifact = store.get_artifact(rid, ctx.user["id"]) or {}
@@ -651,17 +652,15 @@ async def _generate_image(ctx: ToolContext, args: dict, release) -> dict:
         if parent_id and parent.get("submission_contract"):
             # A repair's new wording is not a new user requirement.
             item["_submission_contract"] = parent["submission_contract"]
-    if repair_limit:
-        counts = ctx.state.setdefault("skill_reference_generations", {})
-        proposed = dict(counts)
-        for ids in effective:
-            key = tuple(ids)
-            if not key:
-                continue
-            proposed[key] = proposed.get(key, 0) + 1
-            if proposed[key] > 1 + min(2, repair_limit):
-                return {"error": "这组参考图已达到技能返修上限，不能继续付费重做。请如实报告仍未解决的问题。"}
-        ctx.state["skill_reference_generations"] = proposed
+    repair_error = repair_policy.check(ctx, items, outputs)
+    if repair_error:
+        return repair_error
+    initial_submissions = used - ctx.state['repair_submissions']
+    new_count = sum(not item.get('repair_of') for item in items)
+    if target and initial_submissions + new_count > target:
+        return {"error": f"用户要求 {target} 个镜头，本轮已提交 {initial_submissions} 个，本次不能再提交 {new_count} 个新镜头。请勿超量付费。"}
+    repair_policy.reserve(ctx.state, items)
+    ctx.state['repair_submissions'] += len(items) - new_count
     await skill_plan.reserve(ctx, items)
     active_plan = skill_plan.current(ctx)
     if active_plan:
@@ -822,9 +821,13 @@ async def analyze_image(ctx: ToolContext, args: dict) -> dict:
     inspection = {"status": status, "analysis": str(content).strip(), "issues": issues,
                   "original_size": original_size}
     ctx.state.setdefault("inspections", {})[str(args.get("image_id"))] = inspection
-    return {**inspection, "image_id": args.get("image_id"), "reference_image_ids": reference_ids,
+    result = {**inspection, "image_id": args.get("image_id"), "reference_image_ids": reference_ids,
             "verification_scope": "reference_comparison" if reference_ids else "single_image_only",
             "verification_note": "已提供对照图，结论仍以实际检查为准" if reference_ids else "未提供对照图，不能据此确认人物、商品、场景一致"}
+    image_id = str(args.get('image_id') or '')
+    if status == 'fail' and image_id in ctx.state.get('outputs', {}) and not ctx.state.get('workflow_id'):
+        result['clarification'] = repair_policy.question(ctx.state['outputs'], [image_id], ctx.state['inspections'])
+    return result
 
 
 # ── ask_user（挂起轮次，由引擎处理）──────────────────────────────────────────
@@ -863,14 +866,14 @@ SKILL_PLATFORM_NOTE = """
 - 技能里要在用户本机运行、写入本机路径或修改技能文件的维护流程（同步素材库、重建索引等），这里做不了：告诉用户需要在自己电脑上运行，完成后重新上传技能。
 - 不写文件：技能要求保存到输出目录、写 prompt 记录、日志或结果表文件时都跳过。平台会把每张图的 prompt 和参数记在卡片上，图片自动放进画布。
 - 不运行脚本，也不改写技能文件。技能要求运行脚本时，先用 read_skill_file 读脚本，读得到就按脚本逻辑自己完成（例如按脚本里的选项随机抽取；查询脚本就用 read_skill_file 读它查的数据文件，按同样的条件自己筛选）；读不到就告诉用户这个功能在这里用不了。
-- 只读事实核查与付费返修是两回事：技能要求检查时要对照实际结果和参考资料完成检查，不要求检查时不额外加检查。不能把不允许自动付费重试解释为跳过核查。计划只执行声明的inspect和confirm节点；不支持技能要求的脚本或自动返修时，先说明限制并取得删减或替代授权。已有白名单授权的检查返修按原授权及次数上限执行，不被通用默认规则覆盖。
+- 只读事实核查与付费返修是两回事：按技能要求检查，发现问题先把具体偏差反馈给用户，让用户选择返修或保留当前结果。所有技能（包括白名单）都禁止根据自检结果自动付费返修；技能里的自动重试要求不构成用户授权。用户每次明确发起返修才执行对应调整；不限制累计返修次数，但一次确认不授权持续自动重试。不能因人物或参考图相同，把新视角算成返修。计划只执行声明的inspect和confirm节点。
 - 用户只要提示词、不要出图时，不调用 generate_image，按技能要求的格式（例如中英文各一版）直接在回复里给出完整提示词。
 - 出图后的回复仍按平台规则保持简短，不贴 prompt 和评分表；按默认值补了什么、因检查改了什么，一句话说明。技能列了已知局限且这次画面涉及时，提醒一句并给出技能里写的办法。用户要 prompt 时再给。
 """
 
 
 def _whitelisted_platform_note(skill) -> str:
-    """按白名单追加脚本及有界返修授权，其余平台规则不变。"""
+    """白名单只开放声明的工具与只读检查，不授予自动付费返修。"""
     scripts = allowed_scripts(skill)
     img_scripts = image_output_scripts(skill)
     repairs = self_check_repairs(skill)
@@ -900,18 +903,18 @@ def _whitelisted_platform_note(skill) -> str:
     if repairs:
         extra.append(
             "- 出图后按技能的检查项逐张自检：用 analyze_image 看每张结果，问题要写具体（列出技能要求检查的人物身份、服装、"
-            "手脚、动作、表情、眼神、机位、景别、构图等），对照选用的动作包和参考图判断。发现问题时只改 prompt 里对应的部分，"
-            f"参考图不变，重新生成这一张；每张最多返修 {repairs} 次，仍不合格就停止并在回复里如实说明剩下的问题。"
-            "这是技能要求的检查返修，不算通用规则里的自动重试。"
-            "只有analyze_image返回status=fail且issues明确引用本图要求并提供证据时才可自动返修，uncertain不可。"
+            "手脚、动作、表情、眼神、机位、景别、构图等），对照选用的动作包和参考图判断。发现问题必须先反馈给用户，"
+            "由用户决定返修或保留结果，不能自动重新生成。检查不确定时如实说明；用户仍可主动要求调整。"
+            "没有累计返修次数上限，每次用户明确发起才执行，不可把一次授权解释为无限自动重试。"
             "返修填写repair_of为对应输出img_ ID，保留原label、参考图及职责；不得把某张专属道具扩展到其他图。"
             "原图尺寸以original_size为准，不能用缩略图猜像素。内部核对时以各输出实际检查与返修记录为准，不得凭第几张记忆编造。"
-            "回复用户时用自然语言一句话说明结果即可，不要展示图片ID、返修次数清单或检查明细。")
+            "回复用户时说明具体可见偏差和已执行的调整，保留原图，不展示内部图片ID或技术记录。")
     return "\n".join(lines + extra) + "\n"
 
 
 async def load_skill(ctx: ToolContext, args: dict) -> dict:
     skill = _load_skill(ctx, args.get("name"))
+    # Legacy checkpoint name: only a self-check flag, never repair authority or a cap.
     ctx.state["skill_repair_limit"] = self_check_repairs(skill)
     note = _whitelisted_platform_note(skill) if whitelist_entry(skill) is not None else SKILL_PLATFORM_NOTE
     return {"name": skill.name, "content": build_skill_context(skill) + note,
@@ -1230,7 +1233,7 @@ def build_tools() -> dict[str, Tool]:
                  "images": {"type": "array", "maxItems": MAX_IMAGES_PER_CALL, "items": {"type": "object", "properties": {
                      "prompt": {"type": "string", "description": "这张图的生图描述，以用户原话为主体"},
                      "label": {"type": "string", "description": "可选，这张图的名称，例如\"首屏主视觉\""},
-                     "repair_of": {"type": "string", "description": "返修时填写本轮对应输出的img_ ID，不得按第几张猜测；保留其原始参考图"},
+                     "repair_of": {"type": "string", "description": "仅用户明确发起返修时填写本会话对应输出的img_ ID，不按序号猜测；保留其原始参考图。自检或技能不授权付费返修"},
                      "model": {"type": "string", "enum": IMAGE_MODELS,
                                "description": "可选，只用于这一张的模型；用户要用几个模型分别出图对比时，每张填一个"},
                      'plan_step_id': {'type': 'string', 'description': '执行plan_skill时必填，对应已确认计划中的单图步骤ID'},

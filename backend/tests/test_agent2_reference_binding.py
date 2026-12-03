@@ -79,15 +79,15 @@ class ReferenceBindingTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("error", result)
         save.assert_not_called()
 
-    async def test_skill_repair_limit_blocks_even_autonomous_extra_calls(self):
+    async def test_old_reference_counter_does_not_block_a_new_view(self):
         ctx = self.context()
         ctx.state.update(skill_repair_limit=2, skill_reference_generations={("scene",): 3})
         with patch.object(tools, "check_reference_roles", AsyncMock(return_value=None)), \
-             patch.object(tools, "_generate_one", AsyncMock()) as generate:
+             patch.object(tools, "_generate_one", AsyncMock(return_value={'id': 'new_view', 'index': 0})) as generate:
             result = await tools.generate_image(ctx, {"images": [
                 {"prompt": "same scene", "reference_image_ids": ["scene"]}]})
-        self.assertIn("返修上限", result["error"])
-        generate.assert_not_called()
+        self.assertNotIn('error', result)
+        generate.assert_awaited_once()
 
     async def test_generated_inspection_uses_roles_without_mutating_repair_state(self):
         ctx = self.context()

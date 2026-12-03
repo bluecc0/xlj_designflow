@@ -153,7 +153,7 @@ async def declare(ctx, args: dict) -> dict:
     name = str(args.get('name') or '')
     _load_skill(ctx, name)
     if ctx.state.get('skill_repair_limit', 0):
-        return {'summary': '该流程已有平台授权的核查返修执行机制，按原技能及授权上限执行；不使用执行记录工具去删减返修或增加人工确认。',
+        return {'summary': '该流程使用技能自检与脚本执行机制；按技能检查，反馈偏差后由用户决定是否返修，不自动付费重做。',
                 'recording': 'existing_authorized_executor'}
     old = current(ctx)
     if old and any(sid not in old['outputs'] for sid in old['reserved']):
@@ -301,7 +301,7 @@ def delivery_text(plan: dict) -> str:
 
 async def advance(ctx_base: dict, tools: dict, messages: list, emit) -> dict | None:
     """Inspect once and return a real confirmation, without automatic paid repairs."""
-    if not ctx_base['state'].get('workflow_id') or diagnostic_request(ctx_base['state'].get('request', '')):
+    if not ctx_base['state'].get('workflow_id') or diagnostic_request(ctx_base['state'].get('current_request', ctx_base['state'].get('request', ''))):
         return None
     from types import SimpleNamespace
     from .engine import _run_tool

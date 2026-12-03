@@ -34,7 +34,7 @@ class SkillPlanTests(unittest.TestCase):
         self.original = store.create_artifact(session_id=self.session['id'], user_id=self.user['id'], kind='upload',
             url='/original.png', path=str(self.path), label='原始人物')
         mock(service, '_user_skill_dir', lambda user: None)
-        mock(service, '_build_turn_system_prompt', lambda *args: 'test')
+        mock(service, '_build_turn_system_prompt', lambda *args, **kwargs: 'test')
         mock(tools, '_load_skill', lambda ctx, name: SimpleNamespace(name=name, content=CONTENT))
         mock(tools, 'check_reference_roles', AsyncMock(return_value=None))
         mock(tools.memory, 'list_memories', lambda uid: [])

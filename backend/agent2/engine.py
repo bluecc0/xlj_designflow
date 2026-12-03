@@ -31,6 +31,7 @@ from ..model_routing import (
 from .image_constraints import requested_image_count
 from .execution_state import contradicts_output_facts, user_facing_output_summary
 from .request_intent import diagnostic_request
+from .repair_policy import current_request, explicit_repair
 
 logger = logging.getLogger(__name__)
 
@@ -107,12 +108,13 @@ def reconcile_submission_state(state: dict, events: list[dict], turn_id: str) ->
                      submission_blocked=True)
 
 
-_IMAGE_ACTION = re.compile(r"生图|出图|输出图片|生成.{0,30}(?:图|海报|lookbook)|去除.{0,20}人物|"
+_IMAGE_ACTION = re.compile(r"返修|重做|生图|出图|输出图片|生成.{0,30}(?:图|海报|lookbook)|去除.{0,20}人物|"
                            r"(?:调整|修改|替换|更换|去掉|删除|移除|换成).{0,40}(?:图|人物|背景|场景|光影|色彩|服装)|"
                            r"(?:图|人物|背景|场景).{0,40}(?:调整为|换成|替换|去除)|抠图|扩图|放大.{0,10}图", re.I)
 _LOOKUP_ONLY = re.compile(r"(?:不要|不用|别|无需|不必).{0,8}(?:生成|生图|出图|重做)|"
                           r"我的图呢|图在哪|哪里下载|是否完成|做好了吗|之前是不是|怎么(?:使用|操作|生图|出图)")
-_READ_ONLY_REQUEST = re.compile(r"只(?:要|写|看|给).{0,8}(?:提示词|文案)|先别做|取消.{0,8}(?:生图|任务)|停止生成")
+_READ_ONLY_REQUEST = re.compile(r"只(?:要|写|看|给).{0,8}(?:提示词|文案)|先别做|取消.{0,8}(?:生图|任务)|停止生成|"
+                                r"^\s*(?:保留当前结果[，,]?\s*)?(?:不要返修|不返修|不重做)[。！!\s]*$")
 
 
 def _no_new_image_work(request: str) -> bool:
@@ -365,8 +367,10 @@ async def run_loop(
     execution_succeeded = bool(state.get("execution_succeeded"))
     generated_ids: set[str] = set(state.get("generated_ids") or [])
     submission_blocked = bool(state.get("submission_blocked"))
-    request = str(ctx_base.get("state", {}).get("request") or next(
+    request = str(state.get('request') or next(
         (m.get("content") or "" for m in reversed(messages) if m.get("role") == "user"), ""))
+    if _no_new_image_work(current_request(state)) or explicit_repair(current_request(state)):
+        request = current_request(state)
     note: dict | None = None
     async def workflow_pause(question: dict, ignored: list | None = None):
         for extra in ignored or []:
@@ -525,7 +529,7 @@ async def run_loop(
                 await emit("message.delta", {"text": final_text})
             return TurnResult(status="done", messages=messages, text=final_text)
 
-        if step.text and not (state.get('workflow_id') and any(c['name'] == 'ask_user' for c in step.tool_calls)):
+        if step.text and not any(c['name'] in _IMAGE_EXECUTORS or c['name'] == 'ask_user' for c in step.tool_calls):
             await emit("message.delta", {"text": step.text})
         suspending = [c for c in step.tool_calls if tools.get(c["name"]) and tools[c["name"]].suspends]
         normal = [c for c in step.tool_calls if c not in suspending]
@@ -600,7 +604,10 @@ async def run_loop(
         # the planning model to remember to ask the user on its next step.
         clarification = next((json.loads(content).get("clarification") for content in results
                               if isinstance(json.loads(content), dict) and json.loads(content).get("clarification")), None)
-        if clarification and not suspending:
+        if clarification and (not suspending or clarification.get('confirmation_type') == 'repair'):
+            for extra in suspending:
+                messages.append({'role': 'tool', 'tool_call_id': extra['id'],
+                                 'content': json.dumps({'error': '已使用实际检查结果提问，重复问题已忽略'}, ensure_ascii=False)})
             call_id = f"clarify_{time.time_ns()}"
             messages.append({"role": "assistant", "content": None, "tool_calls": [{
                 "id": call_id, "type": "function", "function": {"name": "ask_user",

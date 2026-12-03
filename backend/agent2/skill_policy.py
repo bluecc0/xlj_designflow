@@ -34,7 +34,7 @@ def skill_allowed(user_id: str, request: str, name: str, selected: str = '') -> 
 
 
 def rejection(user_id: str, state: dict, name: str, *, tool: str = '') -> dict | None:
-    request = state.get('request', '')
+    request = state.get('current_request', state.get('request', ''))
     prohibited = any(_DENY.search(c) for c in re.split(r'[。！？\n;；]', request)
                      if _SKILL.search(c) or (name and name.lower() in c.lower()))
     active = (state.get('skill_context') or {}).get('skills') or {}

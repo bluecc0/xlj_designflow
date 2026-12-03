@@ -124,10 +124,11 @@ class SkillWhitelistTest(unittest.TestCase):
         note = _whitelisted_platform_note(self.skill)
         self.assertIn("run_skill_script", note)
         self.assertIn("scripts/query.py", note)
-        self.assertIn("最多返修 2 次", note)
+        self.assertIn("没有累计返修次数上限", note)
+        self.assertIn("不能自动重新生成", note)
         self.assertNotIn("- 不运行脚本", note)
         self.assertIn("只读事实核查与付费返修是两回事", note)
-        self.assertIn("已有白名单授权的检查返修按原授权及次数上限执行", note)
+        self.assertIn("所有技能（包括白名单）都禁止根据自检结果自动付费返修", note)
         # 其余平台规则保留
         self.assertIn("- 不写文件", note)
         self.assertIn("- 不运行脚本", SKILL_PLATFORM_NOTE)

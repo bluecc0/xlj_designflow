@@ -11417,9 +11417,9 @@ const agent2Reduce = function (msgs, ev) {
       }
     case 'message.reset':
       {
-        if (p.draft_only) return list;
-        var tail = list[list.length - 1];
-        return tail && tail.a2Text && !tail.a2Closed ? list.slice(0, -1) : list;
+        // Drafts are buffered by the server. Never retract an already visible reply,
+        // including while replaying old events that lack the draft_only marker.
+        return list;
       }
     case 'tool.started':
       return list.map(function (m) {
@@ -11543,12 +11543,20 @@ const agent2Reduce = function (msgs, ev) {
             }) : m;
           });
         }
-        return list.map(function (m, i) {
+        var closed = list.map(function (m, i) {
           return i === fi ? Object.assign({}, m, {
-            text: p.text,
             a2Closed: true
           }) : m;
         });
+        if (agent2StripNext(list[fi].text) === agent2StripNext(p.text)) return closed;
+        return closed.concat([{
+          who: 'ai',
+          meta: 'Agent',
+          a2Text: true,
+          a2Closed: true,
+          a2Raw: p.text,
+          text: agent2StripNext(p.text)
+        }]);
       }
     case 'turn.failed':
     case 'turn.cancelled':

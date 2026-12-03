@@ -219,6 +219,7 @@ class UseSkillImageTest(unittest.TestCase):
         async def fake_one(ctx, index, item, **kw):
             return {"index": index, "id": "img_repaired_1", "url": "/x"}
 
+        store.append_event(self.ctx.session_id, self.ctx.turn_id, 'input.answered', {'answer': '返修A1 正面头像，整理发丝'})
         with patch.object(a2tools, "_generate_one", fake_one):
             res_only_parent = asyncio.run(a2tools.generate_image(self.ctx, {"images": [{
                 "prompt": "仅整理发丝，保持人物五官与光线不变",
@@ -228,6 +229,7 @@ class UseSkillImageTest(unittest.TestCase):
         self.assertNotIn("error", res_only_parent, res_only_parent)
         self.assertEqual(len(res_only_parent.get("images") or []), 1)
 
+        store.append_event(self.ctx.session_id, self.ctx.turn_id, 'input.answered', {'answer': '再返修A1 正面头像，整理发丝'})
         with patch.object(a2tools, "_generate_one", fake_one):
             res_with_orig = asyncio.run(a2tools.generate_image(self.ctx, {"images": [{
                 "prompt": "仅整理发丝，保持人物五官与光线不变",
