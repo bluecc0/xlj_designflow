@@ -116,7 +116,11 @@ class UseSkillImageTest(unittest.TestCase):
 
     def test_model_card_set_assemble_script_end_to_end(self):
         repo_root = Path(__file__).resolve().parents[2]
-        skill = a2tools.load_agent_skill(str(repo_root / "skills"), repo_root, "model-card-set")
+        # 普通用户不可加载隐藏中的 model-card-set，仅管理员可加载测试
+        self.assertIsNone(a2tools.load_agent_skill(str(repo_root / "skills"), repo_root, "model-card-set"))
+        skill = a2tools.load_agent_skill(
+            str(repo_root / "skills"), repo_root, "model-card-set", include_hidden=True,
+        )
         self.assertIsNotNone(skill)
         img_ids = []
         for idx, (w, h, color) in enumerate([(80, 120, "gray"), (60, 80, "silver"), (90, 160, "lightgray")]):

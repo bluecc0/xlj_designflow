@@ -188,14 +188,26 @@ def _iter_skills(raw_paths: str | None, root_dir: Path, user_skill_dir: Path | N
                 yield skill
 
 
-def list_agent_skills(raw_paths: str | None, root_dir: Path, user_skill_dir: Path | None = None) -> list[dict[str, Any]]:
+def is_skill_hidden(skill: AgentSkill) -> bool:
+    """系统 Skill 在 frontmatter 声明 hidden: true 时仅对管理员可见（测试中不向普通用户展示）。"""
+    return skill.scope == "system" and skill.metadata.get("hidden") is True
+
+
+def list_agent_skills(
+    raw_paths: str | None,
+    root_dir: Path,
+    user_skill_dir: Path | None = None,
+    include_hidden: bool = False,
+) -> list[dict[str, Any]]:
     skills = []
     seen: set[str] = set()
     for skill in _iter_skills(raw_paths, root_dir, user_skill_dir):
         if skill.name in seen:
             continue
+        if not include_hidden and is_skill_hidden(skill):
+            continue
         seen.add(skill.name)
-        skills.append({
+        item = {
             "name": skill.name,
             "title": skill.title,
             "description": skill.description,
@@ -204,18 +216,29 @@ def list_agent_skills(raw_paths: str | None, root_dir: Path, user_skill_dir: Pat
             "tags": skill.metadata.get("tags") if isinstance(skill.metadata.get("tags"), list) else [],
             "references": skill.references,
             "scope": skill.scope,
-        })
+        }
+        if is_skill_hidden(skill):
+            item["hidden"] = True
+        skills.append(item)
     # 系统 Skill 在前，用户 Skill 在后，各自按名称排序
     skills.sort(key=lambda item: (item["scope"] != "system", item["name"]))
     return skills
 
 
-def load_agent_skill(raw_paths: str | None, root_dir: Path, name: str, user_skill_dir: Path | None = None) -> AgentSkill | None:
+def load_agent_skill(
+    raw_paths: str | None,
+    root_dir: Path,
+    name: str,
+    user_skill_dir: Path | None = None,
+    include_hidden: bool = False,
+) -> AgentSkill | None:
     clean_name = str(name or "").strip()
     if not _SAFE_NAME_RE.match(clean_name):
         return None
     for skill in _iter_skills(raw_paths, root_dir, user_skill_dir):
         if skill.name == clean_name:
+            if not include_hidden and is_skill_hidden(skill):
+                continue
             return skill
     return None
 

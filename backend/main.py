@@ -4273,7 +4273,10 @@ def _load_active_skill_context(
     clean = str(skill_name or "").strip()
     if not clean:
         return "", None
-    skill = load_agent_skill(settings.agent_skill_paths, settings.root_dir, clean, _user_skill_dir(user))
+    skill = load_agent_skill(
+        settings.agent_skill_paths, settings.root_dir, clean, _user_skill_dir(user),
+        include_hidden=_is_admin(user),
+    )
     if not skill:
         raise HTTPException(404, f"技能「{clean}」不存在或已删除")
     # 有参考图时带哪些 reference 由 Skill 自己在 frontmatter 的 references_with_image 里声明
@@ -4299,7 +4302,12 @@ def _load_active_skill_context(
 @app.get("/agent-skills")
 async def agent_skills_endpoint(request: Request):
     user = _current_user(request)
-    return {"skills": list_agent_skills(settings.agent_skill_paths, settings.root_dir, _user_skill_dir(user))}
+    return {
+        "skills": list_agent_skills(
+            settings.agent_skill_paths, settings.root_dir, _user_skill_dir(user),
+            include_hidden=_is_admin(user),
+        )
+    }
 
 
 @app.post("/agent-skills")
@@ -4314,7 +4322,7 @@ async def agent_skill_upload_endpoint(
     data = await file.read(MAX_SKILL_UPLOAD_BYTES + 1)
     system_skills = {
         item["name"]: item["title"]
-        for item in list_agent_skills(settings.agent_skill_paths, settings.root_dir)
+        for item in list_agent_skills(settings.agent_skill_paths, settings.root_dir, include_hidden=True)
     }
     try:
         name, warnings = install_user_skill(
@@ -4323,7 +4331,9 @@ async def agent_skill_upload_endpoint(
     except SkillUploadError as exc:
         raise HTTPException(exc.status_code, str(exc)) from exc
     skill = next(
-        item for item in list_agent_skills(settings.agent_skill_paths, settings.root_dir, user_dir)
+        item for item in list_agent_skills(
+            settings.agent_skill_paths, settings.root_dir, user_dir, include_hidden=_is_admin(user),
+        )
         if item["name"] == name
     )
     log_operation(user_id=user["id"], username=user.get("username", ""), action="skill_upload",

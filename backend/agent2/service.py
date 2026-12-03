@@ -103,7 +103,7 @@ def settle_tool_calls(convo: list[dict], note: str = INTERRUPTED_NOTE) -> list[d
     return out
 
 
-def _build_turn_system_prompt(skill_dir, user_id: str) -> str:
+def _build_turn_system_prompt(skill_dir, user_id: str, *, include_hidden_skills: bool = False) -> str:
     mem_index = memory.memory_index(user_id)
     if build_system_prompt is not _prompts.build_system_prompt:
         return build_system_prompt(skill_dir, mem_index)
@@ -120,12 +120,24 @@ def _build_turn_system_prompt(skill_dir, user_id: str) -> str:
         default_model=pref_model,
         memory_model=mem_model,
         forbidden_models=forbidden,
+        include_hidden_skills=include_hidden_skills,
     )
 
 
-async def _prepare_with_memory(context, messages: list[dict], force: bool, user_id: str, skill_dir):
+async def _prepare_with_memory(
+    context,
+    messages: list[dict],
+    force: bool,
+    user_id: str,
+    skill_dir,
+    *,
+    include_hidden_skills: bool = False,
+):
     # Refresh before every decision, including tool continuations and overflow retries.
-    messages[0] = {"role": "system", "content": _build_turn_system_prompt(skill_dir, user_id)}
+    messages[0] = {
+        "role": "system",
+        "content": _build_turn_system_prompt(skill_dir, user_id, include_hidden_skills=include_hidden_skills),
+    }
     return await context.prepare(messages, force)
 
 
@@ -147,7 +159,13 @@ async def _drive(*, user: dict, session: dict, turn_id: str, messages: list[dict
     async def publish(event: dict) -> None:
         await queue.put(event)
 
-    system = {"role": "system", "content": _build_turn_system_prompt(_user_skill_dir(user), user["id"])}
+    is_admin = bool(isinstance(user, dict) and user.get("role") == "admin")
+    system = {
+        "role": "system",
+        "content": _build_turn_system_prompt(
+            _user_skill_dir(user), user["id"], include_hidden_skills=is_admin,
+        ),
+    }
     context = ContextManager(session, emit)
 
     full = [system] + messages
@@ -162,7 +180,9 @@ async def _drive(*, user: dict, session: dict, turn_id: str, messages: list[dict
             await skill_plan.record_answer(session_id, turn_id, plan['pending'], request)
 
     async def prepare(msgs, force=False):
-        view = await _prepare_with_memory(context, msgs, force, user["id"], _user_skill_dir(user))
+        view = await _prepare_with_memory(
+            context, msgs, force, user["id"], _user_skill_dir(user), include_hidden_skills=is_admin,
+        )
         if diagnostic_request(request):
             names = list((state.get('skill_context') or {}).get('skills') or {})
             view = view + [{'role': 'system', 'content':

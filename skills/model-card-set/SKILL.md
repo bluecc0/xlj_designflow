@@ -1,5 +1,6 @@
 ---
 name: model-card-set
+hidden: true
 description: 基于一张已有的模特正面图，按样张的专业棚拍规范生成整套数字模卡：A 版灰底模卡总览（主视觉半身、正面/左3/4/右3/4/纯侧面头像、全身正面与侧面、信息栏）和 B 版白底转面序列（每个发型或表情一套 4 视角头肩像）。含视角、布光、构图、验收标准。适用于：用户提到模特卡、数字模卡、AI 模特、三视图、转面、发型表情测试、模特裂变、正面图扩展成一套、山野轻户外、城市轻户外、27SS 模特，或给出一张模特正面图并希望"出模卡""出三视图""换发型/换表情"。A tool-agnostic workflow for turning one front-view model image into a full studio-style digital model card set.
 ---
 

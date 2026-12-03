@@ -144,6 +144,7 @@ def build_system_prompt(
     default_model: str = "",
     memory_model: str | None = None,
     forbidden_models: set[str] | None = None,
+    include_hidden_skills: bool = False,
 ) -> str:
     pref_block = ""
     if default_model:
@@ -155,7 +156,11 @@ def build_system_prompt(
             note = "当本轮未指定模型且用户记忆未指定其他模型偏好时生效；调用 generate_image 不传 model 会自动使用它"
         pref_block = f"\n## 个人中心默认设置\n- 默认生图模型：{default_model}（{note}）\n"
     prompt = SYSTEM_PROMPT + MEMORY_RULES + (memory_index or "（暂无记忆）") + "\n" + pref_block
-    skills = list_agent_skills(settings.agent_skill_paths, settings.root_dir, user_skill_dir)
+    skills = (
+        list_agent_skills(settings.agent_skill_paths, settings.root_dir, user_skill_dir, include_hidden=True)
+        if include_hidden_skills
+        else list_agent_skills(settings.agent_skill_paths, settings.root_dir, user_skill_dir)
+    )
     if not skills:
         return prompt
     lines = [f"- {s['name']}：{s['title']}。{(s.get('description') or '')[:200]}" for s in skills]

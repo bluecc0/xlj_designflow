@@ -836,8 +836,11 @@ async def ask_user(ctx: ToolContext, args: dict) -> dict:  # 不会被直接执�
 # ── 技能 ──────────────────────────────────────────────────────────────────────
 
 def _load_skill(ctx: ToolContext, name: str):
-    skill = load_agent_skill(settings.agent_skill_paths, settings.root_dir, str(name or "").strip(),
-                             _main()._user_skill_dir(ctx.user))
+    is_admin = bool(isinstance(ctx.user, dict) and ctx.user.get("role") == "admin")
+    skill = load_agent_skill(
+        settings.agent_skill_paths, settings.root_dir, str(name or "").strip(),
+        _main()._user_skill_dir(ctx.user), include_hidden=is_admin,
+    )
     if not skill:
         raise ValueError(f"技能 {name} 不存在")
     return skill
