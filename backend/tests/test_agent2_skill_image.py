@@ -128,6 +128,18 @@ class UseSkillImageTest(unittest.TestCase):
             )
             img_ids.append(art["id"])
         with patch.object(a2tools, "_load_skill", lambda ctx, name: skill):
+            # 默认纯图拼合（无底部信息栏、无水印）：2687x1200
+            clean_res = asyncio.run(a2tools.run_skill_script(self.ctx, {
+                "name": "model-card-set",
+                "script": "scripts/assemble_card.py",
+                "args": [
+                    "--layout", "card",
+                    "--hero", img_ids[0], "--head-front", img_ids[1], "--full-front", img_ids[2],
+                    "--out", "{output_file}",
+                ],
+                "output_label": "A 版模卡总览",
+            }))
+            # 显式传入 --name 时仍支持带底部信息栏：2687x1396
             res = asyncio.run(a2tools.run_skill_script(self.ctx, {
                 "name": "model-card-set",
                 "script": "scripts/assemble_card.py",
@@ -139,6 +151,11 @@ class UseSkillImageTest(unittest.TestCase):
                 ],
                 "output_label": "小葵 A 版模卡总览",
             }))
+        self.assertEqual(clean_res.get("exit_code"), 0, clean_res)
+        self.assertEqual(len(clean_res.get("images") or []), 1)
+        clean_art = store.get_artifact(clean_res["images"][0]["id"], "u1")
+        with Image.open(clean_art["path"]) as im:
+            self.assertEqual(im.size, (2687, 1200))
         self.assertEqual(res.get("exit_code"), 0, res)
         self.assertEqual(len(res.get("images") or []), 1)
         out_id = res["images"][0]["id"]
