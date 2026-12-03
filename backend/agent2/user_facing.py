@@ -271,6 +271,18 @@ def sanitize_event_for_client(event: dict) -> dict:
             # 内部步骤工具不向浏览器下发技能全文、脚本原始输出、看图内部验收 JSON 或路径 nearby 提示；保留技能名等基础信息
             if tool in INTERNAL_STEP_TOOLS:
                 for key in _INTERNAL_STEP_STRIP_KEYS:
+                    if key == "images" and isinstance(clean_result.get("images"), list):
+                        # 仅保留带可访问 url 的成品图（如 run_skill_script 拼版结果）；剥离无 url 的内部参考图（如 use_skill_image）
+                        public_images = [
+                            {k: img[k] for k in ("id", "url", "label") if k in img}
+                            for img in clean_result["images"]
+                            if isinstance(img, dict) and img.get("url")
+                        ]
+                        if public_images:
+                            clean_result["images"] = public_images
+                        else:
+                            clean_result.pop("images", None)
+                        continue
                     clean_result.pop(key, None)
             elif isinstance(clean_result.get("failed"), list):
                 clean_failed = []

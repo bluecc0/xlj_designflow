@@ -18,7 +18,7 @@ from typing import Sequence
 from urllib.parse import quote
 
 from ..agent_skill_loader import SKILL_CONTEXT_MAX_CHARS, build_skill_context, load_agent_skill, load_reference_text
-from ..ai_image import GPT_IMAGE_26_MODELS, compress_image_to_data_url, save_user_refs, wants_gif_output
+from ..ai_image import GPT_IMAGE_26_MODELS, _safe_user_id, compress_image_to_data_url, save_user_refs, wants_gif_output
 from ..ai_job_recovery import execute_image_job
 from ..character_cards import build_character_prompt
 from ..config import settings
@@ -501,7 +501,19 @@ async def _generate_image(ctx: ToolContext, args: dict, release) -> dict:
         uploads = [u for u in payload.get("uploads", []) if u.get("kind") != "table"]
         text = str(payload.get("text") or payload.get("answer") or "")
         required.update(numbered_references(text, uploads))
+    existing_outputs = ctx.state.get("outputs") or {}
+
+    def _is_in_place_repair(item: dict, ids: Sequence[str]) -> bool:
+        parent_id = item.get("repair_of")
+        if not parent_id or parent_id not in existing_outputs:
+            return False
+        orig_ids = (existing_outputs[parent_id] or {}).get("reference_image_ids") or []
+        return parent_id in ids and all(rid == parent_id or rid in orig_ids for rid in ids)
+
     supplied = {rid for ids in effective for rid in ids}
+    for item, ids in zip(items, effective):
+        if _is_in_place_repair(item, ids):
+            supplied.update((existing_outputs[item["repair_of"]] or {}).get("reference_image_ids") or [])
     if required - supplied:
         ctx.state["images"] = used
         return {"error": "遗漏本轮用户明确指定的参考图：" + "、".join(sorted(required - supplied))
@@ -510,13 +522,16 @@ async def _generate_image(ctx: ToolContext, args: dict, release) -> dict:
         # A repair is checked against its original accepted input contract.
         if item.get("repair_of"):
             parent_id = item["repair_of"]
-            original = (ctx.state.get("outputs") or {}).get(parent_id)
+            original = existing_outputs.get(parent_id)
             orig_ids = (original or {}).get("reference_image_ids") or []
             # 允许两种返修方式：原参考图重生成，或基于待修结果图本身做局部精修（例如发丝整理）
             in_place_ok = parent_id in ids and all(rid == parent_id or rid in orig_ids for rid in ids)
             if not original or (orig_ids != list(ids) and not in_place_ok):
                 return {"error": "返修对象或参考图不匹配，请使用本轮对应输出的真实 ID 和原始参考图。"}
-    if len(required) == 1 and any(not required <= set(ids) for ids in effective):
+    if len(required) == 1 and any(
+        not required <= set(ids) and not _is_in_place_repair(item, ids)
+        for item, ids in zip(items, effective)
+    ):
         ctx.state["images"] = used
         return {"error": "本轮只明确指定了一张参考图，每张输出都必须携带：" + "、".join(sorted(required))
                 + "。不同输出使用不同参考图时，请按对应关系分批调用。"}
@@ -607,10 +622,11 @@ async def _generate_image(ctx: ToolContext, args: dict, release) -> dict:
             parent = outputs[parent_id]
             item["label"] = parent.get("label") or item.get("label") or ""
             parent_roles = (parent.get("submission_contract") or {}).get("reference_roles")
-            in_place = parent_id in ids
+            parent_ref_ids = parent.get("reference_image_ids") or []
+            in_place = parent_id in ids and all(rid == parent_id or rid in parent_ref_ids for rid in ids)
             if parent_roles and not in_place and item.get("reference_roles") != parent_roles:
                 return {"error": "自动返修必须保留对应输出的原始参考职责，不能改变人物、场景或动作分工。"}
-            if list(ids) != parent.get("reference_image_ids"):
+            if not in_place and list(ids) != parent_ref_ids:
                 return {"error": "自动返修必须保留对应输出的原始参考图，不能偷换参考职责。"}
             item["_root_id"] = parent.get("root_id") or parent_id
             root = item["_root_id"]
@@ -898,24 +914,28 @@ _BARE_IMG_ID_RE = re.compile(r"^img_[A-Za-z0-9_-]+$")
 
 
 def _resolve_script_image_args(ctx: ToolContext, raw_args: list, *, allow_bare_ids: bool) -> tuple[dict[str, Path], str | None]:
-    """把脚本参数里的 {image:img_xxx}（以及图片输出脚本的裸 img_xxx）解析为当前用户有权访问的本地路径。"""
+    """把脚本参数里的 {image:img_xxx}（以及图片输出脚本的裸 img_xxx 或 --flag=img_xxx）解析为当前用户有权访问的本地路径。"""
     resolved: dict[str, Path] = {}
     for item in raw_args:
         token = str(item)
-        match = _IMAGE_ARG_RE.match(token)
-        if match:
-            img_id = match.group(1).strip()
-        elif allow_bare_ids and _BARE_IMG_ID_RE.match(token):
-            img_id = token
-        else:
-            continue
-        artifact = store.get_artifact(img_id, ctx.user["id"])
-        if not artifact:
-            return {}, f"找不到图片 {img_id}，请使用对话里出现过的图片 ID"
-        path = Path(artifact["path"])
-        if not path.is_file():
-            return {}, f"图片 {img_id} 的文件已不存在"
-        resolved[token] = path
+        candidates = [token]
+        if token.startswith("--") and "=" in token:
+            candidates.append(token.split("=", 1)[1])
+        for cand in candidates:
+            match = _IMAGE_ARG_RE.match(cand)
+            if match:
+                img_id = match.group(1).strip()
+            elif allow_bare_ids and _BARE_IMG_ID_RE.match(cand):
+                img_id = cand
+            else:
+                continue
+            artifact = store.get_artifact(img_id, ctx.user["id"])
+            if not artifact:
+                return {}, f"找不到图片 {img_id}，请使用对话里出现过的图片 ID"
+            path = Path(artifact["path"])
+            if not path.is_file():
+                return {}, f"图片 {img_id} 的文件已不存在"
+            resolved[cand] = path
     return resolved, None
 
 
@@ -971,14 +991,26 @@ async def run_skill_script(ctx: ToolContext, args: dict) -> dict:
     input_text = args.get("input_text") if isinstance(args.get("input_text"), str) else None
     job_id = ""
     output_path: Path | None = None
+    safe_uid = ""
     inferred_label = ""
     if is_image_output:
-        for i, val in enumerate(clean_raw_args[:-1]):
-            if str(val) in {"--out", "-o"} and str(clean_raw_args[i + 1]) != OUTPUT_FILE_PLACEHOLDER:
-                inferred_label = Path(str(clean_raw_args[i + 1])).stem
-                break
+        safe_uid = _safe_user_id(ctx.user["id"])
+        for i, val in enumerate(clean_raw_args):
+            s = str(val)
+            if s in {"--out", "-o"} and i + 1 < len(clean_raw_args):
+                nxt = str(clean_raw_args[i + 1])
+                if nxt != OUTPUT_FILE_PLACEHOLDER:
+                    inferred_label = Path(nxt).stem
+            elif s.startswith("--out="):
+                raw_out = s.split("=", 1)[1]
+                if raw_out and raw_out != OUTPUT_FILE_PLACEHOLDER:
+                    inferred_label = Path(raw_out).stem
+            elif s.startswith("-o") and len(s) > 2:
+                raw_out = s[2:]
+                if raw_out != OUTPUT_FILE_PLACEHOLDER:
+                    inferred_label = Path(raw_out).stem
         job_id = uuid.uuid4().hex
-        output_path = settings.output_path / "ai-images" / ctx.user["id"] / "skill-outputs" / f"{job_id}.png"
+        output_path = settings.output_path / "ai-images" / safe_uid / "skill-outputs" / f"{job_id}.png"
 
     if image_paths or output_path is not None:
         result = await asyncio.to_thread(
@@ -994,7 +1026,7 @@ async def run_skill_script(ctx: ToolContext, args: dict) -> dict:
     if out_file_str and output_path is not None:
         out_file = Path(out_file_str)
         if out_file.is_file():
-            url = f"/ai-images/{quote(ctx.user['id'])}/skill-outputs/{quote(out_file.name)}"
+            url = f"/ai-images/{quote(safe_uid)}/skill-outputs/{quote(out_file.name)}"
             label = str(args.get("output_label") or inferred_label or f"{skill.name} 拼版").strip()
             registered = store.register_job_artifact(
                 job_id, ctx.turn_id, lambda a: _artifact_event(a),

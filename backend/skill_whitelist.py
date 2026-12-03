@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -27,6 +28,58 @@ MAX_INPUT_CHARS = 50_000
 INPUT_FILE_PLACEHOLDER = "{input_file}"
 OUTPUT_FILE_PLACEHOLDER = "{output_file}"
 DEFAULT_MAX_REPAIRS = 2
+
+_IMAGE_FILE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff"}
+_IMAGE_INPUT_FLAGS = frozenset({
+    "--hero", "--head-front", "--head-left", "--head-right", "--head-profile",
+    "--full-front", "--full-side", "--full-back", "--views",
+    "--in", "--input", "--image", "--images",
+})
+_ABS_OR_DRIVE_RE = re.compile(r"^(?:[A-Za-z]:[/\\]|/|\\\\|~[/\\])")
+
+
+def _is_output_flag(flag: str) -> bool:
+    return flag in {"--out", "-o"}
+
+
+def _is_ambiguous_out_prefix(token: str) -> bool:
+    """拦截 Python argparse 默认允许的 --ou / --o=... 前缀缩写，防止绕过输出重定向。"""
+    if not token.startswith("--"):
+        return False
+    name = token.split("=", 1)[0]
+    return name != "--out" and "--out".startswith(name) and len(name) >= 3
+
+
+def _is_image_input_flag(flag: str) -> bool:
+    if flag in _IMAGE_INPUT_FLAGS:
+        return True
+    return flag.startswith("--") and flag.endswith(("-front", "-side", "-back", "-left", "-right", "-profile", "-image", "-img"))
+
+
+def _is_allowed_skill_local_file(raw: str, root: Path) -> bool:
+    try:
+        candidate = (root / raw).resolve()
+    except OSError:
+        return False
+    return candidate.is_relative_to(root) and candidate.is_file()
+
+
+def _looks_like_external_path(raw: str, root: Path) -> bool:
+    """判断非鉴权参数是否试图传入本地文件系统路径（不误伤如 89/67/92 这类三围字符串）。"""
+    if not raw:
+        return False
+    if _ABS_OR_DRIVE_RE.match(raw) or ".." in Path(raw).parts:
+        return True
+    if Path(raw).suffix.lower() in _IMAGE_FILE_SUFFIXES:
+        return not _is_allowed_skill_local_file(raw, root)
+    if ("/" in raw or "\\" in raw) and not re.fullmatch(r"\d+(?:/\d+)+", raw):
+        try:
+            p = Path(raw)
+            if p.exists() or (root / raw).exists():
+                return not _is_allowed_skill_local_file(raw, root)
+        except OSError:
+            pass
+    return False
 
 
 def _whitelist_path() -> Path:
@@ -121,30 +174,90 @@ def run_skill_script(
         return {"error": f"input_text 超过 {MAX_INPUT_CHARS} 字"}
 
     can_output_image = rel in image_output_scripts(skill)
-    uses_output = OUTPUT_FILE_PLACEHOLDER in clean_args
+    uses_output = any(OUTPUT_FILE_PLACEHOLDER in item for item in clean_args)
     if uses_output and not can_output_image:
         return {"error": f"脚本 {rel} 未声明允许输出图片，不能使用 {OUTPUT_FILE_PLACEHOLDER}"}
     if uses_output and output_path is None:
         return {"error": f"参数里用了 {OUTPUT_FILE_PLACEHOLDER}，但未分配输出文件路径"}
 
     resolved_images = image_paths or {}
+    resolved_indices: set[int] = set()
     if resolved_images:
-        clean_args = [str(resolved_images[item]) if item in resolved_images else item for item in clean_args]
+        for idx, item in enumerate(clean_args):
+            if item in resolved_images:
+                clean_args[idx] = str(resolved_images[item])
+                resolved_indices.add(idx)
 
     output_used = False
-    if output_path is not None and can_output_image:
-        if uses_output:
-            clean_args = [str(output_path) if item == OUTPUT_FILE_PLACEHOLDER else item for item in clean_args]
-            output_used = True
-        else:
-            # 兜底：脚本声明了输出图片，若参数里用了 --out / -o 指向自定义路径，重定向到安全输出路径，避免写进技能目录
-            for idx, item in enumerate(clean_args[:-1]):
-                if item in {"--out", "-o"}:
+    output_indices: set[int] = set()
+    if can_output_image:
+        for item in clean_args:
+            if _is_ambiguous_out_prefix(item):
+                return {"error": f"不允许使用输出参数缩写 {item}，请使用 --out {OUTPUT_FILE_PLACEHOLDER}"}
+        if output_path is not None:
+            # 完整处理所有 --out / -o / --out=... / -o... / {output_file} 出现位置，防止重复传参或拼接绕过重定向
+            idx = 0
+            while idx < len(clean_args):
+                item = clean_args[idx]
+                if item == OUTPUT_FILE_PLACEHOLDER:
+                    clean_args[idx] = str(output_path)
+                    output_used = True
+                    output_indices.add(idx)
+                elif _is_output_flag(item):
+                    if idx + 1 >= len(clean_args):
+                        return {"error": f"参数 {item} 缺少输出路径"}
                     clean_args[idx + 1] = str(output_path)
                     output_used = True
-                    break
-        if output_used:
-            output_path.parent.mkdir(parents=True, exist_ok=True)
+                    output_indices.add(idx + 1)
+                    idx += 1
+                elif item.startswith("--out="):
+                    clean_args[idx] = f"--out={output_path}"
+                    output_used = True
+                    output_indices.add(idx)
+                elif item.startswith("-o") and len(item) > 2:
+                    clean_args[idx] = f"-o{output_path}"
+                    output_used = True
+                    output_indices.add(idx)
+                elif OUTPUT_FILE_PLACEHOLDER in item:
+                    clean_args[idx] = item.replace(OUTPUT_FILE_PLACEHOLDER, str(output_path))
+                    output_used = True
+                    output_indices.add(idx)
+                idx += 1
+            if output_used:
+                output_path.parent.mkdir(parents=True, exist_ok=True)
+
+        # 校验所有图片输入参数：仅允许已鉴权解析的 image_paths 或技能目录内的文件，禁止跨用户任意本地路径读取
+        in_variadic_image_flag = False
+        idx = 0
+        while idx < len(clean_args):
+            item = clean_args[idx]
+            if idx in resolved_indices or idx in output_indices:
+                idx += 1
+                continue
+            if item.startswith("-"):
+                in_variadic_image_flag = (item == "--views")
+                if "=" in item:
+                    flag_name, flag_val = item.split("=", 1)
+                    if _is_image_input_flag(flag_name):
+                        if flag_val in resolved_images:
+                            clean_args[idx] = f"{flag_name}={resolved_images[flag_val]}"
+                            resolved_indices.add(idx)
+                        elif flag_val and not _is_allowed_skill_local_file(flag_val, root):
+                            return {"error": f"图片输入参数 {flag_name} 只能使用对话里的图片 ID，不能直接传入本地文件路径"}
+                elif _is_image_input_flag(item) and item != "--views":
+                    if idx + 1 < len(clean_args) and (idx + 1) not in resolved_indices:
+                        val = clean_args[idx + 1]
+                        if val and not _is_allowed_skill_local_file(val, root):
+                            return {"error": f"图片输入参数 {item} 只能使用对话里的图片 ID，不能直接传入本地文件路径"}
+                    idx += 1
+                idx += 1
+                continue
+            if in_variadic_image_flag:
+                if item and not _is_allowed_skill_local_file(item, root):
+                    return {"error": "图片输入参数 --views 只能使用对话里的图片 ID，不能直接传入本地文件路径"}
+            elif _looks_like_external_path(item, root):
+                return {"error": "图片输出脚本不允许直接传入本地文件路径，请使用对话里的图片 ID"}
+            idx += 1
 
     with tempfile.TemporaryDirectory(prefix="skill-script-") as tmp:
         if input_text is not None:
@@ -156,6 +269,13 @@ def run_skill_script(
         # 参数逐个传入、不经过 shell；-E 忽略环境变量里的 Python 配置，-s 不加载用户目录的包，-B 不往技能目录写缓存。
         # -E 也会忽略 PYTHONIOENCODING / PYTHONUTF8，所以用 -X utf8 强制 UTF-8：Windows 默认按 GBK 输出，中文和路径会乱码
         env = {key: os.environ[key] for key in ("PATH", "SYSTEMROOT", "TEMP", "TMP") if key in os.environ}
+        if can_output_image:
+            env["DESIGNFLOW_ALLOWED_INPUTS"] = json.dumps(
+                [str(p.resolve()) for p in resolved_images.values()], ensure_ascii=False,
+            )
+            env["DESIGNFLOW_ALLOWED_SKILL_ROOT"] = str(root)
+            if output_used and output_path is not None:
+                env["DESIGNFLOW_ALLOWED_OUTPUT"] = str(output_path.resolve())
         try:
             proc = subprocess.run(
                 [sys.executable, "-E", "-X", "utf8", "-s", "-B", str(path), *clean_args],

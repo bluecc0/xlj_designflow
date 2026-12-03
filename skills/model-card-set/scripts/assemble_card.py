@@ -10,8 +10,10 @@
 生成尺寸：主视觉 2:3、头像 3:4、B 版和全身 9:16（全身格拼版时裁掉两侧背景）。
 """
 import argparse
+import json
 import os
 import sys
+from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
@@ -62,12 +64,43 @@ def font(cands, size):
     sys.exit("找不到可用中文字体（Noto Sans CJK / PingFang / 微软雅黑 / 黑体），无法写信息栏。")
 
 
+def _check_allowed_input(path):
+    """在 DesignFlow 沙箱运行时（设置了环境变量），仅允许读取已鉴权的输入图片或技能目录内文件。"""
+    raw = os.environ.get("DESIGNFLOW_ALLOWED_INPUTS")
+    if raw is None:
+        return
+    try:
+        allowed = {Path(p).resolve() for p in json.loads(raw)}
+    except (ValueError, TypeError):
+        allowed = set()
+    target = Path(path).resolve()
+    skill_root = os.environ.get("DESIGNFLOW_ALLOWED_SKILL_ROOT")
+    in_skill = False
+    if skill_root:
+        try:
+            in_skill = target.is_relative_to(Path(skill_root).resolve())
+        except OSError:
+            in_skill = False
+    if target not in allowed and not in_skill:
+        sys.exit("拒绝读取未授权的本地图片路径，请使用对话中的图片 ID")
+
+
+def _check_allowed_output(path):
+    """在 DesignFlow 沙箱运行时，仅允许写入后端分配的输出路径。"""
+    allowed_out = os.environ.get("DESIGNFLOW_ALLOWED_OUTPUT")
+    if allowed_out is None:
+        return
+    if Path(path).resolve() != Path(allowed_out).resolve():
+        sys.exit("拒绝写入未授权的输出路径，请使用 {output_file}")
+
+
 def place(canvas, path, box, focus=(0.5, 0.5)):
     """把图填满裁切贴到 box=(x,y,w,h)。path 为空则留空块。"""
     x, y, w, h = box
     if not path:
         ImageDraw.Draw(canvas).rectangle([x, y, x + w - 1, y + h - 1], fill=EMPTY)
         return
+    _check_allowed_input(path)
     if not os.path.exists(path):
         sys.exit(f"文件不存在：{path}")
     img = Image.open(path).convert("RGB")
@@ -95,7 +128,6 @@ def build_card(a):
     # 比例：主视觉 2:3、头像 3:4 均与生成尺寸一致；全身格裁成窄幅（只裁背景）
     PH, BAR = 1200, 196
     hero_w, head_w, head_h, fw1, fw2 = 800, 450, 600, 504, 483
-    n_full = 3 if a.full_back else 2
     fulls = [(a.full_front, fw1), (a.full_side, fw2)] + ([(a.full_back, fw2)] if a.full_back else [])
     W = hero_w + 2 * head_w + sum(w for _, w in fulls)
     canvas = Image.new("RGB", (W, PH + BAR), (255, 255, 255))
@@ -112,19 +144,30 @@ def build_card(a):
     if a.ai_label:
         ai_mark(canvas, (0, 0, W, PH))
 
-    # 信息栏
+    # 信息栏（超宽时按比例缩小字号，避免左右裁切）
     d = ImageDraw.Draw(canvas)
-    fn, ff = font(BOLD, 90), font(REG, 46)
     fields = []
     if a.ethnicity: fields.append(f"族裔:{a.ethnicity}")
     if a.age: fields.append(f"年龄:{a.age}")
     if height: fields.append(f"身高:{height}")
     if bwh: fields.append(f"三围:{bwh}")
     info = "  /  ".join(fields)
+    name_size, info_size, gap = 90, 46, (70 if info else 0)
+    fn, ff = font(BOLD, name_size), font(REG, info_size)
     nw = d.textlength(a.name, font=fn)
     iw = d.textlength(info, font=ff) if info else 0
-    gap = 70 if info else 0
-    x0 = (W - (nw + gap + iw)) / 2
+    max_w = W - 80
+    total_w = nw + gap + iw
+    if total_w > max_w and total_w > 0:
+        scale = max_w / total_w
+        name_size = max(24, int(name_size * scale))
+        info_size = max(16, int(info_size * scale))
+        gap = max(20, int(gap * scale)) if info else 0
+        fn, ff = font(BOLD, name_size), font(REG, info_size)
+        nw = d.textlength(a.name, font=fn)
+        iw = d.textlength(info, font=ff) if info else 0
+        total_w = nw + gap + iw
+    x0 = max(40, (W - total_w) / 2)
     cy = PH + BAR / 2
     d.text((x0, cy), a.name, font=fn, fill=INK, anchor="lm")
     if info:
@@ -147,7 +190,9 @@ def build_headturn(a):
 
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter, allow_abbrev=False,
+    )
     ap.add_argument("--layout", choices=["card", "headturn"], default="card")
     ap.add_argument("--out", required=True)
     ap.add_argument("--ai-label", action="store_true", help="右下角加半透明 AI生成 标识")
@@ -165,6 +210,7 @@ def main():
     ap.add_argument("--views", nargs="*", default=[], help="按顺序给出 1–6 张图，如 正面 左3/4 右3/4 侧面")
     a = ap.parse_args()
 
+    _check_allowed_output(a.out)
     if a.layout == "card":
         if not a.name:
             sys.exit("card 版式必须给 --name")
