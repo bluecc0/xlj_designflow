@@ -75,6 +75,9 @@
     getCurrentUser: function() {
       return request('/auth/session').then(function(res) { return res.user || null; });
     },
+    getMyQuota: function() {
+      return request('/auth/quota');
+    },
     getLoginUsers: function() {
       return request('/auth/options').then(function(res) { return res.users || []; });
     },
@@ -464,11 +467,21 @@
     getAdminUsers: function(includeTest) {
       return request('/admin/users' + (includeTest ? '?include_test=true' : ''));
     },
-    createAdminUser: function(username, role, password, displayName, isTest) {
+    createAdminUser: function(username, role, password, displayName, isTest, dailyCostLimitCny) {
+      var payload = {
+        username: username,
+        role: role,
+        password: password,
+        display_name: displayName || '',
+        is_test: !!isTest,
+      };
+      if (dailyCostLimitCny !== undefined && dailyCostLimitCny !== null && dailyCostLimitCny !== '') {
+        payload.daily_cost_limit_cny = dailyCostLimitCny;
+      }
       return request('/admin/users', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ username: username, role: role, password: password, display_name: displayName || '', is_test: !!isTest }),
+        body: JSON.stringify(payload),
       });
     },
     updateAdminUser: function(userId, updates) {

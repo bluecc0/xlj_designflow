@@ -188,7 +188,34 @@ def get_model_routes(purpose: str) -> list[ModelRoute]:
                 routes.append(route)
     # 冷却中的线路不删除，只排到最后：全部故障时仍会尝试
     now = time.time()
-    return [r for r in routes if not _cooling(r, now)] + [r for r in routes if _cooling(r, now)]
+    ordered = [r for r in routes if not _cooling(r, now)] + [r for r in routes if _cooling(r, now)]
+    # 若当前用户已达每日付费限额，只保留免费 Sub2API 线路，严禁回退到付费 APIMart
+    uid = get_usage_user()
+    if uid:
+        from .usage_quota import is_user_quota_exceeded
+        if is_user_quota_exceeded(uid):
+            ordered = [r for r in ordered if r.provider == "sub2api"]
+    return ordered
+
+
+def has_free_model_route(purpose: str) -> bool:
+    """Return True if a free Sub2API route is configured for the given LLM/VLM purpose."""
+    if purpose not in {"chat_llm", "agent_llm", "skill_llm", "check_llm", "vlm", "agent_vlm"}:
+        return False
+    if purpose == "vlm":
+        base, key, model = settings.current_vlm_config()
+    else:
+        base = getattr(settings, purpose + "_base_url")
+        key = getattr(settings, purpose + "_api_key")
+        model = getattr(settings, purpose + "_model")
+    if not _split_models(model):
+        return False
+    api_base = settings.ai_image_base_url
+    sub_base, sub_key = settings.cliproxy_base_url, settings.cliproxy_api_key
+    same_as_apimart = chat_completions_endpoint(base) == chat_completions_endpoint(api_base) if base else False
+    if not (sub_base and sub_key) and base and key and not same_as_apimart:
+        sub_base, sub_key = base, key
+    return bool(sub_base and sub_key)
 
 
 def _client_options(route: ModelRoute, timeout: float) -> dict:
@@ -240,9 +267,25 @@ async def routed_chat_completion(
 ) -> httpx.Response:
     errors = []
     down: set[str] = set()
-    for route in get_model_routes(purpose):
+    routes = get_model_routes(purpose)
+    uid = get_usage_user()
+    if not routes and uid:
+        from .usage_quota import QuotaExceededError, check_user_quota, is_user_quota_exceeded
+        if is_user_quota_exceeded(uid):
+            try:
+                check_user_quota(uid, action="AI 对话", allow_free_route=False)
+            except QuotaExceededError as exc:
+                raise ModelRoutingError(exc.message) from exc
+    for route in routes:
         if route.provider in down:
             continue
+        if route.provider != "sub2api":
+            uid = get_usage_user()
+            if uid:
+                from .usage_quota import is_user_quota_exceeded
+                if is_user_quota_exceeded(uid):
+                    errors.append(f"{route.provider}/{route.model}: 今日付费额度已达上限，已跳过付费兜底")
+                    continue
         try:
             async with httpx.AsyncClient(**_client_options(route, timeout)) as client:
                 response = await client.post(
@@ -302,9 +345,25 @@ async def routed_chat_stream(
     errors = []
     emitted = False
     down: set[str] = set()
-    for route in get_model_routes(purpose):
+    routes = get_model_routes(purpose)
+    uid = get_usage_user()
+    if not routes and uid:
+        from .usage_quota import QuotaExceededError, check_user_quota, is_user_quota_exceeded
+        if is_user_quota_exceeded(uid):
+            try:
+                check_user_quota(uid, action="AI 对话", allow_free_route=False)
+            except QuotaExceededError as exc:
+                raise ModelRoutingError(exc.message) from exc
+    for route in routes:
         if route.provider in down:
             continue
+        if route.provider != "sub2api":
+            uid = get_usage_user()
+            if uid:
+                from .usage_quota import is_user_quota_exceeded
+                if is_user_quota_exceeded(uid):
+                    errors.append(f"{route.provider}/{route.model}: 今日付费额度已达上限，已跳过付费兜底")
+                    continue
         if emitted:
             yield {"_route_reset": True}
             emitted = False

@@ -204,13 +204,27 @@ class RoutedModelClient:
         self.require_tool_once = False
 
     async def stream(self, messages: list[dict], tools: list[dict]) -> AsyncIterator[tuple[str, Any]]:
+        from ..model_routing import get_usage_user
+        from ..usage_quota import QuotaExceededError, check_user_quota, is_user_quota_exceeded
+
         errors: list[str] = []
         routes = get_model_routes(self.purpose)
+        uid = get_usage_user()
         if not routes:
+            if uid and is_user_quota_exceeded(uid):
+                try:
+                    check_user_quota(uid, action="Agent 对话", allow_free_route=False)
+                except QuotaExceededError as exc:
+                    raise ModelRoutingError(exc.message) from exc
             raise ModelRoutingError("Agent 模型线路未配置")
         down: set[str] = set()
+        quota_blocked_paid = False
         for route in routes:
             if route.provider in down:
+                continue
+            if route.provider != "sub2api" and uid and is_user_quota_exceeded(uid):
+                quota_blocked_paid = True
+                errors.append(f"{route.provider}/{route.model}: 今日付费额度已达上限，已跳过付费兜底")
                 continue
             emitted = False
             text_parts: list[str] = []
@@ -308,6 +322,11 @@ class RoutedModelClient:
                 logger.warning("[agent2] %s route %s model=%s failed (%s)", self.purpose, route.provider, route.model, reason)
                 if emitted:
                     yield ("reset", None)
+        if quota_blocked_paid and uid:
+            try:
+                check_user_quota(uid, action="Agent 对话", allow_free_route=False)
+            except QuotaExceededError as exc:
+                raise ModelRoutingError(exc.message) from exc
         raise ModelRoutingError("模型服务暂不可用（" + "；".join(errors) + "）")
 
 

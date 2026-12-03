@@ -2730,6 +2730,38 @@ def gpt_image_26_on_sub2api(resolution: str, quality: str = "") -> bool:
     return (resolution or "1K").strip().upper() == "1K" and (quality or "").strip().lower() in ("", "auto", "low", "medium")
 
 
+def can_route_image_via_sub2api(
+    model: str,
+    *,
+    provider: str = PROVIDER_AUTO,
+    resolution: str = "",
+    size: str = "1024x1024",
+    variant: str = "flare",
+    quality: str = "",
+    gif_output: bool = False,
+) -> bool:
+    """Return True if this image request can be served by the free Sub2API route."""
+    if gif_output:
+        return False
+    try:
+        prov = normalize_provider(provider) if provider else PROVIDER_AUTO
+    except ValueError:
+        return False
+    if prov not in (PROVIDER_AUTO, PROVIDER_SUB2API):
+        return False
+    if not (settings.cliproxy_base_url and settings.cliproxy_api_key):
+        return False
+    candidates = get_smart_route_candidates(
+        model,
+        resolution=resolution,
+        size=size,
+        variant=variant,
+        quality=quality,
+        filter_frozen=False,
+    )
+    return PROVIDER_SUB2API in candidates
+
+
 def get_smart_route_candidates(
     model: str,
     resolution: str = "",
@@ -2884,6 +2916,9 @@ async def _bounded_route_attempt(call, *, size: str = "", resolution: str = ""):
 
 def public_generation_error(exc: BaseException | str | None = None) -> str:
     """Only expose an evidenced cause and a useful next step, keeping diagnostics in logs."""
+    from .usage_quota import QuotaExceededError
+    if isinstance(exc, QuotaExceededError):
+        return exc.message
     if isinstance(exc, AmbiguousUpstreamError):
         return "暂时无法确认任务是否已提交，请先查看任务记录，避免重复提交。"
     if isinstance(exc, FinalImageDownloadError):
@@ -2947,6 +2982,20 @@ async def smart_generate_image_async(
             variant=variant,
             quality=quality,
         )
+    # 若用户已达每日付费限额，智能路由只允许走免费 Sub2API，严禁 Failover 到付费线路
+    # 排除当前已入库的 routing_job_id，防止本条刚落库的 processing 任务把自己算成超额在途
+    from .usage_quota import QuotaExceededError, SUB2API_IMAGE_HINT, check_user_quota, is_user_quota_exceeded
+    exclude_jid = routing_job_id or None
+    if is_user_quota_exceeded(user_id, exclude_job_id=exclude_jid):
+        candidates = [p for p in candidates if p == PROVIDER_SUB2API]
+        if not candidates:
+            check_user_quota(
+                user_id,
+                action="AI 生图",
+                exclude_job_id=exclude_jid,
+                allow_free_route=False,
+                free_route_hint=SUB2API_IMAGE_HINT,
+            )
     logger.info("[smart-routing] Candidate providers for model=%s variant=%s res=%s size=%s quality=%s: %s",
                 model, variant, resolution, size, quality, candidates)
     if not candidates:
@@ -2967,6 +3016,7 @@ async def smart_generate_image_async(
     accepted: dict[str, str] = {}
     last_provider = primary_provider
     attempt_count = 0
+    quota_blocked_paid = False
 
     def _make_on_accepted(provider_name: str):
         def _inner(upstream_id: str = "") -> None:
@@ -2989,6 +3039,15 @@ async def smart_generate_image_async(
                 "[smart-routing] Skip provider %s on round %d: already accepted upstream",
                 provider, round_no,
             )
+            continue
+
+        # 故障切换（如 Sub2API 失败切 APIMart）前再次复核额度，防止并发/耗时期间额度用尽仍误切付费线路
+        if provider != PROVIDER_SUB2API and is_user_quota_exceeded(user_id, exclude_job_id=exclude_jid):
+            logger.warning(
+                "[smart-routing] Skip paid provider %s on round %d for user=%s: daily quota exceeded during failover",
+                provider, round_no, user_id,
+            )
+            quota_blocked_paid = True
             continue
 
         provider_on_accepted = _make_on_accepted(provider)
@@ -3151,6 +3210,14 @@ async def smart_generate_image_async(
             )
             continue
 
+    if quota_blocked_paid:
+        check_user_quota(
+            user_id,
+            action="AI 生图",
+            exclude_job_id=exclude_jid,
+            allow_free_route=False,
+            free_route_hint="当前免费通道暂不可用，且今日付费额度已用尽",
+        )
     final = AllProvidersFailedError(public_generation_error())
     final.provider = last_provider  # type: ignore[attr-defined]
     final.task_id = next((task_id for task_id in reversed(tuple(accepted.values())) if task_id), "")  # type: ignore[attr-defined]

@@ -248,14 +248,27 @@ const InspirationCurveIcon = () => {
 const UserMenu = ({ user, onSwitchUser, onNavigate, onUserChange }) => {
   const [open, setOpen] = React.useState(false);
   const [settingsOpen, setSettingsOpen] = React.useState(false);
+  const [quota, setQuota] = React.useState(null);
+  const [quotaLoading, setQuotaLoading] = React.useState(false);
   const wrapRef = React.useRef(null);
   React.useEffect(() => {
+    setQuota(null);
+  }, [user && user.id]);
+  React.useEffect(() => {
     if (!open) return;
+    let alive = true;
+    if (window.API && typeof window.API.getMyQuota === 'function') {
+      setQuotaLoading(true);
+      window.API.getMyQuota()
+        .then((data) => { if (alive) setQuota(data); })
+        .catch(() => {})
+        .finally(() => { if (alive) setQuotaLoading(false); });
+    }
     const onDown = (e) => { if (wrapRef.current && !wrapRef.current.contains(e.target)) setOpen(false); };
     const onKey = (e) => { if (e.key === 'Escape') setOpen(false); };
     document.addEventListener('mousedown', onDown);
     window.addEventListener('keydown', onKey);
-    return () => { document.removeEventListener('mousedown', onDown); window.removeEventListener('keydown', onKey); };
+    return () => { alive = false; document.removeEventListener('mousedown', onDown); window.removeEventListener('keydown', onKey); };
   }, [open]);
   const name = user.nickname || user.username || '';
   const itemStyle = {
@@ -287,12 +300,48 @@ const UserMenu = ({ user, onSwitchUser, onNavigate, onUserChange }) => {
       </button>
       {open && (
         <div role="menu" style={{
-          position: 'absolute', top: 'calc(100% + 6px)', right: 0, minWidth: 180, padding: 6, zIndex: 60,
+          position: 'absolute', top: 'calc(100% + 6px)', right: 0, minWidth: 224, padding: 6, zIndex: 60,
           borderRadius: 10, background: 'var(--panel)', border: '1px solid var(--line)', boxShadow: '0 10px 24px rgba(0,0,0,0.12)',
         }}>
           <div style={{ padding: '6px 10px 8px', borderBottom: '1px solid var(--line-2)', marginBottom: 4 }}>
             <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--ink)' }}>{name}</div>
             <div style={{ fontSize: 11, color: 'var(--ink-3)', marginTop: 2 }}>{user.role === 'admin' ? '管理员' : '成员'}{user.nickname ? ' · ' + user.username : ''}</div>
+          </div>
+          <div style={{ padding: '7px 10px 8px', borderBottom: '1px solid var(--line-2)', marginBottom: 4 }}>
+            <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', gap: 8 }}>
+              <span style={{ fontSize: 11, color: 'var(--ink-3)' }}>今日可用额度</span>
+              <span style={{
+                fontSize: 12,
+                fontWeight: 600,
+                color: quota && quota.exceeded ? '#dc2626' : 'var(--ink)',
+                whiteSpace: 'nowrap',
+              }}>
+                {!quota && quotaLoading
+                  ? '加载中…'
+                  : !quota
+                  ? '-'
+                  : quota.limit_cny != null
+                  ? (quota.exceeded ? '¥0.00（已用完）' : '¥' + Number(quota.remaining_cny || 0).toFixed(2))
+                  : '不限'}
+              </span>
+            </div>
+            {quota && quota.limit_cny != null && (
+              <div style={{ marginTop: 6, height: 4, borderRadius: 99, background: 'var(--line-2)', overflow: 'hidden' }}>
+                <div style={{
+                  width: Math.min(100, Number(quota.usage_pct || 0)) + '%',
+                  height: '100%',
+                  borderRadius: 99,
+                  background: quota.exceeded ? '#dc2626' : (Number(quota.usage_pct || 0) >= 80 ? '#d97706' : '#0f766e'),
+                }}/>
+              </div>
+            )}
+            {quota && (
+              <div style={{ fontSize: 10.5, color: 'var(--ink-3)', marginTop: 5 }}>
+                {quota.limit_cny != null
+                  ? '已用 ¥' + Number(quota.used_cny || 0).toFixed(2) + ' / 每日上限 ¥' + Number(quota.limit_cny).toFixed(2)
+                  : '今日已用 ¥' + Number(quota.used_cny || 0).toFixed(2)}
+              </div>
+            )}
           </div>
           {onUserChange && (
             <button type="button" role="menuitem" style={itemStyle} onMouseEnter={e => hover(e, true)} onMouseLeave={e => hover(e, false)}

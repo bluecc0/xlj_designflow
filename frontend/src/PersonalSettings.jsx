@@ -172,7 +172,16 @@ const PersonalSettingsModal = ({ user, onClose, onUserChange }) => {
   const [newPassword, setNewPassword] = React.useState('');
   const [confirmPassword, setConfirmPassword] = React.useState('');
   const [savingPassword, setSavingPassword] = React.useState(false);
+  const [quota, setQuota] = React.useState(null);
   const fileRef = React.useRef(null);
+
+  React.useEffect(function() {
+    var alive = true;
+    if (window.API && typeof window.API.getMyQuota === 'function') {
+      window.API.getMyQuota().then(function(data) { if (alive) setQuota(data); }).catch(function() {});
+    }
+    return function() { alive = false; };
+  }, []);
 
   React.useEffect(function() {
     const onKey = function(e) { if (e.key === 'Escape') { e.preventDefault(); onClose(); } };
@@ -331,6 +340,42 @@ const PersonalSettingsModal = ({ user, onClose, onUserChange }) => {
             </div>
           </div>
         </div>
+
+        <SettingsSection title="今日费用额度">
+          <SettingsRow
+            label="今日已用 / 每日上限"
+            hint={
+              quota && quota.limit_cny != null
+                ? (quota.exceeded
+                    ? (quota.has_free_route
+                        ? '今日付费额度已用完，高阶付费模型与功能已暂停（常规 1K 生图与对话仍可使用），如需调整请联系管理员'
+                        : '今日付费额度已用完，付费生图与对话请求已暂停，如需调整请联系管理员')
+                    : '今日剩余约 ¥' + Number(quota.remaining_cny || 0).toFixed(2) + '（仅统计按量付费消耗，每日 00:00 重置）')
+                : '当前账号未设置每日上限（仅统计按量付费消耗，每日 00:00 按自然日统计）'
+            }
+          >
+            <div style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
+              <div style={{ fontSize: 13, fontWeight: 600, color: quota && quota.exceeded ? '#dc2626' : 'var(--ink)' }}>
+                {quota ? ('¥' + Number(quota.used_cny || 0).toFixed(2)) : '加载中…'}
+                {quota ? (
+                  <span style={{ fontWeight: 400, color: 'var(--ink-3)', marginLeft: 4 }}>
+                    / {quota.limit_cny != null ? ('¥' + Number(quota.limit_cny).toFixed(2)) : '不限'}
+                  </span>
+                ) : null}
+              </div>
+              {quota && quota.limit_cny != null ? (
+                <div style={{ marginTop: 5, width: 110, height: 4, borderRadius: 99, background: 'var(--line-2)', overflow: 'hidden', marginLeft: 'auto' }}>
+                  <div style={{
+                    width: Math.min(100, Number(quota.usage_pct || 0)) + '%',
+                    height: '100%',
+                    borderRadius: 99,
+                    background: quota.exceeded ? '#dc2626' : (Number(quota.usage_pct || 0) >= 80 ? '#d97706' : '#0f766e'),
+                  }}/>
+                </div>
+              ) : null}
+            </div>
+          </SettingsRow>
+        </SettingsSection>
 
         <SettingsSection title="个人资料">
           <SettingsRow label="昵称" hint="显示在右上角和 Agent 欢迎语中">
