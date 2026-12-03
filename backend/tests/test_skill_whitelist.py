@@ -146,6 +146,44 @@ class SkillWhitelistTest(unittest.TestCase):
         self.whitelist.unlink()
         self.assertEqual(skill_whitelist.load_whitelist(), {})
 
+    def test_image_output_script_supports_image_inputs_and_safe_output_redirect(self) -> None:
+        script = self.skills_dir / "lookbook" / "scripts" / "compose.py"
+        script.write_text(
+            "import sys\nfrom pathlib import Path\n"
+            "src = Path(sys.argv[sys.argv.index('--in') + 1])\n"
+            "dst = Path(sys.argv[sys.argv.index('--out') + 1])\n"
+            "dst.write_bytes(src.read_bytes())\n"
+            "print('saved:', dst)\n",
+            encoding="utf-8",
+        )
+        self.write_whitelist({"lookbook": {
+            "scripts": ["scripts/query.py", "scripts/compose.py"],
+            "image_output_scripts": ["scripts/compose.py"],
+        }})
+        self.assertEqual(skill_whitelist.image_output_scripts(self.skill), ["scripts/compose.py"])
+        denied = skill_whitelist.run_skill_script(
+            self.skill, "scripts/query.py", ["--out", "{output_file}"], output_path=Path(self.tmp.name) / "x.png",
+        )
+        self.assertIn("error", denied)
+        src_img = Path(self.tmp.name) / "in.png"
+        src_img.write_bytes(b"PNGDATA")
+        out_img = Path(self.tmp.name) / "out" / "card.png"
+        ok = skill_whitelist.run_skill_script(
+            self.skill, "scripts/compose.py", ["--in", "{image:img_1}", "--out", "{output_file}"],
+            image_paths={"{image:img_1}": src_img}, output_path=out_img,
+        )
+        self.assertEqual(ok["exit_code"], 0)
+        self.assertEqual(ok["output_file"], str(out_img))
+        self.assertEqual(out_img.read_bytes(), b"PNGDATA")
+        out_img2 = Path(self.tmp.name) / "out" / "card2.png"
+        ok2 = skill_whitelist.run_skill_script(
+            self.skill, "scripts/compose.py", ["--in", "img_1", "--out", "output/bad.png"],
+            image_paths={"img_1": src_img}, output_path=out_img2,
+        )
+        self.assertEqual(ok2["exit_code"], 0)
+        self.assertEqual(ok2["output_file"], str(out_img2))
+        self.assertFalse((self.skills_dir / "lookbook" / "output" / "bad.png").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

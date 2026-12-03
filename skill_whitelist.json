@@ -11,6 +11,18 @@
         "enabled": true,
         "max_repairs": 2
       }
+    },
+    "model-card-set": {
+      "scripts": [
+        "scripts/assemble_card.py"
+      ],
+      "image_output_scripts": [
+        "scripts/assemble_card.py"
+      ],
+      "self_check": {
+        "enabled": true,
+        "max_repairs": 2
+      }
     }
   }
 }

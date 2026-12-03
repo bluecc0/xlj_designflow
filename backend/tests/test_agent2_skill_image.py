@@ -99,6 +99,56 @@ class UseSkillImageTest(unittest.TestCase):
             ok = asyncio.run(a2tools.generate_image(self.ctx, {"images": per_item}))
         self.assertEqual(len(ok["images"]), 2)
 
+    def test_inspect_purpose_does_not_force_generation_reference(self):
+        ref = asyncio.run(a2tools.use_skill_image(self.ctx, {
+            "name": "kids-lookbook", "paths": ["assets/0007.jpg"], "purpose": "inspect"}))
+        ref_id = ref["images"][0]["id"]
+        self.assertEqual(store.get_artifact(ref_id, "u1")["kind"], "skill_inspect")
+        self.assertFalse(self.ctx.state.get("skill_ref_attempted"))
+        self.assertEqual(self.ctx.state.get("skill_refs") or [], [])
+
+        async def fake_one(ctx, index, item, **kw):
+            return {"index": index, "id": f"img_{index}", "url": "/x"}
+
+        with patch.object(a2tools, "_generate_one", fake_one):
+            ok = asyncio.run(a2tools.generate_image(self.ctx, {"images": [{"prompt": "单格人像"}]}))
+        self.assertEqual(len(ok["images"]), 1)
+
+    def test_model_card_set_assemble_script_end_to_end(self):
+        repo_root = Path(__file__).resolve().parents[2]
+        skill = a2tools.load_agent_skill(str(repo_root / "skills"), repo_root, "model-card-set")
+        self.assertIsNotNone(skill)
+        img_ids = []
+        for idx, (w, h, color) in enumerate([(80, 120, "gray"), (60, 80, "silver"), (90, 160, "lightgray")]):
+            p = Path(self.tmp.name) / f"src_{idx}.png"
+            Image.new("RGB", (w, h), color).save(p, format="PNG")
+            art = store.create_artifact(
+                session_id=self.ctx.session_id, user_id="u1", kind="generated",
+                url=f"/ai-images/u1/{p.name}", path=str(p), label=f"图{idx}",
+            )
+            img_ids.append(art["id"])
+        with patch.object(a2tools, "_load_skill", lambda ctx, name: skill):
+            res = asyncio.run(a2tools.run_skill_script(self.ctx, {
+                "name": "model-card-set",
+                "script": "scripts/assemble_card.py",
+                "args": [
+                    "--layout", "card", "--name", "小葵", "--age", "20岁",
+                    "--height", "175cm", "--bwh", "74-59-82",
+                    "--hero", img_ids[0], "--head-front", img_ids[1], "--full-front", img_ids[2],
+                    "--ai-label", "--out", "{output_file}",
+                ],
+                "output_label": "小葵 A 版模卡总览",
+            }))
+        self.assertEqual(res.get("exit_code"), 0, res)
+        self.assertEqual(len(res.get("images") or []), 1)
+        out_id = res["images"][0]["id"]
+        self.assertEqual(res["images"][0]["label"], "小葵 A 版模卡总览")
+        out_art = store.get_artifact(out_id, "u1")
+        self.assertTrue(Path(out_art["path"]).is_file())
+        with Image.open(out_art["path"]) as im:
+            self.assertEqual(im.size, (2687, 1396))
+        self.assertTrue(any(ev and ev[0].get("type") == "artifact.created" for ev in self.events))
+
     def test_tool_and_platform_note_registered(self):
         self.assertIn("use_skill_image", a2tools.build_tools())
         self.assertIn("use_skill_image", a2tools.SKILL_PLATFORM_NOTE)

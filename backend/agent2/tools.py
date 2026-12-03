@@ -23,7 +23,14 @@ from ..ai_job_recovery import execute_image_job
 from ..character_cards import build_character_prompt
 from ..config import settings
 from ..seedream import SEEDREAM_MODEL, upgrade_seedream_model
-from ..skill_whitelist import INPUT_FILE_PLACEHOLDER, allowed_scripts, self_check_repairs, whitelist_entry
+from ..skill_whitelist import (
+    INPUT_FILE_PLACEHOLDER,
+    OUTPUT_FILE_PLACEHOLDER,
+    allowed_scripts,
+    image_output_scripts,
+    self_check_repairs,
+    whitelist_entry,
+)
 from ..skill_whitelist import run_skill_script as _run_skill_script
 from ..job_store import load_ai_image_job, save_ai_image_job, save_image_checkpoint
 from ..model_routing import routed_chat_completion
@@ -502,8 +509,12 @@ async def _generate_image(ctx: ToolContext, args: dict, release) -> dict:
     for item, ids in zip(items, effective):
         # A repair is checked against its original accepted input contract.
         if item.get("repair_of"):
-            original = (ctx.state.get("outputs") or {}).get(item["repair_of"])
-            if not original or original.get("reference_image_ids") != list(ids):
+            parent_id = item["repair_of"]
+            original = (ctx.state.get("outputs") or {}).get(parent_id)
+            orig_ids = (original or {}).get("reference_image_ids") or []
+            # 允许两种返修方式：原参考图重生成，或基于待修结果图本身做局部精修（例如发丝整理）
+            in_place_ok = parent_id in ids and all(rid == parent_id or rid in orig_ids for rid in ids)
+            if not original or (orig_ids != list(ids) and not in_place_ok):
                 return {"error": "返修对象或参考图不匹配，请使用本轮对应输出的真实 ID 和原始参考图。"}
     if len(required) == 1 and any(not required <= set(ids) for ids in effective):
         ctx.state["images"] = used
@@ -596,7 +607,8 @@ async def _generate_image(ctx: ToolContext, args: dict, release) -> dict:
             parent = outputs[parent_id]
             item["label"] = parent.get("label") or item.get("label") or ""
             parent_roles = (parent.get("submission_contract") or {}).get("reference_roles")
-            if parent_roles and item.get("reference_roles") != parent_roles:
+            in_place = parent_id in ids
+            if parent_roles and not in_place and item.get("reference_roles") != parent_roles:
                 return {"error": "自动返修必须保留对应输出的原始参考职责，不能改变人物、场景或动作分工。"}
             if list(ids) != parent.get("reference_image_ids"):
                 return {"error": "自动返修必须保留对应输出的原始参考图，不能偷换参考职责。"}
@@ -827,7 +839,7 @@ SKILL_PLATFORM_NOTE = """
 - 执行前区分本平台可完成的步骤与不支持的步骤。普通技能需要拼版脚本时，明确告知无法自动完成该脚本拼版，可建议只交付各张单图，但必须用ask_user等用户明确同意后才能采用这个替代方案；不能用整页生图代替真实排版，不能声称整套已完成。白名单允许的工具以白名单说明为准。
 - 技能规定了 prompt 写法时按技能写，可以写成完整的英文 prompt，不受"以用户原话为主体"的限制；label 写中文的镜头名或内容名。
 - 技能要用产品图、用户给了货号却没给图时，先用 find_product_images 取图再作参考图；只作参考时填 show=false，不把商品图发到对话和画布。
-- 技能要用自己目录里的图片（动作参考、示例图等）作参考或要求打开查看时，先用 use_skill_image 登记成图片 ID，再传给 generate_image 的 reference_image_ids 或 analyze_image；技能规定每张图都要用某张参考图（例如每张一个动作包原图）时，每一张都要真的把那张图登记并传进去，不能只用文字描述代替；技能参考图不够每张一张时，按技能规则跨分类挑整体兼容的，或者重复使用，并在回复里一句话说明；每张图只传它自己要用的那几张参考图（用每一项的 reference_image_ids），同时要把用户给的人物图、产品图、场景图一起放进去。在 prompt 里写清每张参考图的职责（第几张参考图只取动作和机位、第几张只取人物身份等），编号严格按这一张的 reference_image_ids 顺序；同一张图承担几个职责（例如人物图里穿的就是要展示的衣服）时只传一次，在同一个编号下写明它的几个职责。
+- 技能要用自己目录里的图片（动作参考、示例图等）作参考或要求打开查看时，先用 use_skill_image 登记成图片 ID，再传给 generate_image 的 reference_image_ids 或 analyze_image；若只是用 analyze_image 查看样张/版式示例（不作为生图参考图传入），调用 use_skill_image 时传 purpose="inspect"；技能规定每张图都要用某张参考图（例如每张一个动作包原图）时，每一张都要真的把那张图登记并传进去，不能只用文字描述代替；技能参考图不够每张一张时，按技能规则跨分类挑整体兼容的，或者重复使用，并在回复里一句话说明；每张图只传它自己要用的那几张参考图（用每一项的 reference_image_ids），同时要把用户给的人物图、产品图、场景图一起放进去。在 prompt 里写清每张参考图的职责（第几张参考图只取动作和机位、第几张只取人物身份等），编号严格按这一张的 reference_image_ids 顺序；同一张图承担几个职责（例如人物图里穿的就是要展示的衣服）时只传一次，在同一个编号下写明它的几个职责。
 - 技能要求首次生图前确认生图方式、模型、分辨率等并保存设置时：本平台没有外部 API，直接用平台模型和技能建议的比例，不要用 ask_user 确认生图方式、模型、分辨率、格式，直接生成；用户主动指定的模型、比例、分辨率，用 remember 记成偏好，代替写设置文件。
 - 技能里要在用户本机运行、写入本机路径或修改技能文件的维护流程（同步素材库、重建索引等），这里做不了：告诉用户需要在自己电脑上运行，完成后重新上传技能。
 - 不写文件：技能要求保存到输出目录、写 prompt 记录、日志或结果表文件时都跳过。平台会把每张图的 prompt 和参数记在卡片上，图片自动放进画布。
@@ -841,6 +853,7 @@ SKILL_PLATFORM_NOTE = """
 def _whitelisted_platform_note(skill) -> str:
     """按白名单追加脚本及有界返修授权，其余平台规则不变。"""
     scripts = allowed_scripts(skill)
+    img_scripts = image_output_scripts(skill)
     repairs = self_check_repairs(skill)
     lines = SKILL_PLATFORM_NOTE.splitlines()
     if scripts:
@@ -853,6 +866,12 @@ def _whitelisted_platform_note(skill) -> str:
             f"需要传入文件的参数（例如要检查的最终提示词）把内容放进 input_text，对应参数写 {INPUT_FILE_PLACEHOLDER}。"
             "脚本输出里的图片路径已是技能内的相对路径，可以直接交给 use_skill_image。没有列出的脚本仍然不运行，按读脚本自己完成的方式处理；"
             "技能里修改资料库、同步素材、重建索引的维护脚本不在这里运行。")
+    if img_scripts:
+        extra.append(
+            "- 以下脚本支持图片拼版/合成输出：" + "、".join(img_scripts) + "。"
+            "在 args 里可以直接传入对话中的图片 ID（写 img_xxx 或 {image:img_xxx}），"
+            f"输出路径参数（如 --out）写 {OUTPUT_FILE_PLACEHOLDER}，并可用 output_label 写中文成品名；"
+            "平台会自动把脚本生成的图片展示到对话卡片和画布，并返回一个新的图片 ID。")
     if repairs:
         extra.append(
             "- 出图后按技能的检查项逐张自检：用 analyze_image 看每张结果，问题要写具体（列出技能要求检查的人物身份、服装、"
@@ -874,19 +893,46 @@ async def load_skill(ctx: ToolContext, args: dict) -> dict:
             "references": skill.references, 'allowed_scripts': allowed_scripts(skill)}
 
 
+_IMAGE_ARG_RE = re.compile(r"^\{image:([^}]+)\}$")
+_BARE_IMG_ID_RE = re.compile(r"^img_[A-Za-z0-9_-]+$")
+
+
+def _resolve_script_image_args(ctx: ToolContext, raw_args: list, *, allow_bare_ids: bool) -> tuple[dict[str, Path], str | None]:
+    """把脚本参数里的 {image:img_xxx}（以及图片输出脚本的裸 img_xxx）解析为当前用户有权访问的本地路径。"""
+    resolved: dict[str, Path] = {}
+    for item in raw_args:
+        token = str(item)
+        match = _IMAGE_ARG_RE.match(token)
+        if match:
+            img_id = match.group(1).strip()
+        elif allow_bare_ids and _BARE_IMG_ID_RE.match(token):
+            img_id = token
+        else:
+            continue
+        artifact = store.get_artifact(img_id, ctx.user["id"])
+        if not artifact:
+            return {}, f"找不到图片 {img_id}，请使用对话里出现过的图片 ID"
+        path = Path(artifact["path"])
+        if not path.is_file():
+            return {}, f"图片 {img_id} 的文件已不存在"
+        resolved[token] = path
+    return resolved, None
+
+
 async def run_skill_script(ctx: ToolContext, args: dict) -> dict:
     skill = _load_skill(ctx, args.get("name"))
     script = str(args.get("script") or "")
     for allowed in allowed_scripts(skill):
         if script == allowed.replace("/", "."):
             args = {**args, "script": allowed}
+            script = allowed
             break
     raw_args = args.get("args")
-    if (skill.name == "kids-lookbook" and args.get("script") == "scripts/build_prompt_context.py"
-            and args["script"] in allowed_scripts(skill) and isinstance(raw_args, list)):
-        raw_args = list(raw_args)
-        for i, flag in enumerate(raw_args[:-1]):
-            selector = str(raw_args[i + 1])
+    clean_raw_args = list(raw_args) if isinstance(raw_args, list) else []
+    if (skill.name == "kids-lookbook" and script == "scripts/build_prompt_context.py"
+            and script in allowed_scripts(skill) and clean_raw_args):
+        for i, flag in enumerate(clean_raw_args[:-1]):
+            selector = str(clean_raw_args[i + 1])
             if flag != "--id" or not re.fullmatch(r"\d{4}", selector):
                 continue
             try:
@@ -900,27 +946,67 @@ async def run_skill_script(ctx: ToolContext, args: dict) -> dict:
                        and selector in {pack.get("asset_id"), pack.get("id")}]
             if len(matches) != 1 or not isinstance(matches[0].get("id"), str) or not matches[0]["id"]:
                 return {"error": f"素材编号 {selector} 未唯一对应动作包，请使用查询返回的完整动作包 ID。"}
-            raw_args[i + 1] = matches[0]["id"]
-    if (skill.name == "kids-lookbook" and str(args.get("script") or "").endswith("query_action_packs.py")
-            and isinstance(raw_args, list)):
-        raw_args = list(raw_args)
-        for i, arg in enumerate(raw_args[:-1]):
-            if arg == "--id" and re.fullmatch(r"\d{4}", str(raw_args[i + 1])):
-                raw_args[i] = "--asset-id"
-        selectors = [(i, raw_args[i + 1]) for i, value in enumerate(raw_args[:-1])
+            clean_raw_args[i + 1] = matches[0]["id"]
+    if (skill.name == "kids-lookbook" and script.endswith("query_action_packs.py")
+            and clean_raw_args):
+        for i, arg in enumerate(clean_raw_args[:-1]):
+            if arg == "--id" and re.fullmatch(r"\d{4}", str(clean_raw_args[i + 1])):
+                clean_raw_args[i] = "--asset-id"
+        selectors = [(i, clean_raw_args[i + 1]) for i, value in enumerate(clean_raw_args[:-1])
                      if value == "--asset-id"]
         if len(selectors) > 1:
             positions = {j for i, _ in selectors for j in (i, i + 1)}
-            common = [v for i, v in enumerate(raw_args) if i not in positions]
+            common = [v for i, v in enumerate(clean_raw_args) if i not in positions]
             results = await asyncio.gather(*[asyncio.to_thread(
-                _run_skill_script, skill, str(args.get("script") or ""),
+                _run_skill_script, skill, script,
                 common + ["--asset-id", value], None) for _, value in selectors])
             return {"queries": results, "note": "多个素材编号已逐个精确查询，避免命令行只保留最后一个编号。"}
-    return await asyncio.to_thread(
-        _run_skill_script, skill, str(args.get("script") or ""),
-        raw_args if isinstance(raw_args, list) else [],
-        args.get("input_text") if isinstance(args.get("input_text"), str) else None,
-    )
+
+    rel = PurePosixPath(script.strip().lstrip("/").replace("\\", "/")).as_posix()
+    is_image_output = rel in image_output_scripts(skill)
+    image_paths, img_error = _resolve_script_image_args(ctx, clean_raw_args, allow_bare_ids=is_image_output)
+    if img_error:
+        return {"error": img_error}
+
+    input_text = args.get("input_text") if isinstance(args.get("input_text"), str) else None
+    job_id = ""
+    output_path: Path | None = None
+    inferred_label = ""
+    if is_image_output:
+        for i, val in enumerate(clean_raw_args[:-1]):
+            if str(val) in {"--out", "-o"} and str(clean_raw_args[i + 1]) != OUTPUT_FILE_PLACEHOLDER:
+                inferred_label = Path(str(clean_raw_args[i + 1])).stem
+                break
+        job_id = uuid.uuid4().hex
+        output_path = settings.output_path / "ai-images" / ctx.user["id"] / "skill-outputs" / f"{job_id}.png"
+
+    if image_paths or output_path is not None:
+        result = await asyncio.to_thread(
+            _run_skill_script, skill, script, clean_raw_args, input_text,
+            image_paths=image_paths or None, output_path=output_path,
+        )
+    else:
+        result = await asyncio.to_thread(
+            _run_skill_script, skill, script, clean_raw_args, input_text,
+        )
+
+    out_file_str = result.pop("output_file", None) if isinstance(result, dict) else None
+    if out_file_str and output_path is not None:
+        out_file = Path(out_file_str)
+        if out_file.is_file():
+            url = f"/ai-images/{quote(ctx.user['id'])}/skill-outputs/{quote(out_file.name)}"
+            label = str(args.get("output_label") or inferred_label or f"{skill.name} 拼版").strip()
+            registered = store.register_job_artifact(
+                job_id, ctx.turn_id, lambda a: _artifact_event(a),
+                session_id=ctx.session_id, user_id=ctx.user["id"],
+                url=url, path=str(out_file), label=label, source_tool_call_id=ctx.call_id,
+                meta={"operation": "skill_script", "skill": skill.name, "script": rel},
+            )
+            artifact, event = registered
+            if ctx.publish:
+                await ctx.publish(event)
+            result["images"] = [{"id": artifact["id"], "url": url, "label": label}]
+    return result
 
 
 async def read_skill_file(ctx: ToolContext, args: dict) -> dict:
@@ -948,11 +1034,15 @@ def _nearby_skill_images(root: Path, target: Path, limit: int = 20) -> list[str]
 
 async def use_skill_image(ctx: ToolContext, args: dict) -> dict:
     """把技能目录里的图片（动作参考、示例图等）登记成对话图片 ID，供参考图和看图使用。
-    不发事件：不进对话卡片，也不放进画布。"""
+    不发事件：不进对话卡片，也不放进画布。
+    purpose="inspect" 表示仅用于 analyze_image 查看样张/版式，不触发后续生图必须携带技能参考图的强校验。"""
     skill = _load_skill(ctx, args.get("name"))
     root = skill.source_path.resolve()
     paths = [str(p or "").strip().lstrip("/") for p in (args.get("paths") or [])][:MAX_SKILL_IMAGES_PER_CALL]
-    ctx.state["skill_ref_attempted"] = True
+    purpose = str(args.get("purpose") or "reference").strip().lower()
+    inspect_only = purpose == "inspect"
+    if not inspect_only:
+        ctx.state["skill_ref_attempted"] = True
     images, errors = [], []
     for rel in paths:
         src = (root / rel).resolve()
@@ -965,12 +1055,15 @@ async def use_skill_image(ctx: ToolContext, args: dict) -> dict:
         out.parent.mkdir(parents=True, exist_ok=True)
         await asyncio.to_thread(out.write_bytes, await asyncio.to_thread(src.read_bytes))
         artifact = store.create_artifact(
-            session_id=ctx.session_id, user_id=ctx.user["id"], kind="skill_ref",
+            session_id=ctx.session_id, user_id=ctx.user["id"],
+            kind="skill_inspect" if inspect_only else "skill_ref",
             url=f"/ai-images/{quote(ctx.user['id'])}/skill-refs/{name}", path=str(out),
             label=f"{skill.name} {rel}", source_tool_call_id=ctx.call_id,
-            meta={"operation": "skill_ref", "skill": skill.name, "path": rel})
+            meta={"operation": "skill_inspect" if inspect_only else "skill_ref",
+                  "skill": skill.name, "path": rel, "purpose": purpose})
         images.append({"id": artifact["id"], "path": rel})
-    ctx.state.setdefault("skill_refs", []).extend(i["id"] for i in images)
+    if not inspect_only:
+        ctx.state.setdefault("skill_refs", []).extend(i["id"] for i in images)
     return {"images": images, "failed": errors}
 
 
@@ -1162,15 +1255,18 @@ def build_tools() -> dict[str, Tool]:
               "required": ["name", "path"]},
              read_skill_file),
         Tool("run_skill_script",
-             "运行白名单技能声明过的查询、检查脚本（加载技能后会说明这个技能允许运行哪些脚本）。"
-             "参数逐个放进 args，不要写 python 和脚本路径；返回脚本的输出。不在白名单里的技能会返回错误。",
+             "运行白名单技能声明过的脚本（加载技能后会说明这个技能允许运行哪些脚本）。"
+             "参数逐个放进 args，不要写 python 和脚本路径；返回脚本的输出。不在白名单里的技能会返回错误。"
+             f"支持图片输出的拼版/合成脚本可在 args 中传 img_xxx 或 {{image:img_xxx}}，输出路径写 {OUTPUT_FILE_PLACEHOLDER}。",
              {"type": "object", "properties": {
                  "name": {"type": "string", "description": "技能名"},
                  "script": {"type": "string", "description": "技能目录里的脚本相对路径，例如 scripts/query_action_packs.py"},
                  "args": {"type": "array", "items": {"type": "string"},
-                          "description": "命令行参数，逐个拆开，例如 [\"--people\", \"单人\", \"--shot-size\", \"全身\"]"},
+                          "description": f"命令行参数，逐个拆开；图片输出脚本可直接传 img_xxx 或 {{image:img_xxx}}，输出路径写 {OUTPUT_FILE_PLACEHOLDER}"},
                  "input_text": {"type": "string",
-                                "description": f"可选，要作为文件传给脚本的内容（例如最终提示词）；args 里对应位置写 {INPUT_FILE_PLACEHOLDER}"}},
+                                "description": f"可选，要作为文件传给脚本的内容（例如最终提示词）；args 里对应位置写 {INPUT_FILE_PLACEHOLDER}"},
+                 "output_label": {"type": "string",
+                                  "description": "可选，图片输出脚本生成成品图的中文展示名，例如\"小葵 A 版模卡总览\""}},
               "required": ["name", "script"]},
              run_skill_script),
         Tool("use_skill_image",
@@ -1179,7 +1275,9 @@ def build_tools() -> dict[str, Tool]:
              {"type": "object", "properties": {
                  "name": {"type": "string", "description": "技能名"},
                  "paths": {"type": "array", "items": {"type": "string"}, "maxItems": MAX_SKILL_IMAGES_PER_CALL,
-                           "description": "技能目录里的图片相对路径，例如 assets/xxx/0007.jpg"}},
+                           "description": "技能目录里的图片相对路径，例如 assets/xxx/0007.jpg"},
+                 "purpose": {"type": "string", "enum": ["reference", "inspect"],
+                             "description": "默认 reference（用于生图参考）；仅用 analyze_image 查看样张/版式且不传入生图时传 inspect"}},
               "required": ["name", "paths"]},
              use_skill_image),
         Tool("remember",
