@@ -224,6 +224,10 @@ async def _run_price_check(ctx: ToolContext, args: dict, folder: str, image_ids:
 
     raw_colors = args.get("colors")
     scope_arg = str(args.get("scope") or "").strip().lower()
+    raw_list = [raw_colors] if isinstance(raw_colors, str) else list(raw_colors or [])
+    if not scope_arg and raw_list and all(str(x or "").strip().lower() in ("all", "全部", "全量") for x in raw_list):
+        scope_arg = "all"
+        raw_colors = None
     wanted_colors = price_check.normalize_colors(raw_colors) if raw_colors else set()
     if not wanted_colors and scope_arg == "marked":
         wanted_colors = {"any"}
@@ -234,6 +238,8 @@ async def _run_price_check(ctx: ToolContext, args: dict, folder: str, image_ids:
         if clarification:
             marks = price_check.summarize_marks(sheets)
             return {
+                "error": "表格中检测到颜色标记，需先向用户确认核对范围",
+                "hidden": True,
                 "needs_confirmation": True,
                 "clarification": clarification,
                 "检测到的标记": {info["label"]: {"工作表": info["sheets"], "行数": info["rows"]}

@@ -37,8 +37,14 @@ _COLOR_ALIASES = {
     "blue": "blue", "蓝": "blue", "蓝色": "blue", "标蓝": "blue", "浅蓝": "blue",
     "orange": "orange", "橙": "orange", "橙色": "orange", "橘": "orange", "橘色": "orange", "橘黄": "orange",
     "purple": "purple", "紫": "purple", "紫色": "purple", "标紫": "purple",
-    "any": "any", "all": "any", "marked": "any", "标记": "any", "标色": "any", "高亮": "any", "有颜色": "any", "所有标记": "any", "全部标记": "any",
+    "any": "any", "marked": "any", "标记": "any", "标色": "any", "高亮": "any", "有颜色": "any", "所有标记": "any", "全部标记": "any",
 }
+_SUBSTRING_ALIASES = sorted(
+    ((k, v) for k, v in _COLOR_ALIASES.items() if k not in ("any", "marked")),
+    key=lambda kv: len(kv[0]),
+    reverse=True,
+)
+_SUBSTRING_ALIAS_RE = re.compile("|".join(re.escape(k) for k, _ in _SUBSTRING_ALIASES))
 _YELLOW_HEXES = {"FFFF00", "FFF2CC", "FFEB9C", "FFE066", "FFD700", "FFFF99", "FFFACD", "FFE599", "F9CB9C", "FFC000"}
 _RED_HEXES = {"FF0000", "C00000", "E06666", "F4CCCC", "EA9999", "FFC7CE", "FF9999", "FF6666", "D9534F", "E04040"}
 _DEFAULT_THEME_PALETTE = [
@@ -127,10 +133,8 @@ def normalize_colors(raw) -> set[str]:
             if token in _COLOR_ALIASES:
                 out.add(_COLOR_ALIASES[token])
                 continue
-            for key, canonical in _COLOR_ALIASES.items():
-                if len(key) >= 1 and key in token and key not in ("all", "any"):
-                    out.add(canonical)
-                    break
+            for m in _SUBSTRING_ALIAS_RE.finditer(token):
+                out.add(_COLOR_ALIASES[m.group(0)])
     return {"any"} if "any" in out else out
 
 
@@ -364,6 +368,7 @@ def _sheet_rows(name: str, rows: list[list], cell_colors: list[list[set[str]]] |
     carried_colors: list[set[str]] = [set() for _ in group_cols]
     for r, rc in zip(body, raw_body_colors):
         row_colors = [set(c) for c in (rc or [])] + [set() for _ in range(max(0, len(headers) - len(rc or [])))]
+        row_only_group_colors: set[str] = set()
         for gi, col in enumerate(group_cols):
             if r[col].startswith("="):  # WPS 单元格图片（=DISPIMG(...)）之类的公式，不算分组名
                 r[col] = ""
@@ -375,7 +380,8 @@ def _sheet_rows(name: str, rows: list[list], cell_colors: list[list[set[str]]] |
                         carried[deeper] = ""
                         carried_colors[deeper] = set()
             elif row_colors[col]:
-                carried_colors[gi] |= row_colors[col]
+                # 单行整行标色时，合并分组列在当前行为空但带底色：只标记当前行，不污染同组后续未标色行
+                row_only_group_colors.update(row_colors[col])
         if not r[key_col]:
             continue
         marks: dict[str, set[str]] = {}
@@ -383,6 +389,8 @@ def _sheet_rows(name: str, rows: list[list], cell_colors: list[list[set[str]]] |
         group_mark = set().union(*carried_colors) if carried_colors else set()
         if group_mark:
             marks["_group"] = group_mark
+        if row_only_group_colors:
+            marks.setdefault("_row", set()).update(row_only_group_colors)
         for col, cols_found in enumerate(row_colors[:len(headers)]):
             if not cols_found or col in group_col_set:
                 continue
@@ -453,20 +461,23 @@ def load_table(data: bytes, filename: str) -> list[Sheet]:
             wb = openpyxl.load_workbook(io.BytesIO(data), data_only=True, read_only=True, keep_links=False)
         except Exception as exc:
             raise TableError(f"表格打不开：{exc}") from exc
-        palette = _theme_palette(wb)
-        tab_colors = _read_tab_colors(data, palette)
-        sheets = []
-        for ws in wb.worksheets:
-            if getattr(ws, "sheet_state", "visible") != "visible":
-                continue
-            raw_rows: list[list] = []
-            raw_colors: list[list[set[str]]] = []
-            for row_cells in ws.iter_rows(values_only=False):
-                raw_rows.append([c.value for c in row_cells])
-                raw_colors.append([_cell_mark_colors(c, palette) for c in row_cells])
-            sheet = _sheet_rows(ws.title, raw_rows, cell_colors=raw_colors, tab_color=tab_colors.get(ws.title))
-            if sheet and sheet.rows:
-                sheets.append(sheet)
+        try:
+            palette = _theme_palette(wb)
+            tab_colors = _read_tab_colors(data, palette)
+            sheets = []
+            for ws in wb.worksheets:
+                if getattr(ws, "sheet_state", "visible") != "visible":
+                    continue
+                raw_rows: list[list] = []
+                raw_colors: list[list[set[str]]] = []
+                for row_cells in ws.iter_rows(values_only=False):
+                    raw_rows.append([c.value for c in row_cells])
+                    raw_colors.append([_cell_mark_colors(c, palette) for c in row_cells])
+                sheet = _sheet_rows(ws.title, raw_rows, cell_colors=raw_colors, tab_color=tab_colors.get(ws.title))
+                if sheet and sheet.rows:
+                    sheets.append(sheet)
+        finally:
+            wb.close()
     if not sheets:
         raise TableError("表格里没有找到商品表（需要有货号/SKU 或商品名称列）")
     return sheets

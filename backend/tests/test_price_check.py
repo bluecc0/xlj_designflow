@@ -1429,8 +1429,12 @@ class ColorMarkFilterTest(unittest.TestCase):
 
                 with patch.object(price_check, "ocr_image", spy_ocr):
                     ask_res = asyncio.run(shared_tools.check_prices(ctx, {"folder": "Z:\\", "request": "帮我核对一下价格"}))
+                from backend.agent2 import user_facing
                 self.assertTrue(ask_res.get("needs_confirmation"))
+                self.assertTrue(ask_res.get("hidden"))
+                self.assertIn("error", ask_res)
                 self.assertIn("clarification", ask_res)
+                self.assertTrue(user_facing.is_internal_tool_error("check_prices", ask_res))
                 self.assertEqual(len(ocr_called), 0)
 
                 # 2. 用户指定只看黄色区域：剪枝跳过 模块B，只对 模块A 里的 1 张图跑 OCR
@@ -1451,7 +1455,7 @@ class ColorMarkFilterTest(unittest.TestCase):
                 self.assertEqual(res["counts"]["一致"], 1)
                 self.assertTrue(any("排除了 1 个无关子文件夹" in n for n in res["说明"]))
 
-                # 3. 用户明确选全量（scope="all"）：不再触发 clarification，核对两个工作表
+                # 3. 用户明确选全量（scope="all" 或误传 colors=["all"]）：不再触发 clarification，核对两个工作表
                 ocr_called.clear()
                 with patch.object(price_check, "ocr_image", spy_ocr), \
                         _assign(default="模块A / 羽绒服"):
@@ -1460,4 +1464,43 @@ class ColorMarkFilterTest(unittest.TestCase):
                 self.assertNotIn("clarification", full_res)
                 self.assertEqual(len(ocr_called), 2)
                 self.assertEqual(full_res["概况"]["核对的工作表"], ["模块A", "模块B"])
+
+                ocr_called.clear()
+                with patch.object(price_check, "ocr_image", spy_ocr), \
+                        _assign(default="模块A / 羽绒服"):
+                    all_color_res = asyncio.run(shared_tools.check_prices(
+                        ctx, {"folder": "Z:\\", "request": "全量核对", "colors": ["all"]}))
+                self.assertNotIn("clarification", all_color_res)
+                self.assertEqual(all_color_res["概况"]["核对范围"], "全部")
+                self.assertEqual(len(ocr_called), 2)
+
+    def test_single_whole_row_fill_does_not_pollute_following_rows(self):
+        from openpyxl.styles import PatternFill
+
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "活动"
+        ws.append(["模块", "款号", "商品名称", "吊牌价", "到手价"])
+        ws.append(["羽绒服", "SKU1", "短羽绒服", 999, 599])
+        ws.append(["", "SKU2", "长羽绒服", 1299, 799])
+        ws.append(["", "SKU3", "羽绒马甲", 699, 399])
+        # 仅选中第 3 行（A3:E3）整行标黄，第 4 行完全无色
+        yellow = PatternFill("solid", fgColor="FFFF00")
+        for col in ("A", "B", "C", "D", "E"):
+            ws[f"{col}3"].fill = yellow
+        buf = io.BytesIO()
+        wb.save(buf)
+
+        sheets = price_check.load_table(buf.getvalue(), "row_mark.xlsx")
+        rows = sheets[0].rows
+        self.assertNotIn("marks", rows[0])
+        self.assertIn("yellow", rows[1].get("marks", {}).get("_row", set()))
+        self.assertNotIn("marks", rows[2])  # SKU3 绝不能被第 3 行的整行标黄污染
+        self.assertIsNone(price_check.row_check_scope(rows[2], {"yellow"}))
+
+    def test_normalize_colors_longest_match_and_no_all_ambiguity(self):
+        self.assertEqual(price_check.normalize_colors(["橘黄色"]), {"orange"})
+        self.assertEqual(price_check.normalize_colors(["标黄标红"]), {"yellow", "red"})
+        self.assertEqual(price_check.normalize_colors(["all"]), set())
+        self.assertEqual(price_check.normalize_colors(["全部标记"]), {"any"})
 
