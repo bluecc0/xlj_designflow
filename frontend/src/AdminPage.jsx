@@ -15,6 +15,7 @@ const ADMIN_ACTIONS = {
   ai_image_upscale: ['高清放大', '#c45b21'],
   grid_promotional: ['智能铺货', '#4f46c8'],
   admin_alert_acknowledge: ['确认异常', '#bd741d'],
+  user_quota_update: ['调整每日限额', '#0f766e'],
   skill_upload: ['上传技能', '#0f8b78'],
   skill_delete: ['删除技能', '#d64545'],
 };
@@ -773,16 +774,26 @@ function AdminServiceCard({ name, desc, connected, configured, probing, throttle
 }
 
 function AdminUserManagement({ currentUser, users, onReload, showTestUsers, onToggleShowTest }) {
-  var [form, setForm] = React.useState({ username: '', displayName: '', role: 'user', password: '', isTest: false });
+  var [form, setForm] = React.useState({ username: '', displayName: '', role: 'user', password: '', isTest: false, dailyLimit: '' });
   var [busy, setBusy] = React.useState(false);
   var [error, setError] = React.useState('');
 
   var createUser = function() {
     if (!form.username.trim() || !form.password.trim() || busy) return;
+    var rawLimit = String(form.dailyLimit || '').trim();
+    var limitVal = null;
+    if (rawLimit !== '') {
+      var parsed = Number(rawLimit);
+      if (!Number.isFinite(parsed) || parsed < 0) {
+        setError('每日限额必须是大于等于 0 的数字（留空表示不限制）');
+        return;
+      }
+      limitVal = Math.round(parsed * 100) / 100;
+    }
     setBusy(true); setError('');
-    window.API.createAdminUser(form.username.trim(), form.role, form.password.trim(), form.displayName.trim(), form.isTest)
+    window.API.createAdminUser(form.username.trim(), form.role, form.password.trim(), form.displayName.trim(), form.isTest, limitVal)
       .then(function() {
-        setForm({ username: '', displayName: '', role: 'user', password: '', isTest: false });
+        setForm({ username: '', displayName: '', role: 'user', password: '', isTest: false, dailyLimit: '' });
         return onReload();
       })
       .catch(function(err) { setError(err.message || '创建失败'); })
@@ -838,6 +849,39 @@ function AdminUserManagement({ currentUser, users, onReload, showTestUsers, onTo
       .finally(function() { setBusy(false); });
   };
 
+  var updateDailyLimit = function(item) {
+    if (busy) return;
+    var currentStr = item.daily_cost_limit_cny == null ? '' : String(item.daily_cost_limit_cny);
+    var nextRaw = window.prompt(
+      '设置「' + adminUserLabel(item) + '」的每日费用上限（人民币元，例如 10）。留空表示不限制，填 0 表示暂停该账号的付费请求。',
+      currentStr
+    );
+    if (nextRaw == null) return;
+    var trimmed = nextRaw.trim();
+    var limitVal = null;
+    if (trimmed !== '') {
+      var parsed = Number(trimmed);
+      if (!Number.isFinite(parsed) || parsed < 0) {
+        setError('每日限额必须是大于等于 0 的数字（留空表示不限制）');
+        return;
+      }
+      limitVal = Math.round(parsed * 100) / 100;
+    }
+    setBusy(true); setError('');
+    window.API.updateAdminUser(item.id, { daily_cost_limit_cny: limitVal })
+      .then(function() {
+        window.dfToast(
+          limitVal == null
+            ? '已取消「' + adminUserLabel(item) + '」的每日费用上限'
+            : '已将「' + adminUserLabel(item) + '」的每日上限设为 ¥' + limitVal.toFixed(2),
+          { tone: 'ok' }
+        );
+        return onReload();
+      })
+      .catch(function(err) { setError(err.message || '每日限额更新失败'); })
+      .finally(function() { setBusy(false); });
+  };
+
   var deleteUser = function(item) {
     if (busy || item.id === currentUser.id) return;
     window.dfConfirm({ title: '删除用户', message: '删除用户「' + adminUserLabel(item) + '」？该操作不会删除其历史任务。', confirmText: '删除', danger: true }).then(function(ok) {
@@ -876,6 +920,9 @@ function AdminUserManagement({ currentUser, users, onReload, showTestUsers, onTo
             <option value="user">普通用户</option>
             <option value="admin">管理员</option>
           </select>
+          <input className="df-admin-control" type="number" min="0" step="0.5" value={form.dailyLimit}
+            placeholder="每日限额(元，空=不限)"
+            onChange={function(e) { setForm(Object.assign({}, form, { dailyLimit: e.target.value })); }} />
           <label style={{ display: 'flex', alignItems: 'center', gap: '5px', fontSize: 11, color: 'var(--admin-muted)', cursor: 'pointer', whiteSpace: 'nowrap' }}>
             <input type="checkbox" checked={form.isTest} onChange={function(e) { setForm(Object.assign({}, form, { isTest: e.target.checked })); }} />
             测试账号（不入统计）
@@ -884,10 +931,16 @@ function AdminUserManagement({ currentUser, users, onReload, showTestUsers, onTo
         </div>
         <div className="df-admin-tablewrap">
           <table className="df-admin-table">
-            <thead><tr><th>展示名称</th><th>角色 / 标记</th><th>任务</th><th>AI 生图</th><th>最近活动</th><th>加入时间</th><th>操作</th></tr></thead>
+            <thead><tr><th>展示名称</th><th>角色 / 标记</th><th>今日用量 / 每日限额</th><th>任务</th><th>AI 生图</th><th>最近活动</th><th>加入时间</th><th>操作</th></tr></thead>
             <tbody>
               {users.map(function(item) {
                 var isSelf = item.id === currentUser.id;
+                var hasLimit = item.daily_cost_limit_cny !== null && item.daily_cost_limit_cny !== undefined;
+                var todayCost = Number(item.today_cost_cny || 0);
+                var limitVal = hasLimit ? Number(item.daily_cost_limit_cny) : null;
+                var exceeded = !!item.today_quota_exceeded;
+                var pct = hasLimit ? Math.min(100, Number(item.today_usage_pct || 0)) : 0;
+                var barColor = exceeded ? '#dc2626' : (pct >= 80 ? '#d97706' : '#0f766e');
                 return (
                   <tr key={item.id}>
                     <td className="df-admin-useridentity">
@@ -900,11 +953,30 @@ function AdminUserManagement({ currentUser, users, onReload, showTestUsers, onTo
                         <span style={{ marginLeft: '6px', color: '#d97706', background: '#fef3c7', padding: '1px 5px', borderRadius: '3px', fontSize: 11, fontWeight: 600 }}>测试</span>
                       ) : null}
                     </td>
+                    <td className="df-admin-nowrap">
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: 12 }}>
+                        <span style={{ fontWeight: 600, color: exceeded ? '#dc2626' : 'var(--admin-ink)' }}>
+                          ¥{todayCost.toFixed(2)}
+                        </span>
+                        <span style={{ color: 'var(--admin-muted)' }}>
+                          / {hasLimit ? ('¥' + limitVal.toFixed(2)) : '不限'}
+                        </span>
+                        {exceeded ? (
+                          <span style={{ color: '#dc2626', background: '#fee2e2', padding: '1px 5px', borderRadius: '3px', fontSize: 10, fontWeight: 600 }}>已超限</span>
+                        ) : null}
+                      </div>
+                      {hasLimit ? (
+                        <div style={{ marginTop: 4, width: 108, height: 4, borderRadius: 99, background: 'rgba(15,23,42,0.08)', overflow: 'hidden' }}>
+                          <div style={{ width: pct + '%', height: '100%', background: barColor, borderRadius: 99 }} />
+                        </div>
+                      ) : null}
+                    </td>
                     <td>{item.total_jobs || 0}</td>
                     <td>{item.total_ai_images || 0}</td>
                     <td className="df-admin-muted df-admin-nowrap">{item.last_action ? adminActionMeta(item.last_action.action)[0] + ' · ' + adminFormatTime(item.last_action.created_at) : '-'}</td>
                     <td className="df-admin-muted df-admin-nowrap">{adminFormatTime(item.created_at)}</td>
                     <td className="df-admin-actions">
+                      <button className="df-admin-linkbutton" disabled={busy} onClick={function() { updateDailyLimit(item); }}>设限额</button>
                       <button className="df-admin-linkbutton" disabled={busy} onClick={function() { updateDisplayName(item); }}>编辑名称</button>
                       <button className="df-admin-linkbutton" disabled={isSelf || busy} onClick={function() { toggleTestStatus(item); }}>{item.is_test ? '设为正常' : '设为测试'}</button>
                       <button className="df-admin-linkbutton" disabled={isSelf || busy} onClick={function() { updateRole(item); }}>切角色</button>

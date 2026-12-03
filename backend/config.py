@@ -367,15 +367,27 @@ class Settings:
                 password_hash = str(item.get("password_hash", "")).strip()
                 display_name = str(item.get("display_name", "")).strip()
                 is_test = bool(item.get("is_test", False))
+                raw_limit = item.get("daily_cost_limit_cny")
+                daily_cost_limit_cny = None
+                if raw_limit is not None and raw_limit != "" and not isinstance(raw_limit, bool):
+                    try:
+                        parsed_limit = float(raw_limit)
+                        if parsed_limit >= 0 and parsed_limit == parsed_limit and parsed_limit != float("inf"):
+                            daily_cost_limit_cny = round(parsed_limit, 2)
+                    except (TypeError, ValueError):
+                        daily_cost_limit_cny = None
                 if username and user_id:
-                    users.append({
+                    entry = {
                         "id": user_id,
                         "username": username,
                         "role": role,
                         "password_hash": password_hash,
                         "display_name": display_name,
                         "is_test": is_test,
-                    })
+                    }
+                    if daily_cost_limit_cny is not None:
+                        entry["daily_cost_limit_cny"] = daily_cost_limit_cny
+                    users.append(entry)
         return users or default_users
 
     def current_vlm_config(self) -> tuple[str, str, str]:
@@ -418,6 +430,25 @@ class Settings:
             for u in getattr(self, "allowed_login_users", [])
             if u.get("is_test")
         }
+
+    def get_user_daily_cost_limit_cny(self, user_id: str | None) -> float | None:
+        """返回指定用户的每日费用上限（人民币元），未设置或为空则返回 None（不限制）。"""
+        uid = str(user_id or "").strip()
+        if not uid:
+            return None
+        for u in getattr(self, "allowed_login_users", []):
+            if str(u.get("id") or "").strip() == uid:
+                raw = u.get("daily_cost_limit_cny")
+                if raw is None or raw == "" or isinstance(raw, bool):
+                    return None
+                try:
+                    val = float(raw)
+                    if val >= 0 and val == val and val != float("inf"):
+                        return round(val, 2)
+                except (TypeError, ValueError):
+                    return None
+                return None
+        return None
 
 
 settings = Settings()

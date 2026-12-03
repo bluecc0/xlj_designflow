@@ -5325,6 +5325,146 @@ def load_admin_cost_center(
     }
 
 
+def load_users_daily_cost_map(
+    *,
+    user_id: str | None = None,
+    include_inflight: bool = True,
+    now: float | None = None,
+) -> dict[str, dict]:
+    """Compute today's (local day 00:00..now) cost summary per user using Cost Center pricing rules.
+
+    Includes completed paid `ai_image_jobs` + `llm_usage_logs`, and optionally in-flight
+    `ai_image_jobs` (`queued`/`processing`/`running`) to prevent concurrent burst bypasses.
+    """
+    from .cost_pricing import get_usd_to_cny_rate, resolve_image_cost, resolve_llm_cost
+
+    ts = float(now) if now is not None else time.time()
+    day_dt = datetime.fromtimestamp(ts).replace(hour=0, minute=0, second=0, microsecond=0)
+    day_start = day_dt.timestamp()
+    day_str = day_dt.strftime("%Y-%m-%d")
+    rate = get_usd_to_cny_rate()
+    clean_uid = str(user_id or "").strip() or None
+
+    with _connect() as conn:
+        img_overrides, llm_overrides = _load_db_pricing_overrides(conn)
+
+        statuses = ("done", "queued", "processing", "running") if include_inflight else ("done",)
+        status_ph = ",".join("?" for _ in statuses)
+        img_where = [f"status IN ({status_ph})", "created_at >= ?"]
+        img_params: list = [*statuses, day_start]
+        llm_where = ["created_at >= ?"]
+        llm_params: list = [day_start]
+
+        if clean_uid:
+            img_where.append("user_id = ?")
+            img_params.append(clean_uid)
+            llm_where.append("user_id = ?")
+            llm_params.append(clean_uid)
+
+        img_rows = conn.execute(
+            f"""
+            SELECT user_id, status, model, provider, resolution, size, cost
+            FROM ai_image_jobs
+            WHERE {' AND '.join(img_where)}
+            """,
+            tuple(img_params),
+        ).fetchall()
+
+        llm_rows = conn.execute(
+            f"""
+            SELECT user_id, model, input_tokens, output_tokens, cost
+            FROM llm_usage_logs
+            WHERE {' AND '.join(llm_where)}
+            """,
+            tuple(llm_params),
+        ).fetchall()
+
+    buckets: dict[str, dict] = {}
+
+    def _bucket(uid: str) -> dict:
+        item = buckets.get(uid)
+        if item is None:
+            item = {
+                "user_id": uid,
+                "date": day_str,
+                "usd_to_cny": rate,
+                "image_cost_usd": 0.0,
+                "llm_cost_usd": 0.0,
+                "inflight_cost_usd": 0.0,
+                "image_calls": 0,
+                "llm_calls": 0,
+                "inflight_calls": 0,
+            }
+            buckets[uid] = item
+        return item
+
+    for r in img_rows:
+        uid = str(r["user_id"] or "").strip()
+        if not uid:
+            continue
+        mname = str(r["model"] or "unknown")
+        if r["cost"] is not None:
+            cost_val, _ = resolve_image_cost(
+                mname,
+                provider=r["provider"],
+                resolution=r["resolution"],
+                size=r["size"],
+                upstream_cost=r["cost"],
+                db_overrides=img_overrides,
+                upstream_is_usd=True,
+            )
+        else:
+            cost_val, _ = resolve_image_cost(
+                mname,
+                provider=r["provider"],
+                resolution=r["resolution"],
+                size=r["size"],
+                upstream_cost=None,
+                db_overrides=img_overrides,
+            )
+        b = _bucket(uid)
+        if r["status"] == "done":
+            b["image_cost_usd"] += float(cost_val)
+            b["image_calls"] += 1
+        else:
+            b["inflight_cost_usd"] += float(cost_val)
+            b["inflight_calls"] += 1
+
+    for r in llm_rows:
+        uid = str(r["user_id"] or "").strip()
+        if not uid:
+            continue
+        mname = str(r["model"] or "unknown")
+        in_tok = int(r["input_tokens"] or 0)
+        out_tok = int(r["output_tokens"] or 0)
+        cost_val, _ = resolve_llm_cost(
+            mname,
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            upstream_cost=r["cost"],
+            db_overrides=llm_overrides,
+        )
+        b = _bucket(uid)
+        b["llm_cost_usd"] += float(cost_val)
+        b["llm_calls"] += 1
+
+    for b in buckets.values():
+        done_usd = b["image_cost_usd"] + b["llm_cost_usd"]
+        total_usd = done_usd + b["inflight_cost_usd"]
+        b["image_cost_usd"] = round(b["image_cost_usd"], 6)
+        b["llm_cost_usd"] = round(b["llm_cost_usd"], 6)
+        b["inflight_cost_usd"] = round(b["inflight_cost_usd"], 6)
+        b["done_cost_usd"] = round(done_usd, 6)
+        b["used_usd"] = round(total_usd, 6)
+        b["image_cost_cny"] = round(b["image_cost_usd"] * rate, 2)
+        b["llm_cost_cny"] = round(b["llm_cost_usd"] * rate, 2)
+        b["inflight_cost_cny"] = round(b["inflight_cost_usd"] * rate, 2)
+        b["done_cost_cny"] = round(done_usd * rate, 2)
+        b["used_cny"] = round(total_usd * rate, 2)
+
+    return buckets
+
+
 def list_admin_model_pricing() -> list[dict]:
     """List registered model pricing rows plus any observed models without explicit pricing."""
     from .cost_pricing import normalize_model_key

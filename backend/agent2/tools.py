@@ -350,6 +350,11 @@ async def generate_image(ctx: ToolContext, args: dict) -> dict:
 
 
 async def _submit_image(ctx: ToolContext, args: dict, release) -> dict:
+    from ..usage_quota import QuotaExceededError, check_user_quota
+    try:
+        check_user_quota(ctx.user, action="AI 生图")
+    except QuotaExceededError as exc:
+        return {"error": exc.message, "code": "quota_exceeded", "submitted": False, "retryable": False}
     if ctx.state.get('submission_confirmation'):
         return {'error': '尚未得到用户对替代方案的明确同意，不能提交图片任务。',
                 'clarification': ctx.state['submission_confirmation'],
@@ -723,6 +728,11 @@ def _action_category_question(category_error: str) -> str:
 # ── analyze_image ─────────────────────────────────────────────────────────────
 
 async def analyze_image(ctx: ToolContext, args: dict) -> dict:
+    from ..usage_quota import QuotaExceededError, check_user_quota
+    try:
+        check_user_quota(ctx.user, action="AI 识图")
+    except QuotaExceededError as exc:
+        return {"error": exc.message, "code": "quota_exceeded"}
     data, _name = _artifact_bytes(ctx, args.get("image_id"))
     question = str(args.get("question") or "").strip() or "描述这张图：主体是什么、外观特征、颜色材质、构图和风格，图里有哪些文字。"
     question += "\n动作只描述可见道具、支撑物、脚手接触关系，不得补出不存在的滑板。图片的平台编号由上传元数据确定，不是视觉判断任务。"

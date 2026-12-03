@@ -10,6 +10,7 @@ from fastapi.responses import StreamingResponse
 from PIL import Image
 
 from ..character_cards import resolve_cards
+from ..usage_quota import enforce_user_quota_http
 from . import service, store, user_facing
 
 router = APIRouter(prefix="/agent2")
@@ -121,6 +122,7 @@ async def send_message(request: Request, session_id: str, message: str = Form(""
                        images: list[UploadFile] = File(default=[]), files: list[UploadFile] = File(default=[]),
                        character_ids: str = Form("")):
     user, session = _session(request, session_id)
+    enforce_user_quota_http(user, action="Agent 对话与生图")
     text = message.strip()
     cards = resolve_cards(user, character_ids)
     if not text and not images and not files:
@@ -145,6 +147,7 @@ async def answer(request: Request, turn_id: str, answer: str = Form(""),
     if not turn:
         raise HTTPException(404, "轮次不存在")
     _user_, session = _session(request, turn["session_id"])
+    enforce_user_quota_http(user, action="Agent 继续执行")
     text = answer.strip()
     if not text and not images and not files:
         raise HTTPException(400, "回答不能为空")

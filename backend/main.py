@@ -154,6 +154,12 @@ from .team_canvas import (
 from .team_canvas import router as team_canvas_router
 from .user_profile import init_user_profile_tables, public_user
 from .user_profile import router as user_profile_router
+from .usage_quota import (
+    enforce_user_quota_http,
+    get_all_users_daily_quota_map,
+    get_user_daily_quota_status,
+    normalize_daily_cost_limit,
+)
 from .user_skill_store import (
     MAX_UPLOAD_BYTES as MAX_SKILL_UPLOAD_BYTES,
     SkillUploadError,
@@ -800,6 +806,7 @@ def _public_login_user(user: dict) -> dict:
         "display_name": user.get("display_name", ""),
         "role": user.get("role", "user"),
         "is_test": bool(user.get("is_test", False)),
+        "daily_cost_limit_cny": user.get("daily_cost_limit_cny"),
     }
 
 
@@ -2852,6 +2859,13 @@ def auth_me(request: Request):
     return {"user": public_user(user)}
 
 
+@app.get("/auth/quota")
+def auth_quota(request: Request):
+    """返回当前登录用户今日费用与每日额度状态。"""
+    user = _current_user(request)
+    return get_user_daily_quota_status(user["id"])
+
+
 @app.get("/auth/options")
 def auth_options():
     return {"users": [{"username": u["username"]} for u in settings.allowed_login_users]}
@@ -4366,6 +4380,7 @@ async def agent_skill_plan_stream_endpoint(
     一起发给 skill LLM，planner 真正看图分析并产出 final_prompt。
     """
     user = _current_user(request)
+    enforce_user_quota_http(user, action="技能规划")
     user_prompt = (prompt or "").strip()
     if not user_prompt:
         raise HTTPException(400, "prompt 不能为空")
@@ -5152,6 +5167,7 @@ async def submit_outpainting_job(user: dict, body: dict, *, source, source_kind:
                                  client_request_id: str, mode: str, extra_meta: dict | None = None) -> dict:
     """校验几何、占用并发名额、建任务并提交后台扩图。画布接口和 Agent 工具共用；
     extra_meta 记录调用方信息（例如 Agent 的会话和工具调用）。"""
+    enforce_user_quota_http(user, action="AI 扩图")
     raw_outpaint = body.get("outpaint")
     outpaint = raw_outpaint if isinstance(raw_outpaint, dict) else body
     limits = _outpainting_effective_limits(mode)
@@ -5414,6 +5430,7 @@ def start_image_operation(user: dict, operation: str, job_id: str, src_path: Pat
         prompt = "local ai matting background removal"
         runner = _run_matting_background(job_id, dict(user), src_path, created_at)
     elif operation == "layer_extract":
+        enforce_user_quota_http(user, action="图层分离")
         provider = getattr(settings, "layer_extract_provider", "apimart")
         model_name = getattr(settings, "layer_extract_model", "seedream-5-5")
         model, prompt = "layer-extract", "Seedream 5.5 图层分离并导出 PSD"
@@ -5807,6 +5824,7 @@ async def ai_image_retry(request: Request):
         raise HTTPException(400, "job_id 不能为空")
 
     user = _current_user(request)
+    enforce_user_quota_http(user, action="重试生图")
     old_job = load_ai_image_job(job_id)
     if not old_job:
         raise HTTPException(404, "任务不存在")
@@ -6279,6 +6297,7 @@ async def describe_inspiration(request: Request, post_id: str):
         }
     if not get_model_routes("vlm"):
         raise HTTPException(503, "VLM 未配置，无法反推 prompt")
+    enforce_user_quota_http(user, action="灵感反推")
     image_data_url = await _resolve_image_data_url(post.get("image_url") or post.get("thumb_url") or "")
     if not image_data_url:
         raise HTTPException(400, "无法读取灵感图片")
@@ -6735,6 +6754,7 @@ async def ai_image_endpoint(
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     user = _current_user(request)
+    enforce_user_quota_http(user, action="AI 生图")
     # 建会话、写消息之前先校验角色：选了却用不了时直接报错，不留下半条记录
     character_cards = resolve_cards(user, character_ids)
     character_refs = await asyncio.to_thread(load_card_refs, character_cards)
@@ -7111,6 +7131,7 @@ async def ai_image_outfit_change(
     返回结构与 /ai-image 一致（job_id / job_ids），前端轮询 GET /ai-image/{job_id}。
     """
     user = _current_user(request)
+    enforce_user_quota_http(user, action="AI 换装")
     client_req = _sanitize_log_field(
         (client_request_id or "").strip() or (request.headers.get("x-client-request-id") or "").strip() or "-",
         64,
@@ -7382,6 +7403,7 @@ async def ai_image_view_angle(
     返回结构与 /ai-image 一致（job_id / job_ids），另附每个任务的视角名 labels。
     """
     user = _current_user(request)
+    enforce_user_quota_http(user, action="视角转换")
     client_req = _sanitize_log_field(
         (client_request_id or "").strip() or (request.headers.get("x-client-request-id") or "").strip() or "-",
         64,
@@ -7525,6 +7547,8 @@ async def chat_endpoint(req: ChatRequest, request: Request):
     """
     AI 对话接口：Sub2API 优先、APIMart 兜底，注入平台上下文和工作台状态。
     """
+    user = _current_user(request)
+    enforce_user_quota_http(user, action="AI 对话")
     if not get_model_routes("chat_llm"):
         raise HTTPException(503, "未配置 Sub2API/APIMart LLM")
 
@@ -7931,24 +7955,33 @@ def admin_save_cost_center_pricing(request: Request, body: dict):
 
 @app.get("/admin/users")
 def admin_users(request: Request, include_test: bool = False):
-    """用户列表 + 活动统计（仅管理员，以 login_users.json 为准，补充 DB 活动数据）"""
+    """用户列表 + 活动统计 + 今日额度使用情况（仅管理员，以 login_users.json 为准，补充 DB 活动数据）"""
     user = _current_user(request)
     if not _is_admin(user):
         raise HTTPException(403, "需要管理员权限")
     db_users = load_admin_users()
     db_by_id = {u["id"]: u for u in db_users}
+    quota_by_id = get_all_users_daily_quota_map()
     merged = []
     for u in settings.allowed_login_users:
         is_test = bool(u.get("is_test", False))
         if not include_test and is_test:
             continue
         stats = db_by_id.get(u["id"], {})
+        quota = quota_by_id.get(u["id"], {})
         merged.append({
             "id": u["id"],
             "username": u["username"],
             "display_name": u.get("display_name", ""),
             "role": u.get("role", "user"),
             "is_test": is_test,
+            "daily_cost_limit_cny": u.get("daily_cost_limit_cny"),
+            "today_cost_cny": quota.get("used_cny", 0.0),
+            "today_done_cost_cny": quota.get("done_cost_cny", 0.0),
+            "today_inflight_cost_cny": quota.get("inflight_cost_cny", 0.0),
+            "today_remaining_cny": quota.get("remaining_cny"),
+            "today_quota_exceeded": bool(quota.get("exceeded", False)),
+            "today_usage_pct": quota.get("usage_pct"),
             "created_at": stats.get("created_at"),
             "total_jobs": stats.get("total_jobs", 0),
             "total_special_jobs": stats.get("total_special_jobs", 0),
@@ -7971,6 +8004,10 @@ def admin_create_user(request: Request, body: dict):
     password = (body.get("password") or "").strip()
     display_name = (body.get("display_name") or "").strip()
     is_test = bool(body.get("is_test", False))
+    try:
+        daily_cost_limit_cny = normalize_daily_cost_limit(body.get("daily_cost_limit_cny"))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
     if not username:
         raise HTTPException(400, "username 不能为空")
     if role not in ("admin", "user"):
@@ -7988,6 +8025,8 @@ def admin_create_user(request: Request, body: dict):
         "is_test": is_test,
         "password_hash": hash_password(password),
     }
+    if daily_cost_limit_cny is not None:
+        new_user["daily_cost_limit_cny"] = daily_cost_limit_cny
     settings.save_login_users(list(settings.allowed_login_users) + [new_user])
     sync_user_test_status(new_id, is_test)
     return {"user": _public_login_user(new_user)}
@@ -7995,7 +8034,7 @@ def admin_create_user(request: Request, body: dict):
 
 @app.put("/admin/users/{user_id}")
 def admin_update_user(request: Request, user_id: str, body: dict):
-    """更新用户角色 / 属性（仅管理员）"""
+    """更新用户角色 / 属性 / 每日限额（仅管理员）"""
     admin = _current_user(request)
     if not _is_admin(admin):
         raise HTTPException(403, "需要管理员权限")
@@ -8004,6 +8043,9 @@ def admin_update_user(request: Request, user_id: str, body: dict):
     if idx is None:
         raise HTTPException(404, f"用户 {user_id} 不存在")
     updates = {}
+    clear_limit = False
+    quota_changed = False
+    old_limit = users[idx].get("daily_cost_limit_cny")
     if "role" in body and body["role"] in ("admin", "user"):
         updates["role"] = body["role"]
     if "username" in body and body["username"].strip():
@@ -8012,12 +8054,39 @@ def admin_update_user(request: Request, user_id: str, body: dict):
         updates["display_name"] = str(body.get("display_name") or "").strip()[:40]
     if "is_test" in body:
         updates["is_test"] = bool(body["is_test"])
-    if not updates:
-        raise HTTPException(400, "至少需要 role、username、display_name 或 is_test 字段")
+    if "daily_cost_limit_cny" in body:
+        try:
+            parsed_limit = normalize_daily_cost_limit(body.get("daily_cost_limit_cny"))
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        quota_changed = True
+        if parsed_limit is None:
+            clear_limit = True
+        else:
+            updates["daily_cost_limit_cny"] = parsed_limit
+    if not updates and not clear_limit:
+        raise HTTPException(400, "至少需要 role、username、display_name、is_test 或 daily_cost_limit_cny 字段")
     users[idx].update(updates)
+    if clear_limit:
+        users[idx].pop("daily_cost_limit_cny", None)
     settings.save_login_users(users)
     if "is_test" in updates:
         sync_user_test_status(user_id, updates["is_test"])
+    if quota_changed:
+        new_limit = users[idx].get("daily_cost_limit_cny")
+        try:
+            log_operation(
+                user_id=admin["id"],
+                username=admin.get("username", ""),
+                action="user_quota_update",
+                detail=f"target={user_id} old={old_limit} new={new_limit}",
+                payload=json.dumps(
+                    {"target_user_id": user_id, "old_limit_cny": old_limit, "new_limit_cny": new_limit},
+                    ensure_ascii=False,
+                ),
+            )
+        except Exception:
+            logger.exception("failed to write user_quota_update operation log")
     return {"user": _public_login_user(users[idx])}
 
 

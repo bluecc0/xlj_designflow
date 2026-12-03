@@ -1243,7 +1243,19 @@ const PersonalSettingsModal = ({
   const [newPassword, setNewPassword] = React.useState('');
   const [confirmPassword, setConfirmPassword] = React.useState('');
   const [savingPassword, setSavingPassword] = React.useState(false);
+  const [quota, setQuota] = React.useState(null);
   const fileRef = React.useRef(null);
+  React.useEffect(function () {
+    var alive = true;
+    if (window.API && typeof window.API.getMyQuota === 'function') {
+      window.API.getMyQuota().then(function (data) {
+        if (alive) setQuota(data);
+      }).catch(function () {});
+    }
+    return function () {
+      alive = false;
+    };
+  }, []);
   React.useEffect(function () {
     const onKey = function (e) {
       if (e.key === 'Escape') {
@@ -1559,6 +1571,45 @@ const PersonalSettingsModal = ({
       fontSize: 11
     }
   }, "\u79FB\u9664")))), /*#__PURE__*/React.createElement(SettingsSection, {
+    title: "\u4ECA\u65E5\u8D39\u7528\u989D\u5EA6"
+  }, /*#__PURE__*/React.createElement(SettingsRow, {
+    label: "\u4ECA\u65E5\u5DF2\u7528 / \u6BCF\u65E5\u4E0A\u9650",
+    hint: quota && quota.limit_cny != null ? quota.exceeded ? '今日额度已用完，付费生图与对话请求已暂停，如需调整请联系管理员' : '今日剩余约 ¥' + Number(quota.remaining_cny || 0).toFixed(2) + '（每日 00:00 自动重置）' : '当前账号未设置每日上限（每日 00:00 按自然日统计）'
+  }, /*#__PURE__*/React.createElement("div", {
+    style: {
+      textAlign: 'right',
+      whiteSpace: 'nowrap'
+    }
+  }, /*#__PURE__*/React.createElement("div", {
+    style: {
+      fontSize: 13,
+      fontWeight: 600,
+      color: quota && quota.exceeded ? '#dc2626' : 'var(--ink)'
+    }
+  }, quota ? '¥' + Number(quota.used_cny || 0).toFixed(2) : '加载中…', quota ? /*#__PURE__*/React.createElement("span", {
+    style: {
+      fontWeight: 400,
+      color: 'var(--ink-3)',
+      marginLeft: 4
+    }
+  }, "/ ", quota.limit_cny != null ? '¥' + Number(quota.limit_cny).toFixed(2) : '不限') : null), quota && quota.limit_cny != null ? /*#__PURE__*/React.createElement("div", {
+    style: {
+      marginTop: 5,
+      width: 110,
+      height: 4,
+      borderRadius: 99,
+      background: 'var(--line-2)',
+      overflow: 'hidden',
+      marginLeft: 'auto'
+    }
+  }, /*#__PURE__*/React.createElement("div", {
+    style: {
+      width: Math.min(100, Number(quota.usage_pct || 0)) + '%',
+      height: '100%',
+      borderRadius: 99,
+      background: quota.exceeded ? '#dc2626' : Number(quota.usage_pct || 0) >= 80 ? '#d97706' : '#0f766e'
+    }
+  })) : null))), /*#__PURE__*/React.createElement(SettingsSection, {
     title: "\u4E2A\u4EBA\u8D44\u6599"
   }, /*#__PURE__*/React.createElement(SettingsRow, {
     label: "\u6635\u79F0",
@@ -14510,6 +14561,7 @@ const ADMIN_ACTIONS = {
   ai_image_upscale: ['高清放大', '#c45b21'],
   grid_promotional: ['智能铺货', '#4f46c8'],
   admin_alert_acknowledge: ['确认异常', '#bd741d'],
+  user_quota_update: ['调整每日限额', '#0f766e'],
   skill_upload: ['上传技能', '#0f8b78'],
   skill_delete: ['删除技能', '#d64545']
 };
@@ -15324,21 +15376,33 @@ function AdminUserManagement({
     displayName: '',
     role: 'user',
     password: '',
-    isTest: false
+    isTest: false,
+    dailyLimit: ''
   });
   var [busy, setBusy] = React.useState(false);
   var [error, setError] = React.useState('');
   var createUser = function () {
     if (!form.username.trim() || !form.password.trim() || busy) return;
+    var rawLimit = String(form.dailyLimit || '').trim();
+    var limitVal = null;
+    if (rawLimit !== '') {
+      var parsed = Number(rawLimit);
+      if (!Number.isFinite(parsed) || parsed < 0) {
+        setError('每日限额必须是大于等于 0 的数字（留空表示不限制）');
+        return;
+      }
+      limitVal = Math.round(parsed * 100) / 100;
+    }
     setBusy(true);
     setError('');
-    window.API.createAdminUser(form.username.trim(), form.role, form.password.trim(), form.displayName.trim(), form.isTest).then(function () {
+    window.API.createAdminUser(form.username.trim(), form.role, form.password.trim(), form.displayName.trim(), form.isTest, limitVal).then(function () {
       setForm({
         username: '',
         displayName: '',
         role: 'user',
         password: '',
-        isTest: false
+        isTest: false,
+        dailyLimit: ''
       });
       return onReload();
     }).catch(function (err) {
@@ -15417,6 +15481,36 @@ function AdminUserManagement({
       display_name: nextName.trim()
     }).then(onReload).catch(function (err) {
       setError(err.message || '展示名称更新失败');
+    }).finally(function () {
+      setBusy(false);
+    });
+  };
+  var updateDailyLimit = function (item) {
+    if (busy) return;
+    var currentStr = item.daily_cost_limit_cny == null ? '' : String(item.daily_cost_limit_cny);
+    var nextRaw = window.prompt('设置「' + adminUserLabel(item) + '」的每日费用上限（人民币元，例如 10）。留空表示不限制，填 0 表示暂停该账号的付费请求。', currentStr);
+    if (nextRaw == null) return;
+    var trimmed = nextRaw.trim();
+    var limitVal = null;
+    if (trimmed !== '') {
+      var parsed = Number(trimmed);
+      if (!Number.isFinite(parsed) || parsed < 0) {
+        setError('每日限额必须是大于等于 0 的数字（留空表示不限制）');
+        return;
+      }
+      limitVal = Math.round(parsed * 100) / 100;
+    }
+    setBusy(true);
+    setError('');
+    window.API.updateAdminUser(item.id, {
+      daily_cost_limit_cny: limitVal
+    }).then(function () {
+      window.dfToast(limitVal == null ? '已取消「' + adminUserLabel(item) + '」的每日费用上限' : '已将「' + adminUserLabel(item) + '」的每日上限设为 ¥' + limitVal.toFixed(2), {
+        tone: 'ok'
+      });
+      return onReload();
+    }).catch(function (err) {
+      setError(err.message || '每日限额更新失败');
     }).finally(function () {
       setBusy(false);
     });
@@ -15512,7 +15606,19 @@ function AdminUserManagement({
     value: "user"
   }, "\u666E\u901A\u7528\u6237"), /*#__PURE__*/React.createElement("option", {
     value: "admin"
-  }, "\u7BA1\u7406\u5458")), /*#__PURE__*/React.createElement("label", {
+  }, "\u7BA1\u7406\u5458")), /*#__PURE__*/React.createElement("input", {
+    className: "df-admin-control",
+    type: "number",
+    min: "0",
+    step: "0.5",
+    value: form.dailyLimit,
+    placeholder: "\u6BCF\u65E5\u9650\u989D(\u5143\uFF0C\u7A7A=\u4E0D\u9650)",
+    onChange: function (e) {
+      setForm(Object.assign({}, form, {
+        dailyLimit: e.target.value
+      }));
+    }
+  }), /*#__PURE__*/React.createElement("label", {
     style: {
       display: 'flex',
       alignItems: 'center',
@@ -15538,8 +15644,14 @@ function AdminUserManagement({
     className: "df-admin-tablewrap"
   }, /*#__PURE__*/React.createElement("table", {
     className: "df-admin-table"
-  }, /*#__PURE__*/React.createElement("thead", null, /*#__PURE__*/React.createElement("tr", null, /*#__PURE__*/React.createElement("th", null, "\u5C55\u793A\u540D\u79F0"), /*#__PURE__*/React.createElement("th", null, "\u89D2\u8272 / \u6807\u8BB0"), /*#__PURE__*/React.createElement("th", null, "\u4EFB\u52A1"), /*#__PURE__*/React.createElement("th", null, "AI \u751F\u56FE"), /*#__PURE__*/React.createElement("th", null, "\u6700\u8FD1\u6D3B\u52A8"), /*#__PURE__*/React.createElement("th", null, "\u52A0\u5165\u65F6\u95F4"), /*#__PURE__*/React.createElement("th", null, "\u64CD\u4F5C"))), /*#__PURE__*/React.createElement("tbody", null, users.map(function (item) {
+  }, /*#__PURE__*/React.createElement("thead", null, /*#__PURE__*/React.createElement("tr", null, /*#__PURE__*/React.createElement("th", null, "\u5C55\u793A\u540D\u79F0"), /*#__PURE__*/React.createElement("th", null, "\u89D2\u8272 / \u6807\u8BB0"), /*#__PURE__*/React.createElement("th", null, "\u4ECA\u65E5\u7528\u91CF / \u6BCF\u65E5\u9650\u989D"), /*#__PURE__*/React.createElement("th", null, "\u4EFB\u52A1"), /*#__PURE__*/React.createElement("th", null, "AI \u751F\u56FE"), /*#__PURE__*/React.createElement("th", null, "\u6700\u8FD1\u6D3B\u52A8"), /*#__PURE__*/React.createElement("th", null, "\u52A0\u5165\u65F6\u95F4"), /*#__PURE__*/React.createElement("th", null, "\u64CD\u4F5C"))), /*#__PURE__*/React.createElement("tbody", null, users.map(function (item) {
     var isSelf = item.id === currentUser.id;
+    var hasLimit = item.daily_cost_limit_cny !== null && item.daily_cost_limit_cny !== undefined;
+    var todayCost = Number(item.today_cost_cny || 0);
+    var limitVal = hasLimit ? Number(item.daily_cost_limit_cny) : null;
+    var exceeded = !!item.today_quota_exceeded;
+    var pct = hasLimit ? Math.min(100, Number(item.today_usage_pct || 0)) : 0;
+    var barColor = exceeded ? '#dc2626' : pct >= 80 ? '#d97706' : '#0f766e';
     return /*#__PURE__*/React.createElement("tr", {
       key: item.id
     }, /*#__PURE__*/React.createElement("td", {
@@ -15554,13 +15666,62 @@ function AdminUserManagement({
         fontSize: 11,
         fontWeight: 600
       }
-    }, "\u6D4B\u8BD5") : null), /*#__PURE__*/React.createElement("td", null, item.total_jobs || 0), /*#__PURE__*/React.createElement("td", null, item.total_ai_images || 0), /*#__PURE__*/React.createElement("td", {
+    }, "\u6D4B\u8BD5") : null), /*#__PURE__*/React.createElement("td", {
+      className: "df-admin-nowrap"
+    }, /*#__PURE__*/React.createElement("div", {
+      style: {
+        display: 'flex',
+        alignItems: 'center',
+        gap: '6px',
+        fontSize: 12
+      }
+    }, /*#__PURE__*/React.createElement("span", {
+      style: {
+        fontWeight: 600,
+        color: exceeded ? '#dc2626' : 'var(--admin-ink)'
+      }
+    }, "\xA5", todayCost.toFixed(2)), /*#__PURE__*/React.createElement("span", {
+      style: {
+        color: 'var(--admin-muted)'
+      }
+    }, "/ ", hasLimit ? '¥' + limitVal.toFixed(2) : '不限'), exceeded ? /*#__PURE__*/React.createElement("span", {
+      style: {
+        color: '#dc2626',
+        background: '#fee2e2',
+        padding: '1px 5px',
+        borderRadius: '3px',
+        fontSize: 10,
+        fontWeight: 600
+      }
+    }, "\u5DF2\u8D85\u9650") : null), hasLimit ? /*#__PURE__*/React.createElement("div", {
+      style: {
+        marginTop: 4,
+        width: 108,
+        height: 4,
+        borderRadius: 99,
+        background: 'rgba(15,23,42,0.08)',
+        overflow: 'hidden'
+      }
+    }, /*#__PURE__*/React.createElement("div", {
+      style: {
+        width: pct + '%',
+        height: '100%',
+        background: barColor,
+        borderRadius: 99
+      }
+    })) : null), /*#__PURE__*/React.createElement("td", null, item.total_jobs || 0), /*#__PURE__*/React.createElement("td", null, item.total_ai_images || 0), /*#__PURE__*/React.createElement("td", {
       className: "df-admin-muted df-admin-nowrap"
     }, item.last_action ? adminActionMeta(item.last_action.action)[0] + ' · ' + adminFormatTime(item.last_action.created_at) : '-'), /*#__PURE__*/React.createElement("td", {
       className: "df-admin-muted df-admin-nowrap"
     }, adminFormatTime(item.created_at)), /*#__PURE__*/React.createElement("td", {
       className: "df-admin-actions"
     }, /*#__PURE__*/React.createElement("button", {
+      className: "df-admin-linkbutton",
+      disabled: busy,
+      onClick: function () {
+        updateDailyLimit(item);
+      }
+    }, "\u8BBE\u9650\u989D"), /*#__PURE__*/React.createElement("button", {
       className: "df-admin-linkbutton",
       disabled: busy,
       onClick: function () {

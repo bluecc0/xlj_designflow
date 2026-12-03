@@ -265,6 +265,11 @@ MAX_SKU_ANGLES = 3
 
 
 async def outfit_change_tool(ctx: ToolContext, args: dict) -> dict:
+    from ..usage_quota import QuotaExceededError, check_user_quota
+    try:
+        check_user_quota(ctx.user, action="AI 换装")
+    except QuotaExceededError as exc:
+        return {"error": exc.message, "code": "quota_exceeded"}
     person = _source(ctx, args.get("person_image_id"))
     slots = [s for s in (args.get("slots") or []) if s in outfit_change.GARMENT_SLOTS]
     refs: list[tuple[bytes, str]] = [_artifact_bytes(ctx, person["id"])]
