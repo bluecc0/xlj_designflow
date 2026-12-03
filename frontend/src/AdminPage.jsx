@@ -951,7 +951,7 @@ function AdminQuotaModal({ item, busy, onClose, onSave }) {
 
           <div className="df-admin-quotahint">
             • 达到上限后将拦截付费生图、高分辨率、扩图、分层等按量计费请求。<br/>
-            • 免费 Sub2API 线路与本地操作（抠图 / 放大 / 矢量化）不计入限额，超额后仍可继续使用。<br/>
+            • 免费订阅线路与本地操作（抠图 / 放大 / 矢量化）不计入限额，超额后仍可继续使用。<br/>
             • 设为 0 表示暂停付费请求，留空表示不限制；每日 00:00 自动重置。
           </div>
         </div>

@@ -1574,7 +1574,7 @@ const PersonalSettingsModal = ({
     title: "\u4ECA\u65E5\u8D39\u7528\u989D\u5EA6"
   }, /*#__PURE__*/React.createElement(SettingsRow, {
     label: "\u4ECA\u65E5\u5DF2\u7528 / \u6BCF\u65E5\u4E0A\u9650",
-    hint: quota && quota.limit_cny != null ? quota.exceeded ? '今日付费额度已用完，付费模型与线路已暂停（仍可使用免费 Sub2API 线路），如需调整请联系管理员' : '今日剩余约 ¥' + Number(quota.remaining_cny || 0).toFixed(2) + '（免费 Sub2API 不计入，每日 00:00 重置）' : '当前账号未设置每日上限（免费 Sub2API 不计入，每日 00:00 按自然日统计）'
+    hint: quota && quota.limit_cny != null ? quota.exceeded ? '今日付费额度已用完，高阶付费模型与功能已暂停（常规 1K 生图与对话仍可使用），如需调整请联系管理员' : '今日剩余约 ¥' + Number(quota.remaining_cny || 0).toFixed(2) + '（仅统计按量付费消耗，每日 00:00 重置）' : '当前账号未设置每日上限（仅统计按量付费消耗，每日 00:00 按自然日统计）'
   }, /*#__PURE__*/React.createElement("div", {
     style: {
       textAlign: 'right',
@@ -15669,7 +15669,7 @@ function AdminQuotaModal({
     }
   }, localErr) : null, /*#__PURE__*/React.createElement("div", {
     className: "df-admin-quotahint"
-  }, "\u2022 \u8FBE\u5230\u4E0A\u9650\u540E\u5C06\u62E6\u622A\u4ED8\u8D39\u751F\u56FE\u3001\u9AD8\u5206\u8FA8\u7387\u3001\u6269\u56FE\u3001\u5206\u5C42\u7B49\u6309\u91CF\u8BA1\u8D39\u8BF7\u6C42\u3002", /*#__PURE__*/React.createElement("br", null), "\u2022 \u514D\u8D39 Sub2API \u7EBF\u8DEF\u4E0E\u672C\u5730\u64CD\u4F5C\uFF08\u62A0\u56FE / \u653E\u5927 / \u77E2\u91CF\u5316\uFF09\u4E0D\u8BA1\u5165\u9650\u989D\uFF0C\u8D85\u989D\u540E\u4ECD\u53EF\u7EE7\u7EED\u4F7F\u7528\u3002", /*#__PURE__*/React.createElement("br", null), "\u2022 \u8BBE\u4E3A 0 \u8868\u793A\u6682\u505C\u4ED8\u8D39\u8BF7\u6C42\uFF0C\u7559\u7A7A\u8868\u793A\u4E0D\u9650\u5236\uFF1B\u6BCF\u65E5 00:00 \u81EA\u52A8\u91CD\u7F6E\u3002")), /*#__PURE__*/React.createElement("div", {
+  }, "\u2022 \u8FBE\u5230\u4E0A\u9650\u540E\u5C06\u62E6\u622A\u4ED8\u8D39\u751F\u56FE\u3001\u9AD8\u5206\u8FA8\u7387\u3001\u6269\u56FE\u3001\u5206\u5C42\u7B49\u6309\u91CF\u8BA1\u8D39\u8BF7\u6C42\u3002", /*#__PURE__*/React.createElement("br", null), "\u2022 \u514D\u8D39\u8BA2\u9605\u7EBF\u8DEF\u4E0E\u672C\u5730\u64CD\u4F5C\uFF08\u62A0\u56FE / \u653E\u5927 / \u77E2\u91CF\u5316\uFF09\u4E0D\u8BA1\u5165\u9650\u989D\uFF0C\u8D85\u989D\u540E\u4ECD\u53EF\u7EE7\u7EED\u4F7F\u7528\u3002", /*#__PURE__*/React.createElement("br", null), "\u2022 \u8BBE\u4E3A 0 \u8868\u793A\u6682\u505C\u4ED8\u8D39\u8BF7\u6C42\uFF0C\u7559\u7A7A\u8868\u793A\u4E0D\u9650\u5236\uFF1B\u6BCF\u65E5 00:00 \u81EA\u52A8\u91CD\u7F6E\u3002")), /*#__PURE__*/React.createElement("div", {
     className: "df-admin-modalfoot"
   }, /*#__PURE__*/React.createElement("button", {
     type: "button",

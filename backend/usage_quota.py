@@ -18,7 +18,7 @@ from .cost_pricing import get_usd_to_cny_rate
 from .job_store import load_users_daily_cost_map
 
 FREE_QUOTA_PROVIDERS = frozenset({"local", "sub2api"})
-SUB2API_IMAGE_HINT = "可切换至免费 Sub2API 线路（如 GPT Image 2.6 / 2.5 / 2 的 1K 标准画质）继续使用"
+SUB2API_IMAGE_HINT = "可切换至常规模型（如 GPT Image 2.6 / 2.5 / 2 的 1K 标准画质）继续使用"
 
 
 class QuotaExceededError(Exception):

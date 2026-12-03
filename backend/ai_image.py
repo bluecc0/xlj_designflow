@@ -3203,7 +3203,7 @@ async def smart_generate_image_async(
             continue
 
     if quota_blocked_paid:
-        check_user_quota(user_id, action="AI 生图", allow_free_route=False, free_route_hint="免费 Sub2API 线路暂不可用，且今日付费额度已用尽")
+        check_user_quota(user_id, action="AI 生图", allow_free_route=False, free_route_hint="当前免费线路暂不可用，且今日付费额度已用尽")
     final = AllProvidersFailedError(public_generation_error())
     final.provider = last_provider  # type: ignore[attr-defined]
     final.task_id = next((task_id for task_id in reversed(tuple(accepted.values())) if task_id), "")  # type: ignore[attr-defined]
