@@ -10,8 +10,14 @@ description: 基于一张已有的模特正面图，按样张的专业棚拍规�
 
 | 交付页 | 内容 | 数量 |
 |---|---|---|
-| **A 版 · 模卡总览** | 灰底，7 格 + 信息栏（样张 `assets/ref_modelcard.jpg`） | 每位模特 1 张 |
+| **A 版 · 模卡总览** | 灰底纯图 7 格无缝拼合，**无底部信息栏、无文字水印**（样张 `assets/ref_modelcard.jpg`） | 每位模特 1 张 |
 | **B 版 · 白底转面序列** | 高调白底，4 个视角头肩像（样张 `assets/ref_headturn.jpg`） | 每个发型 1 套；表情组 1 套 |
+
+> **硬性执行规则（必读，不可跳过）**：
+> 1. **严禁单张直接生成整页多格模卡！** 必须按 A1 → A2 → A3/A4/A5 → A6/A7 **逐格单独生成单人单幅图**，最后用 `scripts/assemble_card.py` 拼合。绝不能在一次生图 prompt 里描述“左半身+中间2×2头像+右侧全身”来直接生成一整张拼图。
+> 2. **拼合默认纯图无文字**：A 版拼版**不要加底部信息栏、不要写姓名/身高/三围、不要加“AI生成”水印**（不传 `--name` 和 `--ai-label`），只有用户明确要求加文字信息栏时才传。
+> 3. **样张禁止作为生图参考图**：`assets/ref_modelcard.jpg` 和 `assets/ref_headturn.jpg` 是多格拼版样张，仅可用 `use_skill_image(purpose="inspect")` + `analyze_image` 查看风格和构图，**绝对不能放进 `generate_image` 的 `reference_image_ids`**。
+> 4. **默认先交付 A 版**：用户只说“出模卡”未指定 B 版时，先完成 A 版 7 格单图生成、逐格自检与 A 版拼版成品，交付后再询问是否继续出 B 版（换发型/表情转面）。
 
 配套文件：
 - `references/photo-style.md`：**视角、光感、构图、验收清单**（生成前必读）
@@ -69,24 +75,23 @@ description: 基于一张已有的模特正面图，按样张的专业棚拍规�
 ## 5. 拼版
 
 ```bash
-# A 版：模卡总览
-python scripts/assemble_card.py --layout card --name "小葵" --age 20岁 --height 175cm --bwh 74-59-82 \
+# A 版：模卡总览（默认纯图拼合，不写底部信息栏、不加水印，2687×1200）
+python scripts/assemble_card.py --layout card \
   --hero A2_hero.png --head-front A1_head_front.png --head-left A3_head_left.png \
   --head-right A4_head_right.png --head-profile A5_head_profile.png \
   --full-front A6_full_front.png --full-side A7_full_side.png \
-  --ai-label --out output/小葵/modelcard_A.png
+  --out {output_file}
 
 # B 版：白底转面序列（每个发型一次）
 python scripts/assemble_card.py --layout headturn \
   --views B_curly_front.png B_curly_left.png B_curly_right.png B_curly_profile.png \
-  --out output/小葵/headturn_curly.png
+  --out {output_file}
 ```
 
-- 需要 Python 3、Pillow 和系统中文字体（Noto Sans CJK）。没有 Python 环境时，按样张版式用任何设计工具手工拼。
-- `--height`、`--bwh` 优先于 `--type` 默认值；`--ethnicity` 默认"东亚裔"。
-- 想加背面：增加 `--full-back A8_full_back.png`，画布自动变宽。
+- 在 DesignFlow 平台里直接调用 `run_skill_script` 运行 `scripts/assemble_card.py`，各格参数直接传入对应已定稿单图的图片 ID（`img_xxx`），`--out` 写 `{output_file}`，并填 `output_label`（如 `"A 版模卡总览"`）。
+- **默认不要传 `--name` 和 `--ai-label`**（纯图无缝拼合，无底部信息栏、无水印）；只有用户明确要求在底部加模特文字信息时才传 `--name`、`--age`、`--height`、`--bwh`。
+- 想加背面：增加 `--full-back <A8图ID>`，画布自动变宽。
 - 脚本按填满方式裁切每格：头像 3:4、主视觉 2:3、B 版 9:16 都不裁切；只有 A 版全身格会把 9:16 的两侧背景裁窄。缺格留浅灰空块，不放占位图。
-- `--ai-label` 在右下角加半透明"AI生成"标识，与样张一致，建议保留。
 
 ## 6. 裂变动作（可选）
 

@@ -877,6 +877,9 @@ def _whitelisted_platform_note(skill) -> str:
     lines = SKILL_PLATFORM_NOTE.splitlines()
     if scripts:
         lines = [line for line in lines if not line.startswith("- 不运行脚本")]
+    if img_scripts:
+        # 已白名单授权拼版/合成脚本时，移除“普通技能无法拼版”的误导句，避免模型跳过逐格生图或放弃拼版
+        lines = [line for line in lines if not line.startswith("- 执行前区分本平台可完成的步骤")]
     extra = ["", "# 这个技能已加入平台白名单（以下规则优先于上面和通用规则）"]
     if scripts:
         extra.append(
@@ -888,9 +891,12 @@ def _whitelisted_platform_note(skill) -> str:
     if img_scripts:
         extra.append(
             "- 以下脚本支持图片拼版/合成输出：" + "、".join(img_scripts) + "。"
+            "【硬性要求】严禁用单张 generate_image 直接生成整页多格拼图！必须严格按技能逐格单独调用 generate_image 生成每张单图，"
+            "全部单图定稿后，再调用 run_skill_script 运行拼版脚本合成最终成品页。"
             "在 args 里可以直接传入对话中的图片 ID（写 img_xxx 或 {image:img_xxx}），"
             f"输出路径参数（如 --out）写 {OUTPUT_FILE_PLACEHOLDER}，并可用 output_label 写中文成品名；"
-            "平台会自动把脚本生成的图片展示到对话卡片和画布，并返回一个新的图片 ID。")
+            "平台会自动把脚本生成的图片展示到对话卡片和画布，并返回一个新的图片 ID。"
+            "查看技能目录里的多格拼版样张时，use_skill_image 必须传 purpose=\"inspect\"，且绝不能把多格样张传入 generate_image。")
     if repairs:
         extra.append(
             "- 出图后按技能的检查项逐张自检：用 analyze_image 看每张结果，问题要写具体（列出技能要求检查的人物身份、服装、"

@@ -126,7 +126,9 @@ def build_card(a):
     height = a.height or t["height"]
     bwh = a.bwh or t["bwh"]
     # 比例：主视觉 2:3、头像 3:4 均与生成尺寸一致；全身格裁成窄幅（只裁背景）
-    PH, BAR = 1200, 196
+    # 默认纯图拼合（无信息栏，2687×1200）；仅当显式传入 --name 时才在底部追加信息栏
+    has_bar = bool(str(a.name or "").strip())
+    PH, BAR = 1200, (196 if has_bar else 0)
     hero_w, head_w, head_h, fw1, fw2 = 800, 450, 600, 504, 483
     fulls = [(a.full_front, fw1), (a.full_side, fw2)] + ([(a.full_back, fw2)] if a.full_back else [])
     W = hero_w + 2 * head_w + sum(w for _, w in fulls)
@@ -144,10 +146,14 @@ def build_card(a):
     if a.ai_label:
         ai_mark(canvas, (0, 0, W, PH))
 
-    # 信息栏（超宽时按比例缩小字号，避免左右裁切）
+    if not has_bar:
+        return canvas
+
+    # 信息栏（仅在显式传入 --name 时绘制；超宽时按比例缩小字号，避免左右裁切）
     d = ImageDraw.Draw(canvas)
+    ethnicity = a.ethnicity if a.ethnicity is not None else "东亚裔"
     fields = []
-    if a.ethnicity: fields.append(f"族裔:{a.ethnicity}")
+    if ethnicity: fields.append(f"族裔:{ethnicity}")
     if a.age: fields.append(f"年龄:{a.age}")
     if height: fields.append(f"身高:{height}")
     if bwh: fields.append(f"三围:{bwh}")
@@ -196,10 +202,10 @@ def main():
     ap.add_argument("--layout", choices=["card", "headturn"], default="card")
     ap.add_argument("--out", required=True)
     ap.add_argument("--ai-label", action="store_true", help="右下角加半透明 AI生成 标识")
-    # card
-    ap.add_argument("--name", help="姓名（card 必填）")
+    # card（默认纯图拼合无信息栏；仅在显式传入 --name 时绘制底部信息栏）
+    ap.add_argument("--name", help="姓名（可选；传入后才在底部绘制信息栏）")
     ap.add_argument("--type", choices=TYPES.keys(), default="female_m", help="没给身高/三围时的默认值来源")
-    ap.add_argument("--ethnicity", default="东亚裔")
+    ap.add_argument("--ethnicity", default=None, help="族裔（绘制信息栏时默认东亚裔）")
     ap.add_argument("--age", help="如 20岁")
     ap.add_argument("--height", help="如 175cm，优先于 --type 默认值")
     ap.add_argument("--bwh", help="如 74-59-82，优先于 --type 默认值")
@@ -212,8 +218,6 @@ def main():
 
     _check_allowed_output(a.out)
     if a.layout == "card":
-        if not a.name:
-            sys.exit("card 版式必须给 --name")
         canvas = build_card(a)
     else:
         canvas = build_headturn(a)
