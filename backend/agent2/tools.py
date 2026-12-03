@@ -350,18 +350,13 @@ async def generate_image(ctx: ToolContext, args: dict) -> dict:
 
 
 async def _submit_image(ctx: ToolContext, args: dict, release) -> dict:
-    from ..usage_quota import QuotaExceededError, check_user_quota
-    try:
-        check_user_quota(ctx.user, action="AI 生图")
-    except QuotaExceededError as exc:
-        return {"error": exc.message, "code": "quota_exceeded", "submitted": False, "retryable": False}
     if ctx.state.get('submission_confirmation'):
         return {'error': '尚未得到用户对替代方案的明确同意，不能提交图片任务。',
                 'clarification': ctx.state['submission_confirmation'],
                 'code': 'submission_needs_confirmation', 'submitted': False, 'retryable': False}
     result = await _generate_image(ctx, args, release)
     # Only rejected pre-payment requests are eligible for parameter correction.
-    if result.get("error"):
+    if result.get("error") and result.get("code") != "quota_exceeded":
         if result.get('clarification'):
             ctx.state['submission_confirmation'] = result['clarification']
         result.update(code="submission_needs_confirmation" if result.get("clarification") else "submission_rejected",
@@ -664,6 +659,27 @@ async def _generate_image(ctx: ToolContext, args: dict, release) -> dict:
     new_count = sum(not item.get('repair_of') for item in items)
     if target and initial_submissions + new_count > target:
         return {"error": f"用户要求 {target} 个镜头，本轮已提交 {initial_submissions} 个，本次不能再提交 {new_count} 个新镜头。请勿超量付费。"}
+    from ..ai_image import can_route_image_via_sub2api
+    from ..usage_quota import QuotaExceededError, SUB2API_IMAGE_HINT, check_user_quota
+    all_can_free = all(
+        can_route_image_via_sub2api(
+            models[idx],
+            resolution=resolution,
+            size=ratio,
+            variant=variant,
+            gif_output=bool(not (item.get("reference_image_ids") or shared_ids) and wants_gif_output(item.get("prompt") or "")),
+        )
+        for idx, item in enumerate(items)
+    )
+    try:
+        check_user_quota(
+            ctx.user,
+            action="AI 生图",
+            allow_free_route=all_can_free,
+            free_route_hint=SUB2API_IMAGE_HINT,
+        )
+    except QuotaExceededError as exc:
+        return {"error": exc.message, "code": "quota_exceeded", "submitted": False, "retryable": False}
     repair_policy.reserve(ctx.state, items)
     ctx.state['repair_submissions'] += len(items) - new_count
     await skill_plan.reserve(ctx, items)
@@ -728,9 +744,10 @@ def _action_category_question(category_error: str) -> str:
 # ── analyze_image ─────────────────────────────────────────────────────────────
 
 async def analyze_image(ctx: ToolContext, args: dict) -> dict:
+    from ..model_routing import has_free_model_route
     from ..usage_quota import QuotaExceededError, check_user_quota
     try:
-        check_user_quota(ctx.user, action="AI 识图")
+        check_user_quota(ctx.user, action="AI 识图", allow_free_route=has_free_model_route("agent_vlm"))
     except QuotaExceededError as exc:
         return {"error": exc.message, "code": "quota_exceeded"}
     data, _name = _artifact_bytes(ctx, args.get("image_id"))

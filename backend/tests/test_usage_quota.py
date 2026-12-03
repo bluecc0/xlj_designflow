@@ -90,11 +90,21 @@ class UsageQuotaTest(unittest.TestCase):
                 created_at=now,
             )
 
-            # Free local op today should NOT count
+            # Free local op and free sub2api op today should NOT count
             job_store.save_ai_image_job(
                 job_id="local-job", user_id="alice", status="done",
                 model="local-upscale", provider="local", prompt="upscale", size="1024x1024",
                 created_at=now,
+            )
+            job_store.save_ai_image_job(
+                job_id="sub2api-img", user_id="alice", status="done",
+                model="gpt-image-2.6", provider="sub2api", prompt="free sub2api", size="1024x1024",
+                created_at=now,
+            )
+            job_store.update_ai_image_job_cost("sub2api-img", cost=2.5)
+            job_store.record_llm_usage(
+                user_id="alice", source="agent2", provider="sub2api",
+                model="gpt-6.1-sol", input_tokens=50000, output_tokens=5000, cost=3.0,
             )
 
             # Done paid image job today: $1.00 = ¥7.20
@@ -183,31 +193,56 @@ class UsageQuotaTest(unittest.TestCase):
         self.assertFalse(quota["exceeded"])
 
     def test_paid_endpoints_and_agent2_block_when_over_quota(self):
+        from backend import ai_image, model_routing
+
         paused_user = {"id": "paused", "username": "Paused", "role": "user"}
         paused_req = _make_request(paused_user)
 
-        # /chat blocked with 429
-        chat_req = main.ChatRequest(messages=[main.ChatMessage(role="user", content="hello")])
-        with self.assertRaises(HTTPException) as chat_exc:
-            asyncio.run(main.chat_endpoint(chat_req, paused_req))
-        self.assertEqual(chat_exc.exception.status_code, 429)
+        # When Sub2API is NOT configured, /chat and Agent2 are blocked with 429
+        with patch.object(settings, "cliproxy_base_url", ""), patch.object(settings, "cliproxy_api_key", ""), \
+             patch.object(settings, "chat_llm_base_url", ""), patch.object(settings, "chat_llm_api_key", ""), \
+             patch.object(settings, "agent_llm_base_url", ""), patch.object(settings, "agent_llm_api_key", ""):
+            chat_req = main.ChatRequest(messages=[main.ChatMessage(role="user", content="hello")])
+            with self.assertRaises(HTTPException) as chat_exc:
+                asyncio.run(main.chat_endpoint(chat_req, paused_req))
+            self.assertEqual(chat_exc.exception.status_code, 429)
 
-        # start_image_operation blocks paid layer_extract with 429
-        with self.assertRaises(HTTPException) as layer_exc:
-            main.start_image_operation(paused_user, "layer_extract", "j1", Path("/tmp/a.png"), "/output/a.png")
-        self.assertEqual(layer_exc.exception.status_code, 429)
+            with patch.object(agent2_routes.store, "get_session", return_value={"id": "s1", "user_id": "paused"}):
+                with self.assertRaises(HTTPException) as agent_exc:
+                    asyncio.run(agent2_routes.send_message(paused_req, "s1", message="画张图"))
+                self.assertEqual(agent_exc.exception.status_code, 429)
 
-        # Agent2 _submit_image returns quota_exceeded without calling upstream
-        ctx = SimpleNamespace(user=paused_user, state={})
-        res = asyncio.run(agent2_tools._submit_image(ctx, {"images": [{"prompt": "cat"}]}, lambda: None))
-        self.assertEqual(res.get("code"), "quota_exceeded")
-        self.assertFalse(res.get("submitted"))
+        # Paid-only layer_extract is always blocked with 429 even when Sub2API is configured
+        with patch.object(settings, "cliproxy_base_url", "https://sub2.example"), \
+             patch.object(settings, "cliproxy_api_key", "sub-key"), \
+             patch.object(settings, "ai_image_base_url", "https://apimart.example"), \
+             patch.object(settings, "ai_image_api_key", "api-key"):
+            with self.assertRaises(HTTPException) as layer_exc:
+                main.start_image_operation(paused_user, "layer_extract", "j1", Path("/tmp/a.png"), "/output/a.png")
+            self.assertEqual(layer_exc.exception.status_code, 429)
 
-        # Agent2 send_message blocked with 429 before claiming turn
-        with patch.object(agent2_routes.store, "get_session", return_value={"id": "s1", "user_id": "paused"}):
-            with self.assertRaises(HTTPException) as agent_exc:
-                asyncio.run(agent2_routes.send_message(paused_req, "s1", message="画张图"))
-            self.assertEqual(agent_exc.exception.status_code, 429)
+            # LLM routes for over-quota user are strictly filtered to sub2api only (no apimart fallback)
+            model_routing.set_usage_user("paused")
+            routes = model_routing.get_model_routes("chat_llm")
+            self.assertTrue(len(routes) >= 1)
+            self.assertTrue(all(r.provider == "sub2api" for r in routes))
+            self.assertTrue(model_routing.has_free_model_route("chat_llm"))
+
+            # Image routing: 1K GPT Image 2.6 can use free Sub2API, but 4K / Nano Banana / explicit APIMart cannot
+            self.assertTrue(ai_image.can_route_image_via_sub2api("gpt-image-2.6", resolution="1K"))
+            self.assertFalse(ai_image.can_route_image_via_sub2api("gpt-image-2.6", resolution="4K"))
+            self.assertFalse(ai_image.can_route_image_via_sub2api("nano-banana-pro", resolution="1K"))
+            self.assertFalse(ai_image.can_route_image_via_sub2api("gpt-image-2.6", provider="apimart", resolution="1K"))
+
+            # Over-quota user allowed on free route gets force_free_route=True
+            allowed_status = usage_quota.check_user_quota(paused_user, action="AI 生图", allow_free_route=True)
+            self.assertTrue(allowed_status["force_free_route"])
+
+            # smart_generate_image_async blocks paid-only model for over-quota user without calling APIMart
+            with self.assertRaises(usage_quota.QuotaExceededError):
+                asyncio.run(ai_image.smart_generate_image_async(
+                    model="nano-banana-pro", prompt="cat", resolution="1K", user_id="paused",
+                ))
 
 
 if __name__ == "__main__":

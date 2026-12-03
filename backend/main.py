@@ -50,6 +50,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Redirect
 from fastapi.staticfiles import StaticFiles
 
 from .ai_image import (
+    can_route_image_via_sub2api,
     PROVIDER_SUB2API,
     PROVIDER_TUZI,
     PROVIDER_ADOBE2API,
@@ -113,7 +114,7 @@ from .special_compose_full import run_special_full_compose
 from .special_export import SpecialExportSizeError, prepare_special_export_image
 from .compose import get_client, run_compose
 from .config import settings
-from .model_routing import get_model_routes, routed_chat_completion, routed_chat_stream
+from .model_routing import get_model_routes, has_free_model_route, routed_chat_completion, routed_chat_stream
 from .agent_skill_loader import build_skill_context, list_agent_skills, load_agent_skill
 from .agent2.memory import list_all_memories
 from .agent2.routes import router as agent2_router
@@ -155,6 +156,7 @@ from .team_canvas import router as team_canvas_router
 from .user_profile import init_user_profile_tables, public_user
 from .user_profile import router as user_profile_router
 from .usage_quota import (
+    SUB2API_IMAGE_HINT,
     enforce_user_quota_http,
     get_all_users_daily_quota_map,
     get_user_daily_quota_status,
@@ -4380,7 +4382,7 @@ async def agent_skill_plan_stream_endpoint(
     一起发给 skill LLM，planner 真正看图分析并产出 final_prompt。
     """
     user = _current_user(request)
-    enforce_user_quota_http(user, action="技能规划")
+    enforce_user_quota_http(user, action="技能规划", allow_free_route=has_free_model_route("skill_llm"))
     user_prompt = (prompt or "").strip()
     if not user_prompt:
         raise HTTPException(400, "prompt 不能为空")
@@ -5824,7 +5826,6 @@ async def ai_image_retry(request: Request):
         raise HTTPException(400, "job_id 不能为空")
 
     user = _current_user(request)
-    enforce_user_quota_http(user, action="重试生图")
     old_job = load_ai_image_job(job_id)
     if not old_job:
         raise HTTPException(404, "任务不存在")
@@ -5851,6 +5852,20 @@ async def ai_image_retry(request: Request):
     quality = str(request_meta.get("quality") or "auto").strip().lower()
     if quality not in {"auto", "low", "medium", "high", "xhigh", "max"}:
         quality = "auto"
+    retry_can_free = (
+        retry_provider != PROVIDER_BFL
+        and can_route_image_via_sub2api(
+            model, provider=retry_provider, resolution=resolution, size=size, variant=variant, quality=quality
+        )
+    )
+    retry_quota = enforce_user_quota_http(
+        user,
+        action="重试生图",
+        allow_free_route=retry_can_free,
+        free_route_hint=SUB2API_IMAGE_HINT,
+    )
+    if retry_quota.get("force_free_route"):
+        retry_provider = PROVIDER_SUB2API
 
     # 1. 优先加载原任务完整持久化的准确参考图集合。
     # 批量任务和链式重试可能共用同一个参考图目录。
@@ -6297,7 +6312,7 @@ async def describe_inspiration(request: Request, post_id: str):
         }
     if not get_model_routes("vlm"):
         raise HTTPException(503, "VLM 未配置，无法反推 prompt")
-    enforce_user_quota_http(user, action="灵感反推")
+    enforce_user_quota_http(user, action="灵感反推", allow_free_route=has_free_model_route("vlm"))
     image_data_url = await _resolve_image_data_url(post.get("image_url") or post.get("thumb_url") or "")
     if not image_data_url:
         raise HTTPException(400, "无法读取灵感图片")
@@ -6754,7 +6769,6 @@ async def ai_image_endpoint(
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     user = _current_user(request)
-    enforce_user_quota_http(user, action="AI 生图")
     # 建会话、写消息之前先校验角色：选了却用不了时直接报错，不留下半条记录
     character_cards = resolve_cards(user, character_ids)
     character_refs = await asyncio.to_thread(load_card_refs, character_cards)
@@ -6771,6 +6785,23 @@ async def ai_image_endpoint(
         and not (resolved_provider == PROVIDER_SUB2API and gpt_image_26_on_sub2api(resolution or "1K", quality))
     ):
         resolved = "gpt-image-2.5"
+    can_free_img = can_route_image_via_sub2api(
+        resolved,
+        provider=resolved_provider,
+        resolution=resolution,
+        size=size,
+        variant=variant,
+        quality=quality,
+        gif_output=gif_output,
+    )
+    img_quota = enforce_user_quota_http(
+        user,
+        action="AI 生图",
+        allow_free_route=can_free_img,
+        free_route_hint=SUB2API_IMAGE_HINT,
+    )
+    if img_quota.get("force_free_route"):
+        resolved_provider = PROVIDER_SUB2API
     active_skill_name = (skill or "").strip()
     active_skill_context = ""
     active_skill_meta = None
@@ -7131,7 +7162,6 @@ async def ai_image_outfit_change(
     返回结构与 /ai-image 一致（job_id / job_ids），前端轮询 GET /ai-image/{job_id}。
     """
     user = _current_user(request)
-    enforce_user_quota_http(user, action="AI 换装")
     client_req = _sanitize_log_field(
         (client_request_id or "").strip() or (request.headers.get("x-client-request-id") or "").strip() or "-",
         64,
@@ -7151,6 +7181,17 @@ async def ai_image_outfit_change(
     if is_flux and resolution == "4K":
         # vto-v2 输出尺寸跟随人物图，官方上限约 4MP，达不到 4K
         raise HTTPException(400, "FLUX 换装最高支持 2K（约 4MP），4K 请使用 GPT Image 2.6")
+    outfit_can_free = (not is_flux) and can_route_image_via_sub2api(
+        resolved_model, provider=outfit_provider, resolution=resolution
+    )
+    outfit_quota = enforce_user_quota_http(
+        user,
+        action="AI 换装",
+        allow_free_route=outfit_can_free,
+        free_route_hint=SUB2API_IMAGE_HINT,
+    )
+    if outfit_quota.get("force_free_route"):
+        outfit_provider = PROVIDER_SUB2API
     batch_count = max(1, min(int(batch_count or 1), 4))
 
     asset_list = _parse_json_form(assets, [], field="assets")
@@ -7403,7 +7444,6 @@ async def ai_image_view_angle(
     返回结构与 /ai-image 一致（job_id / job_ids），另附每个任务的视角名 labels。
     """
     user = _current_user(request)
-    enforce_user_quota_http(user, action="视角转换")
     client_req = _sanitize_log_field(
         (client_request_id or "").strip() or (request.headers.get("x-client-request-id") or "").strip() or "-",
         64,
@@ -7416,6 +7456,14 @@ async def ai_image_view_angle(
     resolution = (resolution or "1K").strip().upper()
     if resolution not in {"1K", "2K", "4K"}:
         resolution = "1K"
+    view_can_free = can_route_image_via_sub2api(VIEW_ANGLE_MODEL, resolution=resolution)
+    view_quota = enforce_user_quota_http(
+        user,
+        action="视角转换",
+        allow_free_route=view_can_free,
+        free_route_hint=SUB2API_IMAGE_HINT,
+    )
+    view_provider = PROVIDER_SUB2API if view_quota.get("force_free_route") else PROVIDER_AUTO
 
     raw = await _read_outfit_upload(image, label="原图")
     try:
@@ -7496,7 +7544,7 @@ async def ai_image_view_angle(
         save_ai_image_job(
             job_id=jid, user_id=user["id"], status="processing",
             model=VIEW_ANGLE_MODEL, prompt=job_display, size=size,
-            provider=PROVIDER_AUTO, resolution=resolution,
+            provider=view_provider, resolution=resolution,
             original_prompt=job_display, resolved_prompt=prompt,
             has_reference=True, reference_count=len(refs),
             request_meta=request_meta, created_at=created_at,
@@ -7515,7 +7563,7 @@ async def ai_image_view_angle(
             _run_ai_image_background(
                 job_id=jid, user_id=user["id"], username=user["username"],
                 session_id=session_id,
-                provider=PROVIDER_AUTO,
+                provider=view_provider,
                 model=VIEW_ANGLE_MODEL, prompt=prompt,
                 size=size, resolution=resolution,
                 variant="flare", quality="auto",
@@ -7548,7 +7596,7 @@ async def chat_endpoint(req: ChatRequest, request: Request):
     AI 对话接口：Sub2API 优先、APIMart 兜底，注入平台上下文和工作台状态。
     """
     user = _current_user(request)
-    enforce_user_quota_http(user, action="AI 对话")
+    enforce_user_quota_http(user, action="AI 对话", allow_free_route=has_free_model_route("chat_llm"))
     if not get_model_routes("chat_llm"):
         raise HTTPException(503, "未配置 Sub2API/APIMart LLM")
 

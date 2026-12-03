@@ -5372,7 +5372,7 @@ def load_users_daily_cost_map(
 
         llm_rows = conn.execute(
             f"""
-            SELECT user_id, model, input_tokens, output_tokens, cost
+            SELECT user_id, provider, model, input_tokens, output_tokens, cost
             FROM llm_usage_logs
             WHERE {' AND '.join(llm_where)}
             """,
@@ -5401,6 +5401,9 @@ def load_users_daily_cost_map(
     for r in img_rows:
         uid = str(r["user_id"] or "").strip()
         if not uid:
+            continue
+        prov = str(r["provider"] or "").strip().lower()
+        if prov in {"local", "sub2api"}:
             continue
         mname = str(r["model"] or "unknown")
         if r["cost"] is not None:
@@ -5433,6 +5436,9 @@ def load_users_daily_cost_map(
     for r in llm_rows:
         uid = str(r["user_id"] or "").strip()
         if not uid:
+            continue
+        prov = str(r["provider"] or "").strip().lower()
+        if prov in {"local", "sub2api"}:
             continue
         mname = str(r["model"] or "unknown")
         in_tok = int(r["input_tokens"] or 0)

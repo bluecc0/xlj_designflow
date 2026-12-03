@@ -265,9 +265,16 @@ MAX_SKU_ANGLES = 3
 
 
 async def outfit_change_tool(ctx: ToolContext, args: dict) -> dict:
-    from ..usage_quota import QuotaExceededError, check_user_quota
+    from ..ai_image import can_route_image_via_sub2api
+    from ..usage_quota import QuotaExceededError, SUB2API_IMAGE_HINT, check_user_quota
+    can_free = can_route_image_via_sub2api(DEFAULT_IMAGE_MODEL, resolution="1K", variant="flare")
     try:
-        check_user_quota(ctx.user, action="AI 换装")
+        check_user_quota(
+            ctx.user,
+            action="AI 换装",
+            allow_free_route=can_free,
+            free_route_hint=SUB2API_IMAGE_HINT,
+        )
     except QuotaExceededError as exc:
         return {"error": exc.message, "code": "quota_exceeded"}
     person = _source(ctx, args.get("person_image_id"))

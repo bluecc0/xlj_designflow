@@ -188,7 +188,34 @@ def get_model_routes(purpose: str) -> list[ModelRoute]:
                 routes.append(route)
     # 冷却中的线路不删除，只排到最后：全部故障时仍会尝试
     now = time.time()
-    return [r for r in routes if not _cooling(r, now)] + [r for r in routes if _cooling(r, now)]
+    ordered = [r for r in routes if not _cooling(r, now)] + [r for r in routes if _cooling(r, now)]
+    # 若当前用户已达每日付费限额，只保留免费 Sub2API 线路，严禁回退到付费 APIMart
+    uid = get_usage_user()
+    if uid:
+        from .usage_quota import is_user_quota_exceeded
+        if is_user_quota_exceeded(uid):
+            ordered = [r for r in ordered if r.provider == "sub2api"]
+    return ordered
+
+
+def has_free_model_route(purpose: str) -> bool:
+    """Return True if a free Sub2API route is configured for the given LLM/VLM purpose."""
+    if purpose not in {"chat_llm", "agent_llm", "skill_llm", "check_llm", "vlm", "agent_vlm"}:
+        return False
+    if purpose == "vlm":
+        base, key, model = settings.current_vlm_config()
+    else:
+        base = getattr(settings, purpose + "_base_url")
+        key = getattr(settings, purpose + "_api_key")
+        model = getattr(settings, purpose + "_model")
+    if not _split_models(model):
+        return False
+    api_base = settings.ai_image_base_url
+    sub_base, sub_key = settings.cliproxy_base_url, settings.cliproxy_api_key
+    same_as_apimart = chat_completions_endpoint(base) == chat_completions_endpoint(api_base) if base else False
+    if not (sub_base and sub_key) and base and key and not same_as_apimart:
+        sub_base, sub_key = base, key
+    return bool(sub_base and sub_key)
 
 
 def _client_options(route: ModelRoute, timeout: float) -> dict:
