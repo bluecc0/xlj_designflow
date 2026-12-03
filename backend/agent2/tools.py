@@ -747,7 +747,7 @@ async def analyze_image(ctx: ToolContext, args: dict) -> dict:
     from ..model_routing import has_free_model_route
     from ..usage_quota import QuotaExceededError, check_user_quota
     try:
-        check_user_quota(ctx.user, action="AI 识图", allow_free_route=has_free_model_route("agent_vlm"))
+        check_user_quota(ctx.user, action="AI 识图", allow_free_route=has_free_model_route("vlm"))
     except QuotaExceededError as exc:
         return {"error": exc.message, "code": "quota_exceeded"}
     data, _name = _artifact_bytes(ctx, args.get("image_id"))

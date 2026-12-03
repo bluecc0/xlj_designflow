@@ -252,6 +252,9 @@ const UserMenu = ({ user, onSwitchUser, onNavigate, onUserChange }) => {
   const [quotaLoading, setQuotaLoading] = React.useState(false);
   const wrapRef = React.useRef(null);
   React.useEffect(() => {
+    setQuota(null);
+  }, [user && user.id]);
+  React.useEffect(() => {
     if (!open) return;
     let alive = true;
     if (window.API && typeof window.API.getMyQuota === 'function') {

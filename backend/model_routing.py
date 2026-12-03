@@ -267,7 +267,16 @@ async def routed_chat_completion(
 ) -> httpx.Response:
     errors = []
     down: set[str] = set()
-    for route in get_model_routes(purpose):
+    routes = get_model_routes(purpose)
+    uid = get_usage_user()
+    if not routes and uid:
+        from .usage_quota import QuotaExceededError, check_user_quota, is_user_quota_exceeded
+        if is_user_quota_exceeded(uid):
+            try:
+                check_user_quota(uid, action="AI 对话", allow_free_route=False)
+            except QuotaExceededError as exc:
+                raise ModelRoutingError(exc.message) from exc
+    for route in routes:
         if route.provider in down:
             continue
         if route.provider != "sub2api":
@@ -336,7 +345,16 @@ async def routed_chat_stream(
     errors = []
     emitted = False
     down: set[str] = set()
-    for route in get_model_routes(purpose):
+    routes = get_model_routes(purpose)
+    uid = get_usage_user()
+    if not routes and uid:
+        from .usage_quota import QuotaExceededError, check_user_quota, is_user_quota_exceeded
+        if is_user_quota_exceeded(uid):
+            try:
+                check_user_quota(uid, action="AI 对话", allow_free_route=False)
+            except QuotaExceededError as exc:
+                raise ModelRoutingError(exc.message) from exc
+    for route in routes:
         if route.provider in down:
             continue
         if route.provider != "sub2api":

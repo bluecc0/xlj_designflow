@@ -34,6 +34,8 @@
     var status = Number(error && (error.httpStatus || error.status)) || Number((raw.match(/HTTP\s*(\d+)/i) || [])[1]);
     var otherwise = fallback || '操作未完成，暂时无法确认原因，请稍后再试。';
     if (/media-type-mismatch/i.test(raw)) return '素材图片的实际格式与上传格式不一致，请重新导出为 PNG 或 JPEG 后再试。';
+    // Preserve user-facing daily quota messages before generic 429 / technical-word filters.
+    if (/今日付费费用已达上限|每日付费额度为/.test(raw)) return raw;
     // These phases must never suggest another paid generation.
     if (/本地修改|尚未保存/.test(raw)) return raw.replace(/\s*[（(]\d+[）)]/g, '');
     if (/受理状态|是否受理|重复.*扣费|ambiguous/i.test(raw)) return '暂时无法确认任务是否已提交，请先查看任务记录，避免重复提交。';

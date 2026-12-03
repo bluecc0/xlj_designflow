@@ -827,7 +827,7 @@ function AdminServiceCard({ name, desc, connected, configured, probing, throttle
   );
 }
 
-function AdminQuotaModal({ item, busy, onClose, onSave }) {
+function AdminQuotaModal({ item, busy, serverError, onClose, onSave }) {
   var initialVal = item && item.daily_cost_limit_cny != null ? String(item.daily_cost_limit_cny) : '';
   var [raw, setRaw] = React.useState(initialVal);
   var [localErr, setLocalErr] = React.useState('');
@@ -880,7 +880,7 @@ function AdminQuotaModal({ item, busy, onClose, onSave }) {
 
   return (
     <div className="df-admin-modalmask" onMouseDown={function(e) { if (e.target === e.currentTarget && !busy) onClose(); }}>
-      <form className="df-admin-modal" role="dialog" aria-modal="true" aria-label="设置每日付费额度" onSubmit={submit}>
+      <form className="df-admin-modal" role="dialog" aria-modal="true" aria-label="设置每日付费额度" noValidate onSubmit={submit}>
         <div className="df-admin-modalhead">
           <span className="df-admin-modaltitle">设置每日付费额度</span>
           <button type="button" className="df-admin-modalclose" disabled={busy} onClick={onClose} aria-label="关闭">×</button>
@@ -916,7 +916,7 @@ function AdminQuotaModal({ item, busy, onClose, onSave }) {
                 className="df-admin-quotainput"
                 type="number"
                 min="0"
-                step="0.5"
+                step="0.01"
                 autoFocus
                 disabled={busy}
                 value={raw}
@@ -947,7 +947,7 @@ function AdminQuotaModal({ item, busy, onClose, onSave }) {
             </div>
           </div>
 
-          {localErr ? <div className="df-admin-error" style={{ margin: 0 }}>{localErr}</div> : null}
+          {(localErr || serverError) ? <div className="df-admin-error" style={{ margin: 0 }}>{localErr || serverError}</div> : null}
 
           <div className="df-admin-quotahint">
             • 达到上限后将拦截付费生图、高分辨率、扩图、分层等按量计费请求。<br/>
@@ -971,6 +971,7 @@ function AdminUserManagement({ currentUser, users, onReload, showTestUsers, onTo
   var [busy, setBusy] = React.useState(false);
   var [error, setError] = React.useState('');
   var [quotaModalUser, setQuotaModalUser] = React.useState(null);
+  var [quotaModalError, setQuotaModalError] = React.useState('');
 
   var createUser = function() {
     if (!form.username.trim() || !form.password.trim() || busy) return;
@@ -1046,15 +1047,17 @@ function AdminUserManagement({ currentUser, users, onReload, showTestUsers, onTo
   var openDailyLimitModal = function(item) {
     if (busy) return;
     setError('');
+    setQuotaModalError('');
     setQuotaModalUser(item);
   };
 
   var saveDailyLimit = function(item, limitVal) {
     if (busy) return;
-    setBusy(true); setError('');
+    setBusy(true); setError(''); setQuotaModalError('');
     window.API.updateAdminUser(item.id, { daily_cost_limit_cny: limitVal })
       .then(function() {
         setQuotaModalUser(null);
+        setQuotaModalError('');
         window.dfToast(
           limitVal == null
             ? '已取消「' + adminUserLabel(item) + '」的每日费用上限'
@@ -1063,7 +1066,11 @@ function AdminUserManagement({ currentUser, users, onReload, showTestUsers, onTo
         );
         return onReload();
       })
-      .catch(function(err) { setError(err.message || '每日限额更新失败'); })
+      .catch(function(err) {
+        var msg = (err && err.message) || '每日限额更新失败';
+        setQuotaModalError(msg);
+        setError(msg);
+      })
       .finally(function() { setBusy(false); });
   };
 
@@ -1105,7 +1112,7 @@ function AdminUserManagement({ currentUser, users, onReload, showTestUsers, onTo
             <option value="user">普通用户</option>
             <option value="admin">管理员</option>
           </select>
-          <input className="df-admin-control" type="number" min="0" step="0.5" value={form.dailyLimit}
+          <input className="df-admin-control" type="number" min="0" step="0.01" value={form.dailyLimit}
             placeholder="每日限额(元，空=不限)"
             onChange={function(e) { setForm(Object.assign({}, form, { dailyLimit: e.target.value })); }} />
           <label style={{ display: 'flex', alignItems: 'center', gap: '5px', fontSize: 11, color: 'var(--admin-muted)', cursor: 'pointer', whiteSpace: 'nowrap' }}>
@@ -1179,7 +1186,8 @@ function AdminUserManagement({ currentUser, users, onReload, showTestUsers, onTo
         <AdminQuotaModal
           item={quotaModalUser}
           busy={busy}
-          onClose={function() { setQuotaModalUser(null); }}
+          serverError={quotaModalError}
+          onClose={function() { setQuotaModalUser(null); setQuotaModalError(''); }}
           onSave={saveDailyLimit}
         />
       ) : null}

@@ -5329,6 +5329,7 @@ def load_users_daily_cost_map(
     *,
     user_id: str | None = None,
     include_inflight: bool = True,
+    exclude_job_id: str | None = None,
     now: float | None = None,
 ) -> dict[str, dict]:
     """Compute today's (local day 00:00..now) cost summary per user using Cost Center pricing rules.
@@ -5344,6 +5345,7 @@ def load_users_daily_cost_map(
     day_str = day_dt.strftime("%Y-%m-%d")
     rate = get_usd_to_cny_rate()
     clean_uid = str(user_id or "").strip() or None
+    clean_exclude_job_id = str(exclude_job_id or "").strip() or None
 
     with _connect() as conn:
         img_overrides, llm_overrides = _load_db_pricing_overrides(conn)
@@ -5360,6 +5362,10 @@ def load_users_daily_cost_map(
             img_params.append(clean_uid)
             llm_where.append("user_id = ?")
             llm_params.append(clean_uid)
+
+        if clean_exclude_job_id:
+            img_where.append("id != ?")
+            img_params.append(clean_exclude_job_id)
 
         img_rows = conn.execute(
             f"""

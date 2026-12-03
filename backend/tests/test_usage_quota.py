@@ -366,11 +366,15 @@ class UsageQuotaTest(unittest.TestCase):
             self.assertTrue(res["cached"])
             self.assertEqual(res["prompt"], "cached prompt")
 
+        # Uncached describe without Sub2API VLM (using real get_model_routes, no mock!) must return 429, NOT 503
         uncached_post = {"id": "p-new", "vlm_prompt": "", "image_url": "/output/a.png", "job_id": ""}
         with patch.object(main, "get_inspiration_post", return_value=uncached_post), \
              patch.object(main, "find_inspiration_vlm_cache", return_value=None), \
-             patch.object(main, "get_model_routes", return_value=[SimpleNamespace(provider="apimart")]), \
-             patch.object(main, "has_free_model_route", return_value=False):
+             patch.object(settings, "cliproxy_base_url", ""), \
+             patch.object(settings, "cliproxy_api_key", ""), \
+             patch.object(settings, "ai_image_base_url", "https://apimart.example"), \
+             patch.object(settings, "ai_image_api_key", "api-key"), \
+             patch.object(settings, "current_vlm_config", return_value=("https://apimart.example", "api-key", "qwen-vl-max")):
             with self.assertRaises(HTTPException) as desc_exc:
                 asyncio.run(main.describe_inspiration(paused_req, "p-new"))
             self.assertEqual(desc_exc.exception.status_code, 429)
@@ -432,6 +436,105 @@ class UsageQuotaTest(unittest.TestCase):
                 asyncio.run(model_routing.routed_chat_completion("chat_llm", {"messages": [{"role": "user", "content": "hi"}]}))
             self.assertIn("今日付费额度已达上限", str(llm_exc.exception))
         self.assertEqual(called_providers, ["sub2api"])
+
+    def test_review_regressions_self_blocking_gif_retry_and_agent2_stream_guard(self):
+        from backend import ai_image, model_routing
+        from backend.agent2 import engine as agent2_engine
+
+        # Regression P0-1: A freshly persisted processing/auto job whose estimated cost exceeds
+        # remaining limit must NOT self-block inside smart_generate_image_async.
+        settings.save_login_users([
+            *settings.allowed_login_users,
+            {"id": "lowcap", "username": "LowCap", "role": "user", "password_hash": "", "daily_cost_limit_cny": 0.50},
+        ])
+        now = time.time()
+        with patch.dict(os.environ, {"COST_CENTER_USD_TO_CNY": "7.2"}), \
+             patch.object(settings, "cliproxy_base_url", ""), \
+             patch.object(settings, "cliproxy_api_key", ""), \
+             patch.object(settings, "ai_image_base_url", "https://apimart.example"), \
+             patch.object(settings, "ai_image_api_key", "api-key"):
+            job_store.save_ai_image_job(
+                job_id="self-job-2k", user_id="lowcap", status="processing",
+                model="gpt-image-2.6", provider="auto", prompt="2k poster",
+                size="2048x2048", resolution="2K", created_at=now,
+            )
+            called = {"count": 0}
+
+            async def fake_apimart(*args, **kwargs):
+                called["count"] += 1
+                return {"url": "/output/ok.png", "provider": "apimart"}
+
+            with patch.object(ai_image, "generate_image_async", side_effect=fake_apimart):
+                res = asyncio.run(ai_image.smart_generate_image_async(
+                    model="gpt-image-2.6", prompt="2k poster", resolution="2K",
+                    size="2048x2048", user_id="lowcap", routing_job_id="self-job-2k",
+                ))
+            self.assertEqual(called["count"], 1)
+            self.assertEqual(res["url"], "/output/ok.png")
+
+        # Regression P3-1: Retrying a GIF job when over quota must be blocked with 429 even if Sub2API is configured
+        paused_user = {"id": "paused", "username": "Paused", "role": "user"}
+        job_store.save_ai_image_job(
+            job_id="gif-retry-1", user_id="paused", status="failed",
+            model="gpt-image-2.6", provider="apimart", prompt="gif",
+            size="1024x1024", resolution="1K", request_meta={"output_format": "gif"},
+        )
+        async def _gif_json():
+            return {"job_id": "gif-retry-1"}
+        gif_req = SimpleNamespace(state=SimpleNamespace(user=paused_user), headers={}, json=_gif_json)
+        with patch.object(settings, "cliproxy_base_url", "https://sub2.example"), \
+             patch.object(settings, "cliproxy_api_key", "sub-key"), \
+             patch.object(settings, "ai_image_api_key", "api-key"):
+            with self.assertRaises(HTTPException) as gif_exc:
+                asyncio.run(main.ai_image_retry(gif_req))
+            self.assertEqual(gif_exc.exception.status_code, 429)
+
+        # Regression P1-1 & P2-1: Agent2 RoutedModelClient.stream() distinguishes quota-exhausted
+        # from unconfigured AND re-checks quota before failing over from sub2api to paid apimart.
+        client = agent2_engine.RoutedModelClient("agent_llm")
+        model_routing.set_usage_user("paused")
+        with patch.object(agent2_engine, "get_model_routes", return_value=[]):
+            async def _drain_empty():
+                async for _ in client.stream([], []):
+                    pass
+            with self.assertRaises(model_routing.ModelRoutingError) as empty_exc:
+                asyncio.run(_drain_empty())
+            self.assertIn("每日付费额度为", str(empty_exc.exception))
+
+        sub_route = model_routing.ModelRoute("sub2api", "https://sub2.example", "k1", "m1", "")
+        paid_route = model_routing.ModelRoute("apimart", "https://api.example", "k2", "m2", "")
+        stream_calls: list[str] = []
+
+        class _FakeStreamClient:
+            def __init__(self, **kwargs):
+                pass
+            async def __aenter__(self):
+                return self
+            async def __aexit__(self, *a):
+                return False
+            def stream(self, method, url, **kwargs):
+                if "sub2.example" in url:
+                    stream_calls.append("sub2api")
+                    job_store.save_ai_image_job(
+                        job_id="agent-stream-exhaust", user_id="alice", status="done",
+                        model="gpt-image-2.6", provider="apimart", prompt="p", size="1024x1024",
+                        created_at=time.time(),
+                    )
+                    job_store.update_ai_image_job_cost("agent-stream-exhaust", cost=5.0)
+                    raise model_routing.ModelRoutingError("sub2api stream down")
+                stream_calls.append("apimart")
+                raise AssertionError("Agent2 stream must not fail over to paid apimart after quota exhausted")
+
+        model_routing.set_usage_user("alice")
+        with patch.object(agent2_engine, "get_model_routes", return_value=[sub_route, paid_route]), \
+             patch.object(agent2_engine.httpx, "AsyncClient", _FakeStreamClient):
+            async def _drain_failover():
+                async for _ in client.stream([{"role": "user", "content": "hi"}], []):
+                    pass
+            with self.assertRaises(model_routing.ModelRoutingError) as stream_exc:
+                asyncio.run(_drain_failover())
+            self.assertIn("今日付费费用已达上限", str(stream_exc.exception))
+        self.assertEqual(stream_calls, ["sub2api"])
 
 
 if __name__ == "__main__":

@@ -5852,10 +5852,17 @@ async def ai_image_retry(request: Request):
     quality = str(request_meta.get("quality") or "auto").strip().lower()
     if quality not in {"auto", "low", "medium", "high", "xhigh", "max"}:
         quality = "auto"
+    retry_gif_output = str(request_meta.get("output_format") or "").strip().lower() == "gif"
     retry_can_free = (
         retry_provider != PROVIDER_BFL
         and can_route_image_via_sub2api(
-            model, provider=retry_provider, resolution=resolution, size=size, variant=variant, quality=quality
+            model,
+            provider=retry_provider,
+            resolution=resolution,
+            size=size,
+            variant=variant,
+            quality=quality,
+            gif_output=retry_gif_output,
         )
     )
     retry_quota = enforce_user_quota_http(
@@ -6310,9 +6317,9 @@ async def describe_inspiration(request: Request, post_id: str):
             "cached": True,
             "cache_source": cached_vlm.get("id"),
         }
+    enforce_user_quota_http(user, action="灵感反推", allow_free_route=has_free_model_route("vlm"))
     if not get_model_routes("vlm"):
         raise HTTPException(503, "VLM 未配置，无法反推 prompt")
-    enforce_user_quota_http(user, action="灵感反推", allow_free_route=has_free_model_route("vlm"))
     image_data_url = await _resolve_image_data_url(post.get("image_url") or post.get("thumb_url") or "")
     if not image_data_url:
         raise HTTPException(400, "无法读取灵感图片")

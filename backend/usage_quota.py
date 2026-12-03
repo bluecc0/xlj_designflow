@@ -127,6 +127,7 @@ def _format_quota_status(
         "exceeded": exceeded,
         "usage_pct": usage_pct,
         "force_free_route": False,
+        "has_free_route": bool(settings.cliproxy_base_url and settings.cliproxy_api_key),
     }
 
 
@@ -134,12 +135,22 @@ def get_user_daily_quota_status(
     user_id: str,
     *,
     include_inflight: bool = True,
+    exclude_job_id: str | None = None,
     now: float | None = None,
 ) -> dict:
     """Return today's paid usage and quota status for a single user."""
     uid = str(user_id or "").strip()
     limit_cny = get_user_daily_limit_cny(uid)
-    usage_map = load_users_daily_cost_map(user_id=uid, include_inflight=include_inflight, now=now) if uid else {}
+    usage_map = (
+        load_users_daily_cost_map(
+            user_id=uid,
+            include_inflight=include_inflight,
+            exclude_job_id=exclude_job_id,
+            now=now,
+        )
+        if uid
+        else {}
+    )
     return _format_quota_status(uid, usage_map.get(uid), limit_cny, now=now)
 
 
@@ -172,6 +183,7 @@ def is_user_quota_exceeded(
     user: dict | str | None,
     *,
     include_inflight: bool = True,
+    exclude_job_id: str | None = None,
     now: float | None = None,
 ) -> bool:
     """Fast check returning True iff user has a daily limit and has reached/exceeded it."""
@@ -183,7 +195,12 @@ def is_user_quota_exceeded(
         return False
     if limit_cny <= 0:
         return True
-    status = get_user_daily_quota_status(uid, include_inflight=include_inflight, now=now)
+    status = get_user_daily_quota_status(
+        uid,
+        include_inflight=include_inflight,
+        exclude_job_id=exclude_job_id,
+        now=now,
+    )
     return bool(status["exceeded"])
 
 
@@ -192,6 +209,7 @@ def check_user_quota(
     *,
     action: str = "付费请求",
     include_inflight: bool = True,
+    exclude_job_id: str | None = None,
     allow_free_route: bool = False,
     free_route_hint: str = "",
     now: float | None = None,
@@ -207,7 +225,12 @@ def check_user_quota(
     limit_cny = get_user_daily_limit_cny(uid)
     if limit_cny is None:
         return _format_quota_status(uid, None, None, now=now)
-    status = get_user_daily_quota_status(uid, include_inflight=include_inflight, now=now)
+    status = get_user_daily_quota_status(
+        uid,
+        include_inflight=include_inflight,
+        exclude_job_id=exclude_job_id,
+        now=now,
+    )
     if status["exceeded"]:
         if allow_free_route:
             status["force_free_route"] = True
@@ -221,6 +244,7 @@ def enforce_user_quota_http(
     *,
     action: str = "付费请求",
     include_inflight: bool = True,
+    exclude_job_id: str | None = None,
     allow_free_route: bool = False,
     free_route_hint: str = "",
 ) -> dict:
@@ -230,6 +254,7 @@ def enforce_user_quota_http(
             user,
             action=action,
             include_inflight=include_inflight,
+            exclude_job_id=exclude_job_id,
             allow_free_route=allow_free_route,
             free_route_hint=free_route_hint,
         )
