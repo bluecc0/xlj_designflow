@@ -2038,9 +2038,20 @@ const UserMenu = ({
 }) => {
   const [open, setOpen] = React.useState(false);
   const [settingsOpen, setSettingsOpen] = React.useState(false);
+  const [quota, setQuota] = React.useState(null);
+  const [quotaLoading, setQuotaLoading] = React.useState(false);
   const wrapRef = React.useRef(null);
   React.useEffect(() => {
     if (!open) return;
+    let alive = true;
+    if (window.API && typeof window.API.getMyQuota === 'function') {
+      setQuotaLoading(true);
+      window.API.getMyQuota().then(data => {
+        if (alive) setQuota(data);
+      }).catch(() => {}).finally(() => {
+        if (alive) setQuotaLoading(false);
+      });
+    }
     const onDown = e => {
       if (wrapRef.current && !wrapRef.current.contains(e.target)) setOpen(false);
     };
@@ -2050,6 +2061,7 @@ const UserMenu = ({
     document.addEventListener('mousedown', onDown);
     window.addEventListener('keydown', onKey);
     return () => {
+      alive = false;
       document.removeEventListener('mousedown', onDown);
       window.removeEventListener('keydown', onKey);
     };
@@ -2125,7 +2137,7 @@ const UserMenu = ({
       position: 'absolute',
       top: 'calc(100% + 6px)',
       right: 0,
-      minWidth: 180,
+      minWidth: 224,
       padding: 6,
       zIndex: 60,
       borderRadius: 10,
@@ -2151,7 +2163,53 @@ const UserMenu = ({
       color: 'var(--ink-3)',
       marginTop: 2
     }
-  }, user.role === 'admin' ? '管理员' : '成员', user.nickname ? ' · ' + user.username : '')), onUserChange && /*#__PURE__*/React.createElement("button", {
+  }, user.role === 'admin' ? '管理员' : '成员', user.nickname ? ' · ' + user.username : '')), /*#__PURE__*/React.createElement("div", {
+    style: {
+      padding: '7px 10px 8px',
+      borderBottom: '1px solid var(--line-2)',
+      marginBottom: 4
+    }
+  }, /*#__PURE__*/React.createElement("div", {
+    style: {
+      display: 'flex',
+      alignItems: 'baseline',
+      justifyContent: 'space-between',
+      gap: 8
+    }
+  }, /*#__PURE__*/React.createElement("span", {
+    style: {
+      fontSize: 11,
+      color: 'var(--ink-3)'
+    }
+  }, "\u4ECA\u65E5\u53EF\u7528\u989D\u5EA6"), /*#__PURE__*/React.createElement("span", {
+    style: {
+      fontSize: 12,
+      fontWeight: 600,
+      color: quota && quota.exceeded ? '#dc2626' : 'var(--ink)',
+      whiteSpace: 'nowrap'
+    }
+  }, !quota && quotaLoading ? '加载中…' : !quota ? '-' : quota.limit_cny != null ? quota.exceeded ? '¥0.00（已用完）' : '¥' + Number(quota.remaining_cny || 0).toFixed(2) : '不限')), quota && quota.limit_cny != null && /*#__PURE__*/React.createElement("div", {
+    style: {
+      marginTop: 6,
+      height: 4,
+      borderRadius: 99,
+      background: 'var(--line-2)',
+      overflow: 'hidden'
+    }
+  }, /*#__PURE__*/React.createElement("div", {
+    style: {
+      width: Math.min(100, Number(quota.usage_pct || 0)) + '%',
+      height: '100%',
+      borderRadius: 99,
+      background: quota.exceeded ? '#dc2626' : Number(quota.usage_pct || 0) >= 80 ? '#d97706' : '#0f766e'
+    }
+  })), quota && /*#__PURE__*/React.createElement("div", {
+    style: {
+      fontSize: 10.5,
+      color: 'var(--ink-3)',
+      marginTop: 5
+    }
+  }, quota.limit_cny != null ? '已用 ¥' + Number(quota.used_cny || 0).toFixed(2) + ' / 每日上限 ¥' + Number(quota.limit_cny).toFixed(2) : '今日已用 ¥' + Number(quota.used_cny || 0).toFixed(2))), onUserChange && /*#__PURE__*/React.createElement("button", {
     type: "button",
     role: "menuitem",
     style: itemStyle,
