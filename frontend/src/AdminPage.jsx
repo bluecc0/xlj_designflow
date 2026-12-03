@@ -1424,7 +1424,7 @@ function AdminPage({ user, onBack }) {
     model: '',
     category: 'all',
     currency: 'CNY',
-    costMode: 'estimated',
+    costMode: 'actual',
     includeTest: false,
   });
   var [expandedMemberCost, setExpandedMemberCost] = React.useState({});
