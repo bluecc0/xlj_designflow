@@ -17,7 +17,7 @@ from ..config import settings
 from . import memory, prompts as _prompts, store
 from .context import ContextManager
 from .engine import (ModelClient, RoutedModelClient, Tool, run_loop, user_cancelled,
-                     _needs_execution, _no_new_image_work, reconcile_submission_state)
+                     _needs_execution, _no_new_image_work, reconcile_submission_state, restore_tool_outcomes)
 from .image_constraints import memory_model_preferences, explicit_models, explicit_output_parameters
 from .prompts import build_system_prompt
 from .tools import build_tools
@@ -173,8 +173,10 @@ async def _drive(*, user: dict, session: dict, turn_id: str, messages: list[dict
     current_request = request if current_request is None else current_request
     state = {**restore(execution_state or {}), "request": request, "current_request": current_request,
              "selected_skill": selected_skill}
-    state['skill_context'] = active_context(store.list_events(session_id), turn_id)
-    plan = skill_plan.project(store.list_events(session_id))
+    initial_events = store.list_events(session_id)
+    restore_tool_outcomes(state, initial_events, turn_id)
+    state['skill_context'] = active_context(initial_events, turn_id)
+    plan = skill_plan.project(initial_events)
     if skill_plan.related(plan, request, selected_skill, turn_id):
         state['workflow_id'] = plan['id']
         if not state['skill_context']:

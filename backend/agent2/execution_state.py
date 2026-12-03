@@ -14,6 +14,7 @@ FIELDS = frozenset({
     "continuation_required",
     "submission_confirmation", "approved_alternative",
     "workflow_id",
+    "tool_outcomes",
     "repair_actions_used", "repair_submissions",
 })
 

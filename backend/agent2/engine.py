@@ -124,15 +124,44 @@ def _no_new_image_work(request: str) -> bool:
 _NEW_WORK_CLAIM = re.compile(r"(?:正在|现在|开始|我会|马上|这就|已按|已将|已去除|已调整|已生成|已完成)[^。；;\n]{0,50}"
                              r"(?:生成|出图|生图|处理|调整|去除|补全|替换|完成)|已去除|已调整")
 _HONEST_STOP = re.compile(r"不能|无法|做不到|不支持|失败|没能|未能|没有.{0,8}(?:生成|执行)|请.{0,12}(?:上传|补充|确认)|需要.{0,12}(?:上传|确认)")
+_IMAGE_WORK_CLAIM = re.compile(
+    r"(?:正在|现在|开始|我会|马上|这就|已经?|已为你|已帮你)[^。；;\n]{0,35}"
+    r"(?:生图|出图|抠图|扩图|(?:生成|绘制|制作|放大|修改|替换)[^。；;\n]{0,20}(?:图片|图像|海报|插画|模卡))|"
+    r"(?:图片|图像|海报|插画|模卡)[^。；;\n]{0,15}(?:已生成|已完成|生成好了|做好了)", re.I)
+
+
+def record_tool_outcome(state: dict, name: str, ok: bool, result: dict | None = None) -> None:
+    """Execution receipts are generic; image submission facts remain separate."""
+    outcomes = state.setdefault('tool_outcomes', {})
+    previous = outcomes.get(name) or {}
+    result = result if isinstance(result, dict) else {}
+    outcomes[name] = {'succeeded': bool(previous.get('succeeded') or ok),
+                      'failed': bool(previous.get('failed') or not ok),
+                      'images': bool(previous.get('images') or (ok and result.get('images')))}
+
+
+def restore_tool_outcomes(state: dict, events: list[dict], turn_id: str) -> None:
+    for event in events:
+        if event.get('turn_id') != turn_id or event.get('type') != 'tool.finished':
+            continue
+        payload = event.get('payload') or {}
+        if payload.get('tool') and isinstance(payload.get('ok'), bool):
+            record_tool_outcome(state, payload['tool'], payload['ok'], payload.get('result'))
 
 
 def _needs_execution(text: str) -> bool:
     return bool(_IMAGE_ACTION.search(text)) and not _no_new_image_work(text)
 
 
-def _unsupported_work_claim(text: str, request: str, messages: list[dict]) -> bool:
+def _unsupported_work_claim(text: str, request: str, messages: list[dict],
+                            outcomes: dict | None = None) -> bool:
     # A status lookup never authorizes a new paid generation.
     if _no_new_image_work(request):
+        return False
+    receipts = list((outcomes or {}).values())
+    image_work = _needs_execution(request) or (bool(_IMAGE_WORK_CLAIM.search(text))
+                                             and not any(value.get('images') for value in receipts))
+    if not image_work and any(value.get('succeeded') for value in receipts):
         return False
     # A quality caveat is not a refusal to execute an otherwise authorized task.
     stop_text = re.sub(r"(?:不能|无法|不敢)(?:完全|绝对)?保证[^。；;\n]*", "", text)
@@ -338,6 +367,7 @@ async def _run_tool(tool: Tool | None, name: str, call: dict, ctx_base: dict, em
         logger.exception("[agent2] tool %s failed", name)
         result, ok = {"error": f"{type(exc).__name__}: {exc}"}, False
     duration_ms = int((time.monotonic() - started) * 1000)
+    record_tool_outcome(ctx.state, name, ok, result if isinstance(result, dict) else None)
     await emit("tool.finished", {"call_id": call_id, "tool": name, "ok": ok, "result": result,
                                  "duration_ms": duration_ms})
     return json.dumps(result, ensure_ascii=False)
@@ -372,6 +402,7 @@ async def run_loop(
     if _no_new_image_work(current_request(state)) or explicit_repair(current_request(state)):
         request = current_request(state)
     note: dict | None = None
+    summary_only = False
     async def workflow_pause(question: dict, ignored: list | None = None):
         for extra in ignored or []:
             messages.append({'role': 'tool', 'tool_call_id': extra['id'],
@@ -446,7 +477,7 @@ async def run_loop(
                 return await workflow_pause({'question': skill_plan.summary(plan) + '是否继续执行未完成步骤？',
                     'options': ['继续执行计划', '暂停'], 'workflow_id': plan['id'], 'workflow_action': 'continue_plan'})
         unexecuted = (not step.tool_calls and not execution_attempted and not plan_complete
-                      and (_unsupported_work_claim(step.text or "", request, messages)
+                      and (_unsupported_work_claim(step.text or "", request, messages, state.get('tool_outcomes'))
                            or (state.get("continuation_required") and not _no_new_image_work(request))))
         failed_claim = (not step.tool_calls and execution_failed and not execution_succeeded
                         and bool(_NEW_WORK_CLAIM.search(step.text or "") or _CLAIMS_DONE.search(step.text or ""))
@@ -481,18 +512,33 @@ async def run_loop(
             continue
         if unexecuted and corrected:
             await emit("message.reset", {"draft_only": True})
+            if summary_only:
+                raise RuntimeError('工具结果已保留，但汇总回复仍与执行记录不一致；未重新执行任务。')
+            if not _needs_execution(request):
+                raise RuntimeError('未找到支持本轮完成声明的任务执行记录，已停止；未自动重复执行。')
             raise RuntimeError("Agent 未实际执行本轮图片任务，已停止，未自动重复提交。请重试或联系管理员。")
         if unexecuted and not corrected:
             # Correct an unpublished draft once; never erase an accepted reply.
             corrected = True
-            logger.warning("[agent2] turn %s claimed done without tools via %s: %s",
+            logger.warning("[agent2] turn %s unsupported completion claim via %s: %s",
                            ctx_base.get("turn_id"), step.route, (step.text or "")[:80])
             await emit("message.reset", {"draft_only": True})
+            summary_only = (not _needs_execution(request) and bool(state.get('tool_outcomes')))
+            if summary_only:
+                note = {'role': 'system', 'content': '已有工具执行记录，请只依据实际成功或失败结果修正汇总文字。'
+                        '非生图工具不证明已生成或修改图片；不要重新执行审核、读表或新建图片任务。'}
+                messages.append(note)
+                continue
             if hasattr(model, "require_tool_once"):
                 model.require_tool_once = True
-            note = {"role": "system", "content": FAKE_DONE_NOTE}
+            correction = FAKE_DONE_NOTE if _needs_execution(request) else (
+                '系统检查：本轮没有调用任何工具，不能凭空声称完成了用户任务。'
+                '需要工具时调用与用户请求对应的工具；普通解释可直接回答。不要为了核对、读表或检索而调用生图工具。')
+            note = {"role": "system", "content": correction}
             messages.append(note)
             continue
+        if summary_only and step.tool_calls:
+            raise RuntimeError('已有工具结果，仅需修正汇总回复，未重复执行任务；结果已保留。')
         assistant: dict[str, Any] = {"role": "assistant", "content": step.text or None}
         if step.tool_calls:
             assistant["tool_calls"] = [
