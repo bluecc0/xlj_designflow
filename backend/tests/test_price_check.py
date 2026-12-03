@@ -1269,3 +1269,195 @@ class SlowShareTest(unittest.TestCase):
             # 扫描期间其他协程照常每 50ms 运行一次，最长间隔远小于一次扫描的 0.3 秒
             gaps = [b - a for a, b in zip([0.0] + ticks, ticks)]
             self.assertLess(max(gaps), 0.2, gaps)
+
+
+class ColorMarkFilterTest(unittest.TestCase):
+    def _marked_xlsx(self) -> bytes:
+        from openpyxl.styles import Font, PatternFill
+
+        wb = openpyxl.Workbook()
+        ws1 = wb.active
+        ws1.title = "模块A"
+        ws1.sheet_properties.tabColor = "FFFF00"
+        ws1.append(["模块", "款号", "商品名称", "利益点", "吊牌价", "到手价"])
+        # 表头标黄不计入数据标记
+        ws1["A1"].fill = PatternFill("solid", fgColor="FFFF00")
+        ws1.append(["羽绒服", "SKU1", "轻薄羽绒服", "防风保暖", 999, 599])
+        ws1.append(["", "SKU2", "长款羽绒服", "极寒锁温", 1299, 799])
+        ws1.append(["", "SKU3", "三合一冲锋衣", "暴雨级防水", 1099, 699])
+        # 第 2 行仅“到手价”标黄（底色）
+        ws1["F3"].fill = PatternFill("solid", fgColor="FFFF00")
+        # 第 3 行仅“利益点”标红（字体色）
+        ws1["D4"].font = Font(color="FF0000")
+
+        ws2 = wb.create_sheet("模块B")
+        ws2.append(["模块", "款号", "商品名称", "吊牌价", "到手价"])
+        ws2.append(["跑鞋", "SKU9", "竞速跑鞋", 899, 499])
+
+        buf = io.BytesIO()
+        wb.save(buf)
+        return buf.getvalue()
+
+    def test_extract_fill_font_tab_color_and_ignore_header(self):
+        sheets = price_check.load_table(self._marked_xlsx(), "marked.xlsx")
+        self.assertEqual(len(sheets), 2)
+        self.assertEqual(sheets[0].tab_color, "yellow")
+        self.assertIsNone(sheets[1].tab_color)
+        # SKU1 未标色，SKU2 到手价标黄，SKU3 文案标红
+        self.assertNotIn("marks", sheets[0].rows[0])
+        self.assertEqual(sheets[0].rows[1]["marks"], {"price": {"yellow"}})
+        self.assertEqual(sheets[0].rows[2]["marks"], {"copy": {"red"}})
+        self.assertEqual(sheets[0].rows[2]["marked_copy"], {"暴雨级防水": {"red"}})
+
+        summary = price_check.summarize_marks(sheets)
+        self.assertEqual(summary["colors"], ["yellow", "red"])
+        self.assertEqual(summary["by_color"]["yellow"]["sheets"], ["模块A"])
+        self.assertEqual(summary["by_color"]["red"]["rows"], 1)
+
+        clarification = price_check.build_mark_clarification(sheets)
+        self.assertIsNotNone(clarification)
+        self.assertIn("黄色标记", clarification["question"])
+        self.assertIn("红色标记", clarification["question"])
+        self.assertEqual(len(clarification["options"]), 4)
+
+    def test_single_cell_mark_keeps_position_alignment_and_only_checks_marked_field(self):
+        sheets = price_check.load_table(self._marked_xlsx(), "marked.xlsx")
+        active, inactive = price_check.split_sheets_by_colors(sheets, {"yellow"})
+        self.assertEqual([s.name for s in active], ["模块A"])
+        self.assertEqual([s.name for s in inactive], ["模块B"])
+
+        # 图上有完整 3 个商品：
+        # - 第 1 个（未标黄）价格故意写错：不应被报出
+        # - 第 2 个（仅到手价标黄）：吊牌价和文案都故意写错，但到手价正确 → 应判一致！
+        # - 第 3 个（标红，不命中黄色）：故意写错 → 不应被报出
+        async def fake_ocr(_data):
+            return [
+                {"name": "轻薄羽绒服", "texts": ["防风保暖"], "tag_price": "111", "price": "111"},
+                {"name": "完全不同的标题", "texts": ["别的卖点"], "tag_price": "9999", "price": "799"},
+                {"name": "三合一冲锋衣", "texts": ["写错文案"], "tag_price": "1099", "price": "111"},
+            ]
+
+        with patch.object(price_check, "ocr_image", fake_ocr), _assign(default="模块A / 羽绒服"):
+            result = asyncio.run(price_check.run_check([("模块A/1.jpg", lambda: b"img")], active, wanted_colors={"yellow"}))
+        self.assertEqual(len(result["records"]), 1)
+        self.assertEqual(result["records"][0]["row"]["sku"], "SKU2")
+        self.assertEqual(result["records"][0]["status"], "一致")
+
+        # 如果第 2 个商品的到手价也错了，则必须报出来
+        async def fake_ocr_wrong(_data):
+            return [
+                {"name": "轻薄羽绒服", "texts": ["防风保暖"], "tag_price": "999", "price": "599"},
+                {"name": "完全不同的标题", "texts": ["别的卖点"], "tag_price": "9999", "price": "759"},
+                {"name": "三合一冲锋衣", "texts": ["暴雨级防水"], "tag_price": "1099", "price": "699"},
+            ]
+
+        with patch.object(price_check, "ocr_image", fake_ocr_wrong), _assign(default="模块A / 羽绒服"):
+            result_bad = asyncio.run(price_check.run_check([("模块A/1.jpg", lambda: b"img")], active, wanted_colors={"yellow"}))
+        self.assertEqual(len(result_bad["records"]), 1)
+        self.assertEqual(result_bad["records"][0]["status"], "不一致")
+        self.assertEqual([d["label"] for d in result_bad["records"][0]["diffs"]], ["到手价"])
+
+    def test_table_screenshot_parses_marks(self):
+        img = Image.new("RGB", (400, 300), "white")
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+
+        answer = {
+            "headers": ["货号", "商品名称", "吊牌价", "到手价"],
+            "rows": [
+                ["A1", "卫衣", "399", "199"],
+                ["A2", "外套", "599", "299"],
+            ],
+            "marks": {"0": {"3": "yellow"}, "1": {"all": "red"}},
+        }
+
+        class Resp:
+            def json(self):
+                return {"choices": [{"message": {"content": json.dumps(answer, ensure_ascii=False)}}]}
+
+        async def fake_vlm(_role, _payload, timeout=0):
+            return Resp()
+
+        with patch.object(price_check, "routed_chat_completion", fake_vlm):
+            sheets = asyncio.run(price_check.load_table_image(buf.getvalue()))
+        self.assertEqual(sheets[0].rows[0]["marks"], {"price": {"yellow"}})
+        self.assertEqual(sheets[0].rows[1]["marks"]["_row"], {"red"})
+        self.assertEqual(sheets[0].rows[1]["marks"]["price"], {"red"})
+        self.assertEqual(price_check.summarize_marks(sheets)["colors"], ["yellow", "red"])
+
+    def test_check_prices_asks_user_when_marked_and_prunes_folders_when_filtered(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "share"
+            (root / "模块A").mkdir(parents=True)
+            (root / "模块B").mkdir(parents=True)
+            Image.new("RGB", (300, 300), "white").save(root / "模块A" / "a.jpg")
+            Image.new("RGB", (300, 300), "gray").save(root / "模块B" / "b.jpg")
+            (root / "活动表.xlsx").write_bytes(self._marked_xlsx())
+
+            config = Path(tmp) / "shared_folders.json"
+            config.write_text(json.dumps(
+                [{"name": "共享盘", "path": str(root), "aliases": ["Z:\\"]}]), encoding="utf-8")
+
+            from backend import job_store
+            from backend.agent2 import service, shared_tools, store
+            from backend.agent2.engine import ToolContext
+
+            with patch.object(job_store, "_DB_PATH", Path(tmp) / "jobs.db"), \
+                    patch.object(service.settings, "output_path", Path(tmp) / "out"), \
+                    patch.object(shared_folders.settings, "shared_folders_path", config):
+                job_store.init_db()
+                store.init_tables()
+                user = {"id": "u1", "username": "u1", "role": "user"}
+                session = store.create_session("u1")
+                events = []
+
+                async def emit(kind, data):
+                    events.append((kind, data))
+
+                ctx = ToolContext(user=user, session_id=session["id"], turn_id="t1", call_id="c1", emit=emit, state={})
+
+                # 1. 未指定颜色/范围时：必须触发 clarification（ask_user），且不能调用 OCR
+                ocr_called = []
+
+                async def spy_ocr(data):
+                    ocr_called.append(len(data))
+                    return [
+                        {"name": "轻薄羽绒服", "texts": ["防风保暖"], "tag_price": "999", "price": "599"},
+                        {"name": "长款羽绒服", "texts": ["极寒锁温"], "tag_price": "1299", "price": "799"},
+                        {"name": "三合一冲锋衣", "texts": ["暴雨级防水"], "tag_price": "1099", "price": "699"},
+                    ]
+
+                with patch.object(price_check, "ocr_image", spy_ocr):
+                    ask_res = asyncio.run(shared_tools.check_prices(ctx, {"folder": "Z:\\", "request": "帮我核对一下价格"}))
+                self.assertTrue(ask_res.get("needs_confirmation"))
+                self.assertIn("clarification", ask_res)
+                self.assertEqual(len(ocr_called), 0)
+
+                # 2. 用户指定只看黄色区域：剪枝跳过 模块B，只对 模块A 里的 1 张图跑 OCR
+                async def fake_prune(_base, folders, _targets, _skipped):
+                    self.assertIn("模块A", folders)
+                    self.assertIn("模块B", folders)
+                    return {"模块B"}
+
+                with patch.object(price_check, "ocr_image", spy_ocr), \
+                        patch.object(price_check, "prune_folders", fake_prune), \
+                        _assign(default="模块A / 羽绒服"):
+                    res = asyncio.run(shared_tools.check_prices(
+                        ctx, {"folder": "Z:\\", "request": "只看标黄的区域", "colors": ["黄色"]}))
+                self.assertEqual(len(ocr_called), 1)  # 模块B 的图片完全没进 OCR
+                self.assertEqual(res["概况"]["核对的工作表"], ["模块A"])
+                self.assertEqual(res["概况"]["核对范围"], "仅黄色标记区域")
+                self.assertEqual(res["checked"], 1)
+                self.assertEqual(res["counts"]["一致"], 1)
+                self.assertTrue(any("排除了 1 个无关子文件夹" in n for n in res["说明"]))
+
+                # 3. 用户明确选全量（scope="all"）：不再触发 clarification，核对两个工作表
+                ocr_called.clear()
+                with patch.object(price_check, "ocr_image", spy_ocr), \
+                        _assign(default="模块A / 羽绒服"):
+                    full_res = asyncio.run(shared_tools.check_prices(
+                        ctx, {"folder": "Z:\\", "request": "全量核对", "scope": "all"}))
+                self.assertNotIn("clarification", full_res)
+                self.assertEqual(len(ocr_called), 2)
+                self.assertEqual(full_res["概况"]["核对的工作表"], ["模块A", "模块B"])
+

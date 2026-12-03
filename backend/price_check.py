@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import colorsys
 import csv
 import hashlib
 import io
@@ -13,6 +14,7 @@ import json
 import math
 import re
 import unicodedata
+import xml.etree.ElementTree as ET
 import zipfile
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
@@ -26,6 +28,25 @@ from .model_routing import routed_chat_completion
 # 表头 → 比对字段；顺序即报告里的列顺序
 FIELD_LABELS = {"price": "到手价", "save": "立省", "tag_price": "吊牌价", "discount": "折扣", "fill": "充绒量"}
 STATUSES = ("一致", "不一致", "文案待确认", "未识别")
+COLOR_LABELS = {"yellow": "黄色", "red": "红色", "green": "绿色", "blue": "蓝色", "orange": "橙色", "purple": "紫色"}
+_COLOR_ORDER = ("yellow", "red", "orange", "green", "blue", "purple")
+_COLOR_ALIASES = {
+    "yellow": "yellow", "黄": "yellow", "黄色": "yellow", "标黄": "yellow", "浅黄": "yellow", "明黄": "yellow", "金黄": "yellow",
+    "red": "red", "红": "red", "红色": "red", "标红": "red", "红字": "red", "粉红": "red", "浅红": "red", "深红": "red", "粉": "red",
+    "green": "green", "绿": "green", "绿色": "green", "标绿": "green", "浅绿": "green",
+    "blue": "blue", "蓝": "blue", "蓝色": "blue", "标蓝": "blue", "浅蓝": "blue",
+    "orange": "orange", "橙": "orange", "橙色": "orange", "橘": "orange", "橘色": "orange", "橘黄": "orange",
+    "purple": "purple", "紫": "purple", "紫色": "purple", "标紫": "purple",
+    "any": "any", "all": "any", "marked": "any", "标记": "any", "标色": "any", "高亮": "any", "有颜色": "any", "所有标记": "any", "全部标记": "any",
+}
+_YELLOW_HEXES = {"FFFF00", "FFF2CC", "FFEB9C", "FFE066", "FFD700", "FFFF99", "FFFACD", "FFE599", "F9CB9C", "FFC000"}
+_RED_HEXES = {"FF0000", "C00000", "E06666", "F4CCCC", "EA9999", "FFC7CE", "FF9999", "FF6666", "D9534F", "E04040"}
+_DEFAULT_THEME_PALETTE = [
+    "FFFFFF", "000000", "E7E6E6", "44546A",
+    "4472C4", "ED7D31", "A5A5A5", "FFC000", "5B9BD5", "70AD47",
+    "0563C1", "954F72",
+]
+_THEME_TAGS = ("lt1", "dk1", "lt2", "dk2", "accent1", "accent2", "accent3", "accent4", "accent5", "accent6", "hlink", "folHlink")
 SKU_HEADERS = {"sku", "货号", "款号", "款色号", "商品货号", "商品编码", "商品编号", "货品编码"}
 NAME_HEADERS = {"商品名称", "简化标题", "名称", "品名", "商品名", "标题", "商品标题"}
 COPY_HINTS = ("文案", "利益点", "卖点")
@@ -87,13 +108,209 @@ def _cell(v) -> str:
     return str(v).strip()
 
 
+# ── 标记颜色识别 ──────────────────────────────────────────────────────────────
+
+def normalize_colors(raw) -> set[str]:
+    """把用户输入/模型传来的颜色列表标准化成规范色名集合（如 {"yellow", "red"} 或 {"any"}）。"""
+    if not raw:
+        return set()
+    items = [raw] if isinstance(raw, str) else list(raw)
+    out: set[str] = set()
+    for item in items:
+        text = str(item or "").strip().lower()
+        if not text:
+            continue
+        for token in re.split(r"[\s,，、+/|和与及]+", text):
+            token = token.strip()
+            if not token:
+                continue
+            if token in _COLOR_ALIASES:
+                out.add(_COLOR_ALIASES[token])
+                continue
+            for key, canonical in _COLOR_ALIASES.items():
+                if len(key) >= 1 and key in token and key not in ("all", "any"):
+                    out.add(canonical)
+                    break
+    return {"any"} if "any" in out else out
+
+
+def format_color_names(colors) -> str:
+    ordered = [c for c in _COLOR_ORDER if c in colors]
+    return "、".join(COLOR_LABELS[c] for c in ordered) if ordered else "标记"
+
+
+def _theme_palette(wb) -> list[str]:
+    """从工作簿主题 XML 解析 12 个基础主题色（Office 标准顺序）；缺失时回退默认调色盘。"""
+    palette = list(_DEFAULT_THEME_PALETTE)
+    raw = getattr(wb, "loaded_theme", None)
+    if not raw:
+        return palette
+    try:
+        root = ET.fromstring(raw)
+        clr_scheme = next((el for el in root.iter() if el.tag.endswith("}clrScheme") or el.tag == "clrScheme"), None)
+        if clr_scheme is None:
+            return palette
+        by_tag: dict[str, str] = {}
+        for child in clr_scheme:
+            local = child.tag.split("}")[-1]
+            for sub in child:
+                val = sub.attrib.get("lastClr") or sub.attrib.get("val")
+                if val and re.fullmatch(r"[0-9A-Fa-f]{6}", val):
+                    by_tag[local] = val.upper()
+                    break
+        for i, name in enumerate(_THEME_TAGS):
+            if name in by_tag:
+                palette[i] = by_tag[name]
+    except Exception:
+        pass
+    return palette
+
+
+def _apply_tint(hex_val: str, tint: float) -> str:
+    """按 OOXML 规范把 tint (-1..1) 应用到 RGB 颜色。"""
+    if not tint:
+        return hex_val
+    r, g, b = (int(hex_val[i:i + 2], 16) / 255.0 for i in (0, 2, 4))
+    h, l, s = colorsys.rgb_to_hls(r, g, b)
+    if tint < 0:
+        l = l * (1.0 + tint)
+    else:
+        l = l * (1.0 - tint) + tint
+    l = max(0.0, min(1.0, l))
+    nr, ng, nb = colorsys.hls_to_rgb(h, l, s)
+    return f"{round(nr * 255):02X}{round(ng * 255):02X}{round(nb * 255):02X}"
+
+
+def _classify_hex(hex_val: str | None) -> str | None:
+    if not hex_val or len(hex_val) != 6:
+        return None
+    hex_val = hex_val.upper()
+    if hex_val in ("000000", "FFFFFF"):
+        return None
+    if hex_val in _YELLOW_HEXES:
+        return "yellow"
+    if hex_val in _RED_HEXES:
+        return "red"
+    try:
+        r, g, b = (int(hex_val[i:i + 2], 16) / 255.0 for i in (0, 2, 4))
+    except ValueError:
+        return None
+    h, s, v = colorsys.rgb_to_hsv(r, g, b)
+    if s < 0.18 or v < 0.25:  # 黑、白、灰不算标记色
+        return None
+    deg = h * 360.0
+    if deg < 16 or deg >= 335:
+        return "red"
+    if deg < 35:
+        return "orange"
+    if deg <= 75:
+        return "yellow"
+    if deg <= 165:
+        return "green"
+    if deg <= 255:
+        return "blue"
+    return "purple"
+
+
+def _color_obj_hex(color, palette: list[str]) -> str | None:
+    if color is None:
+        return None
+    ctype = getattr(color, "type", None)
+    if ctype == "rgb" and getattr(color, "rgb", None):
+        raw = str(color.rgb).upper()
+        if raw in ("0", "00000000", "FFFFFF", "FFFFFFFF", "000000", "FF000000"):
+            return None
+        return raw[-6:]
+    if ctype == "indexed" and getattr(color, "indexed", None) is not None:
+        idx = int(color.indexed)
+        if idx >= 64:  # 64/65 为系统默认前景色/背景色
+            return None
+        colors = getattr(openpyxl.styles.colors, "COLOR_INDEX", ())
+        if 0 <= idx < len(colors):
+            raw = str(colors[idx] or "").upper()
+            if raw in ("00000000", "00FFFFFF", "FFFFFFFF", "000000", "FF000000"):
+                return None
+            return raw[-6:] if len(raw) >= 6 else None
+    if ctype == "theme" and getattr(color, "theme", None) is not None:
+        idx = int(color.theme)
+        if 0 <= idx < len(palette):
+            return _apply_tint(palette[idx], float(getattr(color, "tint", 0.0) or 0.0))
+    return None
+
+
+def _cell_mark_colors(cell, palette: list[str]) -> set[str]:
+    """同时检测单元格底色（填充色）和字体色：只要标记了非黑白灰的颜色都算。"""
+    found: set[str] = set()
+    fill = getattr(cell, "fill", None)
+    if fill and getattr(fill, "fill_type", None) == "solid":
+        c = _classify_hex(_color_obj_hex(getattr(fill, "fgColor", None), palette))
+        if c:
+            found.add(c)
+    if cell.value is not None and str(cell.value).strip():
+        font = getattr(cell, "font", None)
+        if font and getattr(font, "color", None):
+            c = _classify_hex(_color_obj_hex(font.color, palette))
+            if c:
+                found.add(c)
+    return found
+
+
+def _read_tab_colors(data: bytes, palette: list[str]) -> dict[str, str]:
+    """在 read_only 模式下直接从 xlsx zip 头部轻量读取每个工作表的标签页颜色（tabColor）。"""
+    out: dict[str, str] = {}
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as zf:
+            wb_xml = ET.fromstring(zf.read("xl/workbook.xml"))
+            rels_xml = ET.fromstring(zf.read("xl/_rels/workbook.xml.rels"))
+            rid_to_target = {rel.attrib.get("Id", ""): rel.attrib.get("Target", "") for rel in rels_xml}
+            for sheet_el in wb_xml.iter():
+                if not (sheet_el.tag.endswith("}sheet") or sheet_el.tag == "sheet"):
+                    continue
+                name = sheet_el.attrib.get("name", "")
+                rid = next((v for k, v in sheet_el.attrib.items() if k.endswith("}id") or k == "id"), "")
+                target = rid_to_target.get(rid, "").lstrip("/")
+                if not name or not target:
+                    continue
+                path = target if target.startswith("xl/") else f"xl/{target}"
+                if path not in zf.namelist():
+                    continue
+                with zf.open(path) as fp:
+                    head = fp.read(8192).decode("utf-8", errors="ignore")
+                m = re.search(r"<(?:\w+:)?tabColor\b([^>]*)/?>", head)
+                if not m:
+                    continue
+                attrs = dict(re.findall(r'(\w+)="([^"]+)"', m.group(1)))
+                hex_val = None
+                if "rgb" in attrs:
+                    raw = attrs["rgb"].upper()
+                    if raw not in ("0", "00000000", "FFFFFF", "FFFFFFFF", "000000", "FF000000"):
+                        hex_val = raw[-6:]
+                elif "theme" in attrs:
+                    idx = int(attrs["theme"])
+                    if 0 <= idx < len(palette):
+                        hex_val = _apply_tint(palette[idx], float(attrs.get("tint", 0.0) or 0.0))
+                elif "indexed" in attrs:
+                    idx = int(attrs["indexed"])
+                    colors = getattr(openpyxl.styles.colors, "COLOR_INDEX", ())
+                    if 0 <= idx < min(64, len(colors)):
+                        hex_val = str(colors[idx]).upper()[-6:]
+                color = _classify_hex(hex_val)
+                if color:
+                    out[name] = color
+    except Exception:
+        pass
+    return out
+
+
 @dataclass
 class Sheet:
     name: str
     headers: list[str]
     fields: dict[str, int]  # 比对字段 → 列号
     rows: list[dict] = field(default_factory=list)
-    # 每行：{"sheet", "index", "group": [...], "order", "sku", "name", "copy": [...], "values": {field: str}}
+    tab_color: str | None = None
+    # 每行：{"sheet", "index", "group": [...], "order", "sku", "name", "copy": [...], "values": {field: str},
+    #       "marks": {target: set[str]}, "marked_copy": {copy_text: set[str]}}
 
     def groups(self) -> list[dict]:
         out: list[dict] = []
@@ -105,7 +322,8 @@ class Sheet:
         return out
 
 
-def _sheet_rows(name: str, rows: list[list]) -> Sheet | None:
+def _sheet_rows(name: str, rows: list[list], cell_colors: list[list[set[str]]] | None = None,
+                tab_color: str | None = None) -> Sheet | None:
     rows = [[_cell(v) for v in r] for r in rows]
 
     def known(c: str) -> bool:
@@ -128,7 +346,10 @@ def _sheet_rows(name: str, rows: list[list]) -> Sheet | None:
         # 多个价格列时优先"到手价"
         if f and (f not in fields or (f == "price" and "到手" in h and "到手" not in headers[fields[f]])):
             fields[f] = i
+    field_by_col = {col: f for f, col in fields.items()}
+    copy_col_set = set(copy_cols)
     body = [r + [""] * (len(headers) - len(r)) for r in rows[header_idx + 1:]]
+    raw_body_colors = cell_colors[header_idx + 1:] if cell_colors is not None else [None] * len(body)
     data = [r for r in body if r[key_col]]
     # 关键列左边的列是分组（合并单元格）；"序号"列大多是数字时当序号，否则也当分组（例如写着"鞋履""服饰"）
     order_col = next((i for i, c in enumerate(headers[:key_col]) if c == "序号"), None)
@@ -137,27 +358,60 @@ def _sheet_rows(name: str, rows: list[list]) -> Sheet | None:
         if sum(v.isdigit() for v in vals) < len(vals) / 2:
             order_col = None
     group_cols = [i for i in range(key_col) if i != order_col]
-    sheet = Sheet(name=name, headers=headers, fields=fields)
+    group_col_set = set(group_cols)
+    sheet = Sheet(name=name, headers=headers, fields=fields, tab_color=tab_color)
     carried = [""] * len(group_cols)
-    for r in body:
+    carried_colors: list[set[str]] = [set() for _ in group_cols]
+    for r, rc in zip(body, raw_body_colors):
+        row_colors = [set(c) for c in (rc or [])] + [set() for _ in range(max(0, len(headers) - len(rc or [])))]
         for gi, col in enumerate(group_cols):
             if r[col].startswith("="):  # WPS 单元格图片（=DISPIMG(...)）之类的公式，不算分组名
                 r[col] = ""
             if r[col]:
                 carried[gi] = r[col].replace("\n", " ")
+                carried_colors[gi] = set(row_colors[col])
                 for deeper in range(gi + 1, len(group_cols)):
                     if not r[group_cols[deeper]]:
                         carried[deeper] = ""
+                        carried_colors[deeper] = set()
+            elif row_colors[col]:
+                carried_colors[gi] |= row_colors[col]
         if not r[key_col]:
             continue
-        sheet.rows.append({
+        marks: dict[str, set[str]] = {}
+        marked_copy: dict[str, set[str]] = {}
+        group_mark = set().union(*carried_colors) if carried_colors else set()
+        if group_mark:
+            marks["_group"] = group_mark
+        for col, cols_found in enumerate(row_colors[:len(headers)]):
+            if not cols_found or col in group_col_set:
+                continue
+            if col in field_by_col:
+                f = field_by_col[col]
+                if _usable(f, r[col]):
+                    marks.setdefault(f, set()).update(cols_found)
+            elif col in copy_col_set:
+                if r[col]:
+                    marks.setdefault("copy", set()).update(cols_found)
+                    marked_copy.setdefault(r[col], set()).update(cols_found)
+            elif col == name_col:
+                marks.setdefault("name", set()).update(cols_found)
+            elif col in (sku_col, order_col) or r[col]:
+                # 货号、序号或其它带内容列标色，视为整行标色
+                marks.setdefault("_row", set()).update(cols_found)
+        row_entry = {
             "sheet": name, "index": len(sheet.rows), "group": [g for g in carried if g],
             "order": r[order_col] if order_col is not None else "",
             "sku": r[sku_col] if sku_col is not None else "",
             "name": r[name_col] if name_col is not None else "",
             "copy": [r[i] for i in copy_cols if r[i]],
             "values": {f: r[i] for f, i in fields.items() if _usable(f, r[i])},
-        })
+        }
+        if marks:
+            row_entry["marks"] = marks
+        if marked_copy:
+            row_entry["marked_copy"] = marked_copy
+        sheet.rows.append(row_entry)
     return sheet
 
 
@@ -199,9 +453,18 @@ def load_table(data: bytes, filename: str) -> list[Sheet]:
             wb = openpyxl.load_workbook(io.BytesIO(data), data_only=True, read_only=True, keep_links=False)
         except Exception as exc:
             raise TableError(f"表格打不开：{exc}") from exc
+        palette = _theme_palette(wb)
+        tab_colors = _read_tab_colors(data, palette)
         sheets = []
         for ws in wb.worksheets:
-            sheet = _sheet_rows(ws.title, [list(r) for r in ws.iter_rows(values_only=True)])
+            if getattr(ws, "sheet_state", "visible") != "visible":
+                continue
+            raw_rows: list[list] = []
+            raw_colors: list[list[set[str]]] = []
+            for row_cells in ws.iter_rows(values_only=False):
+                raw_rows.append([c.value for c in row_cells])
+                raw_colors.append([_cell_mark_colors(c, palette) for c in row_cells])
+            sheet = _sheet_rows(ws.title, raw_rows, cell_colors=raw_colors, tab_color=tab_colors.get(ws.title))
             if sheet and sheet.rows:
                 sheets.append(sheet)
     if not sheets:
@@ -209,10 +472,53 @@ def load_table(data: bytes, filename: str) -> list[Sheet]:
     return sheets
 
 
-TABLE_IMAGE_PROMPT = """这是一张表格的截图。把表格逐行原样抄成 JSON：{{"headers": [列名...], "rows": [[每个单元格的文字...], ...]}}
+TABLE_IMAGE_PROMPT = """这是一张表格的截图。把表格逐行原样抄成 JSON：{{"headers": [列名...], "rows": [[每个单元格的文字...], ...], "marks": {{}}}}
 - 每一行的单元格数量和列名数量一致，空单元格写 ""；数字和文字照截图原样写，不要计算、不要补全。
 - 合并单元格（跨多行的模块名等）只在它开始的那一行写值，下面的行写 ""。
+- 如果数据行（不含表头）里存在明显的彩色高亮底色或彩色字体（如黄色、红色、绿色、蓝色、橙色、紫色），在 marks 里按 0 起始的数据行号记录：
+  {{"行号": {{"列号或all": "yellow|red|green|blue|orange|purple"}}}}，整行标色用 "all"，单格标色写 0 起始的列号；没有任何彩色标记时 marks 写 {{}}。
 {hint}只输出 JSON。"""
+
+
+def _parse_image_marks(marks, row_count: int, headers: list[str]) -> list[list[set[str]]]:
+    """把表格截图模型返回的 marks 转成与 rows 对齐的单元格颜色矩阵。"""
+    col_count = max(1, len(headers))
+    grid: list[list[set[str]]] = [[set() for _ in range(col_count)] for _ in range(row_count)]
+    if not isinstance(marks, dict):
+        return grid
+    header_index = {_clean(h): i for i, h in enumerate(headers) if _clean(h)}
+    for rk, spec in marks.items():
+        try:
+            r_idx = int(str(rk).strip())
+        except ValueError:
+            continue
+        if not 0 <= r_idx < row_count:
+            continue
+        if isinstance(spec, str):
+            cols = normalize_colors(spec) - {"any"}
+            if cols:
+                for c in range(col_count):
+                    grid[r_idx][c].update(cols)
+            continue
+        if not isinstance(spec, dict):
+            continue
+        for ck, raw_color in spec.items():
+            cols = normalize_colors(raw_color) - {"any"}
+            if not cols:
+                continue
+            key = str(ck).strip().lower()
+            if key in ("all", "row", "*", "整行"):
+                for c in range(col_count):
+                    grid[r_idx][c].update(cols)
+                continue
+            c_idx: int | None = None
+            if key.isdigit():
+                c_idx = int(key)
+            elif _clean(ck) in header_index:
+                c_idx = header_index[_clean(ck)]
+            if c_idx is not None and 0 <= c_idx < col_count:
+                grid[r_idx][c_idx].update(cols)
+    return grid
 
 
 async def load_table_image(data: bytes) -> list[Sheet]:
@@ -222,6 +528,7 @@ async def load_table_image(data: bytes) -> list[Sheet]:
         raise TableError("表格截图太小，看不清")
     headers: list[str] = []
     rows: list[list] = []
+    body_colors: list[list[set[str]]] = []
     for part in parts:
         hint = f"- 这是长截图的后半段，可能没有表头，列的顺序是：{json.dumps(headers, ensure_ascii=False)}，headers 照这个填。\n" if headers else ""
         last: Exception | None = None
@@ -233,19 +540,171 @@ async def load_table_image(data: bytes) -> list[Sheet]:
                     "max_tokens": 8000, "temperature": 0}, timeout=180)
                 parsed = json.loads(re.search(r"\{.*\}", resp.json()["choices"][0]["message"]["content"], re.S).group(0))
                 headers = headers or [str(h) for h in parsed.get("headers") or []]
-                rows.extend(r for r in parsed.get("rows") or [] if isinstance(r, list))
+                part_rows = [r for r in parsed.get("rows") or [] if isinstance(r, list)]
+                rows.extend(part_rows)
+                body_colors.extend(_parse_image_marks(parsed.get("marks"), len(part_rows), headers))
                 last = None
                 break
             except Exception as exc:
                 last = exc
         if last:
             raise TableError(f"表格截图识别失败：{last}")
-    sheet = _sheet_rows("表格截图", [headers, *rows])
+    header_colors = [set() for _ in headers]
+    sheet = _sheet_rows("表格截图", [headers, *rows], cell_colors=[header_colors, *body_colors])
     if not sheet or not sheet.rows:
         raise TableError("截图里没有认出商品表（需要有货号/SKU 或商品名称列）")
     for row in sheet.rows:
         row["from_image"] = True  # 截图里的文字可能读错：文案只差一两个字的不报
     return [sheet]
+
+
+def _color_hit(found: set[str], wanted: set[str]) -> set[str]:
+    if not found or not wanted:
+        return set()
+    return set(found) if "any" in wanted else (found & wanted)
+
+
+def _sheet_has_explicit_marks(sheet: Sheet, wanted: set[str]) -> bool:
+    """工作表内部（不含 tabColor）是否存在命中 wanted 的单元格/分组标记。"""
+    for row in sheet.rows:
+        marks = row.get("marks") or {}
+        if any(_color_hit(cols, wanted) for cols in marks.values()):
+            return True
+    return False
+
+
+def row_check_scope(row: dict, wanted: set[str] | None, *, sheet_tab_color: str | None = None,
+                    sheet_has_cell_marks: bool = False) -> dict | None:
+    """判断一行在指定颜色过滤下需要核对哪些内容。
+    返回 None 表示该行不命中（跳过比对，但保留在组内占位防错位）；
+    返回 {"all": bool, "fields": set[str], "check_name": bool, "copy_texts": set[str], "colors": set[str]}。"""
+    if not wanted:
+        return {"all": True, "fields": set(row["values"]), "check_name": True, "copy_texts": set(row["copy"]), "colors": set()}
+    marks = row.get("marks") or {}
+    marked_copy = row.get("marked_copy") or {}
+    hit_colors: set[str] = set()
+    fields: set[str] = set()
+    check_name = False
+    copy_texts: set[str] = set()
+    whole_row = False
+
+    for target, cols in marks.items():
+        hit = _color_hit(cols, wanted)
+        if not hit:
+            continue
+        hit_colors.update(hit)
+        if target in ("_row", "_group"):
+            whole_row = True
+        elif target == "name":
+            check_name = True
+        elif target == "copy":
+            for text, tcols in marked_copy.items():
+                if _color_hit(tcols, wanted):
+                    copy_texts.add(text)
+        elif target in FIELD_LABELS:
+            fields.add(target)
+
+    if not hit_colors and sheet_tab_color and not sheet_has_cell_marks:
+        tab_hit = _color_hit({sheet_tab_color}, wanted)
+        if tab_hit:
+            hit_colors.update(tab_hit)
+            whole_row = True
+
+    if not hit_colors:
+        return None
+    if whole_row:
+        return {"all": True, "fields": set(row["values"]), "check_name": True,
+                "copy_texts": set(row["copy"]), "colors": hit_colors}
+    return {"all": False, "fields": fields, "check_name": check_name,
+            "copy_texts": copy_texts, "colors": hit_colors}
+
+
+def summarize_marks(sheets: list[Sheet]) -> dict:
+    """汇总整份表格中出现的标记颜色（含 Sheet 标签页颜色、分组列颜色、单格底色与字体色）。"""
+    stats: dict[str, dict] = {}
+
+    def touch(color: str, sheet_name: str):
+        entry = stats.setdefault(color, {"label": COLOR_LABELS.get(color, color), "sheets": [], "rows": 0, "cells": 0, "tab_sheets": []})
+        if sheet_name not in entry["sheets"]:
+            entry["sheets"].append(sheet_name)
+        return entry
+
+    for sheet in sheets:
+        if sheet.tab_color:
+            entry = touch(sheet.tab_color, sheet.name)
+            if sheet.name not in entry["tab_sheets"]:
+                entry["tab_sheets"].append(sheet.name)
+        for row in sheet.rows:
+            marks = row.get("marks") or {}
+            row_colors: set[str] = set()
+            for cols in marks.values():
+                for c in cols:
+                    entry = touch(c, sheet.name)
+                    entry["cells"] += 1
+                    row_colors.add(c)
+            for c in row_colors:
+                stats[c]["rows"] += 1
+    ordered = [c for c in _COLOR_ORDER if c in stats] + [c for c in stats if c not in _COLOR_ORDER]
+    return {"colors": ordered, "by_color": {c: stats[c] for c in ordered}}
+
+
+def build_mark_clarification(sheets: list[Sheet]) -> dict | None:
+    """当表格中存在标记颜色、且用户未说明核对范围时，生成 ask_user 确认问题和选项。"""
+    summary = summarize_marks(sheets)
+    colors = summary["colors"]
+    if not colors:
+        return None
+    by_color = summary["by_color"]
+    details = []
+    all_sheets: list[str] = []
+    for c in colors[:4]:
+        info = by_color[c]
+        for s in info["sheets"]:
+            if s not in all_sheets:
+                all_sheets.append(s)
+        parts = []
+        if info["tab_sheets"]:
+            parts.append(f"{len(info['tab_sheets'])} 个工作表标签")
+        if info["rows"]:
+            parts.append(f"{info['rows']} 行")
+        details.append(f"{info['label']}标记（{'、'.join(parts)}）" if parts else f"{info['label']}标记")
+    sheet_hint = "、".join(f"「{s}」" for s in all_sheets[:3]) + (f"等 {len(all_sheets)} 个工作表" if len(all_sheets) > 3 else "")
+    question = f"表格中检测到{'、'.join(details)}（涉及 {sheet_hint}）。请问是只核对标记区域，还是全量核对整份表格？"
+
+    if len(colors) == 1:
+        label = by_color[colors[0]]["label"]
+        options = [f"只核对{label}标记区域（更快）", "全量核对整份表格"]
+    elif len(colors) == 2:
+        l1, l2 = by_color[colors[0]]["label"], by_color[colors[1]]["label"]
+        options = [
+            f"只核对所有标记区域（{l1}+{l2}，更快）",
+            f"只核对{l1}标记区域",
+            f"只核对{l2}标记区域",
+            "全量核对整份表格",
+        ]
+    else:
+        options = ["只核对所有标记区域（更快）"]
+        if "yellow" in colors and "red" in colors:
+            options.append("只核对黄色和红色标记区域")
+        elif colors:
+            options.append(f"只核对{by_color[colors[0]]['label']}标记区域")
+        options.append("全量核对整份表格")
+    return {"question": question, "options": options[:4]}
+
+
+def split_sheets_by_colors(sheets: list[Sheet], wanted: set[str]) -> tuple[list[Sheet], list[Sheet]]:
+    """第一层剪枝：把工作表分为「含目标标记色」和「不含目标标记色」两组。"""
+    if not wanted:
+        return sheets, []
+    active, inactive = [], []
+    for sheet in sheets:
+        has_cell = _sheet_has_explicit_marks(sheet, wanted)
+        has_tab = bool(sheet.tab_color and _color_hit({sheet.tab_color}, wanted))
+        if has_cell or has_tab:
+            active.append(sheet)
+        else:
+            inactive.append(sheet)
+    return active, inactive
 
 
 def table_warnings(sheets: list[Sheet]) -> list[str]:
@@ -437,16 +896,24 @@ def _on_image(item: dict, text: str) -> bool:
     return any(i != j and target in pieces[i] + pieces[j] for i in range(len(pieces)) for j in range(len(pieces)))
 
 
-def wording_diffs(item: dict, row: dict) -> list[tuple[str, str, float]]:
+def wording_diffs(item: dict, row: dict, scope: dict | None = None) -> list[tuple[str, str, float]]:
     """表格里要出现在图上的文案（短名称、利益点），图上没有原样出现的：[(表格文案, 图上最像的一条, 相似度)]。"""
-    texts = ([row["name"]] if row["name"] and len(_clean(row["name"])) <= MAX_DISPLAY_NAME else []) + row["copy"]
+    if scope is not None and not scope.get("all", True):
+        texts = ([row["name"]] if scope.get("check_name") and row["name"] and len(_clean(row["name"])) <= MAX_DISPLAY_NAME else [])
+        wanted_copy = scope.get("copy_texts") or set()
+        texts += [t for t in row["copy"] if t in wanted_copy]
+    else:
+        texts = ([row["name"]] if row["name"] and len(_clean(row["name"])) <= MAX_DISPLAY_NAME else []) + row["copy"]
     return [(text, *_closest_piece(item, text)) for text in texts if _clean(text) and not _on_image(item, text)]
 
 
-def field_diffs(item: dict, row: dict, shown: set[str]) -> tuple[list[str], list[str]]:
+def field_diffs(item: dict, row: dict, shown: set[str], scope: dict | None = None) -> tuple[list[str], list[str]]:
     """返回 (数值不一致的字段, 图上没读到的字段)。shown：这张图上出现过的字段，整张图都没有的字段不比。"""
+    allowed = None if (scope is None or scope.get("all", True)) else (scope.get("fields") or set())
     wrong, unread = [], []
     for f, table_value in row["values"].items():
+        if allowed is not None and f not in allowed:
+            continue
         if f not in shown:
             continue
         if f == "fill" and ("%" in table_value) != ("%" in str(item.get(f) or "%")):
@@ -458,19 +925,21 @@ def field_diffs(item: dict, row: dict, shown: set[str]) -> tuple[list[str], list
     return wrong, unread
 
 
-def differences(item: dict, row: dict, shown: set[str], confirmed: frozenset = frozenset()) -> list[dict]:
+def differences(item: dict, row: dict, shown: set[str], confirmed: frozenset = frozenset(),
+                scope: dict | None = None) -> list[dict]:
     """图上这个商品和表格这一行的差异，每项 {"kind": 价格/文案/没读到, "label", "table", "image"}。
     confirmed：复核后确认图上写的就是表格文案的那些（第一遍识别认错了字）。"""
-    wrong, unread = field_diffs(item, row, shown)
+    wrong, unread = field_diffs(item, row, shown, scope)
     out = [{"kind": "价格", "label": FIELD_LABELS[f], "table": row["values"][f], "image": str(item.get(f))} for f in wrong]
     out += [{"kind": "文案", "label": "文案", "table": text, "image": (piece or item.get("name") or "").replace("\n", " ")}
-            for text, piece, _sim in wording_diffs(item, row) if text not in confirmed]
+            for text, piece, _sim in wording_diffs(item, row, scope) if text not in confirmed]
     out += [{"kind": "没读到", "label": FIELD_LABELS[f], "table": row["values"][f], "image": ""} for f in unread]
     return out
 
 
-def judge(item: dict, row: dict, shown: set[str], confirmed: frozenset = frozenset()) -> tuple[str, list[str]]:
-    diffs = differences(item, row, shown, confirmed)
+def judge(item: dict, row: dict, shown: set[str], confirmed: frozenset = frozenset(),
+          scope: dict | None = None) -> tuple[str, list[str]]:
+    diffs = differences(item, row, shown, confirmed, scope)
     kinds = {d["kind"] for d in diffs}
     if "价格" in kinds:
         status, used = "不一致", [d for d in diffs if d["kind"] != "没读到"]
@@ -697,10 +1166,81 @@ def pair_by_position(items: list[dict], group: dict, start: int, reason: str) ->
     return sorted(got, key=lambda p: p[0]["_pos"]), priced[len(group["priced"][start - 1:]):]
 
 
+PRUNE_FOLDERS_PROMPT = """你在帮电商运营做局部价格核对，现在只需要核对表格中「本次要核对的工作表/分组」，希望在读图之前先排除掉明显属于「本次不核对的工作表/分组」的子文件夹，节省识别时间。
+
+规则：
+- 只排除那些从文件夹名字就能**明确判断**属于「本次不核对的工作表/分组」、且不属于「本次要核对的工作表/分组」的文件夹。
+- 文件夹名是通用的（如“首页”“修改”“最新”“待确认”“散图”“海报”“KV”）、看不出属于哪个工作表/模块、或者和本次要核对的内容可能相关的，**一律不要排除**（宁可多留，绝不漏检）。
+
+本次要核对的工作表/分组：
+{targets}
+
+本次不核对的工作表/分组：
+{skipped}
+
+根目录（{base}）下的子文件夹列表：
+{folders}
+
+只输出 JSON：{{"skip": [明确可以排除的文件夹编号...]}}；如果没有明确可排除的，输出 {{"skip": []}}。"""
+
+
+def target_and_skipped_groups(all_sheets: list[Sheet], wanted: set[str]) -> tuple[list[str], list[str]]:
+    """按标记颜色把所有工作表里的分组拆成「含目标标记的分组」和「不含目标标记的分组」。"""
+    targets, skipped = [], []
+    for sheet in all_sheets:
+        has_cell = _sheet_has_explicit_marks(sheet, wanted)
+        sheet_hit: set[str] = set()
+        sheet_miss: set[str] = set()
+        for row in sheet.rows:
+            gname = group_name(row)
+            scope = row_check_scope(row, wanted, sheet_tab_color=sheet.tab_color, sheet_has_cell_marks=has_cell)
+            if scope is not None:
+                sheet_hit.add(gname)
+            else:
+                sheet_miss.add(gname)
+        for g in dict.fromkeys(group_name(r) for r in sheet.rows):
+            if g in sheet_hit:
+                targets.append(g)
+            elif g in sheet_miss:
+                skipped.append(g)
+    return targets, skipped
+
+
+async def prune_folders(base: str, folder_names: list[str], target_groups: list[str],
+                        skipped_groups: list[str]) -> set[str]:
+    """第二层剪枝：根据工作表/分组命中情况，用轻量文本模型排除明确无关的子文件夹，返回应跳过的文件夹名集合。"""
+    if len(folder_names) < 2 or not target_groups or not skipped_groups:
+        return set()
+    prompt = PRUNE_FOLDERS_PROMPT.format(
+        base=base or "当前文件夹",
+        targets="\n".join(f"- {g}" for g in target_groups[:80]),
+        skipped="\n".join(f"- {g}" for g in skipped_groups[:80]),
+        folders="\n".join(f"[{i + 1}] {name}" for i, name in enumerate(folder_names[:120])),
+    )
+    try:
+        resp = await routed_chat_completion("check_llm", {"messages": [{"role": "user", "content": prompt}],
+                                                          "temperature": 0}, timeout=60)
+        content = resp.json()["choices"][0]["message"]["content"] or ""
+        parsed = json.loads(re.search(r"\{.*\}", content, re.S).group(0))
+        skip_ids = parsed.get("skip") if isinstance(parsed, dict) else []
+        if not isinstance(skip_ids, list):
+            return set()
+        out = set()
+        for raw in skip_ids:
+            idx = _answer_int(raw)
+            if idx is not None and 1 <= idx <= len(folder_names):
+                out.add(folder_names[idx - 1])
+        # 安全护栏：不能把所有文件夹全排掉
+        return out if len(out) < len(folder_names) else set()
+    except Exception:
+        return set()
+
+
 async def run_check(images: list[tuple[str, object]], sheets: list[Sheet], notify=None, base: str = "",
-                    dates: dict[str, str] | None = None) -> dict:
+                    dates: dict[str, str] | None = None, wanted_colors: set[str] | None = None) -> dict:
     """images：[(相对路径, 读取函数)]，读取函数返回图片内容。notify(文字)：进度提示。dates：{相对路径: 修改时间}。
-    base：用户给的文件夹路径。用户直接指到模块文件夹（例如 …/11-新品上市）时，模块名只在这里，对应时要带上。"""
+    base：用户给的文件夹路径。用户直接指到模块文件夹（例如 …/11-新品上市）时，模块名只在这里，对应时要带上。
+    wanted_colors：只核对标了这些颜色的单元格/行（仍用完整分组做顺位对齐，避免位置错位）。"""
     async def say(text: str):
         if notify:
             await notify(text)
@@ -763,7 +1303,10 @@ async def run_check(images: list[tuple[str, object]], sheets: list[Sheet], notif
             for key, entries in batches.items()]):
         decisions.update(answer)
 
-    pairs, unmatched, covered, assigned = [], [], set(), []
+    sheet_meta = ({s.name: (s.tab_color, _sheet_has_explicit_marks(s, wanted_colors)) for s in sheets}
+                  if wanted_colors else {})
+    scoped_pairs: list[tuple[dict, dict, dict | None]] = []
+    unmatched, covered, assigned = [], set(), []
     for rel, result in read.items():
         decision = decisions.get(rel) or {"group": None, "start": 1, "reason": "判断对应分组失败：模型没有给出对应",
                                           "error": True}
@@ -780,8 +1323,15 @@ async def run_check(images: list[tuple[str, object]], sheets: list[Sheet], notif
         got, extra = pair_by_position(result, group, decision["start"], decision["reason"])
         unmatched.extend(extra)
         for item, row in got:
+            if wanted_colors:
+                tab_color, has_cell = sheet_meta.get(row["sheet"], (None, False))
+                scope = row_check_scope(row, wanted_colors, sheet_tab_color=tab_color, sheet_has_cell_marks=has_cell)
+                if scope is None:
+                    continue
+            else:
+                scope = None
             covered.add((row["sheet"], row["index"]))
-            pairs.append((item, row))
+            scoped_pairs.append((item, row, scope))
 
     # 文案对不上的再确认一遍，按图片分组：
     # - 重新读一遍图，读出来的文字里有表格文案 → 第一遍漏读或读错了；
@@ -789,8 +1339,8 @@ async def run_check(images: list[tuple[str, object]], sheets: list[Sheet], notif
     loaders = dict(images)
     doubts: dict[str, list[tuple[int, str, str, bool]]] = {}
     confirmed: dict[int, set[str]] = {}
-    for idx, (item, row) in enumerate(pairs):
-        for text, piece, sim in wording_diffs(item, row):
+    for idx, (item, row, scope) in enumerate(scoped_pairs):
+        for text, piece, sim in wording_diffs(item, row, scope):
             near = bool(piece) and sim >= VERIFY_SIMILARITY
             if near and row.get("from_image"):  # 表格来自截图：分不清是截图读错还是图上写错，不报
                 confirmed.setdefault(idx, set()).add(text)
@@ -821,8 +1371,8 @@ async def run_check(images: list[tuple[str, object]], sheets: list[Sheet], notif
 
     # 数字不一致的再读一遍图：两遍读数不同、且第二遍和表格一致的，是第一遍读错了，不算不一致
     suspects: dict[str, list[tuple[dict, dict, list[str]]]] = {}
-    for item, row in pairs:
-        wrong, _unread = field_diffs(item, row, item["_shown"])
+    for item, row, scope in scoped_pairs:
+        wrong, _unread = field_diffs(item, row, item["_shown"], scope)
         if wrong:
             suspects.setdefault(item["_image"], []).append((item, row, wrong))
 
@@ -847,15 +1397,24 @@ async def run_check(images: list[tuple[str, object]], sheets: list[Sheet], notif
                     item[f] = second.get(f)
 
     records = []
-    for idx, (item, row) in enumerate(pairs):
-        status, problems = judge(item, row, item["_shown"], frozenset(confirmed.get(idx, ())))
+    for idx, (item, row, scope) in enumerate(scoped_pairs):
+        status, problems = judge(item, row, item["_shown"], frozenset(confirmed.get(idx, ())), scope)
         records.append({"status": status, "problems": problems, "item": item, "row": row,
-                        "diffs": differences(item, row, item["_shown"], frozenset(confirmed.get(idx, ())))})
+                        "diffs": differences(item, row, item["_shown"], frozenset(confirmed.get(idx, ())), scope)})
     # 以表格为准：只报表格里的内容在图上对不上的。
     # "表格有、图上没找到"只看这次核对到的分组：只核对一个模块文件夹时，不把整份表其他模块都列进来
     touched = {a["group"] for a in assigned if a["group"]}
-    uncovered = [row for sheet in sheets for row in sheet.rows if row["values"]
-                 and (row["sheet"], tuple(row["group"])) in touched and (row["sheet"], row["index"]) not in covered]
+    uncovered = []
+    for sheet in sheets:
+        tab_color, has_cell = sheet_meta.get(sheet.name, (None, False))
+        for row in sheet.rows:
+            if (row["sheet"], tuple(row["group"])) not in touched or (row["sheet"], row["index"]) in covered:
+                continue
+            if wanted_colors:
+                if row_check_scope(row, wanted_colors, sheet_tab_color=tab_color, sheet_has_cell_marks=has_cell) is not None:
+                    uncovered.append(row)
+            elif row["values"]:
+                uncovered.append(row)
     unassigned = [f"{a['image']}：{a['reason']}" for a in assigned if a["status"] == "unassigned"]
     return {"records": records, "unmatched": unmatched, "uncovered": uncovered, "failed": failed, "assigned": assigned,
             "unassigned": unassigned,
@@ -868,18 +1427,25 @@ def group_name(row: dict) -> str:
     return " / ".join([row["sheet"], *row["group"]])
 
 
-def coverage(sheets: list[Sheet], result: dict, whole_sheets: bool = False) -> list[dict]:
+def coverage(sheets: list[Sheet], result: dict, whole_sheets: bool = False,
+             wanted_colors: set[str] | None = None) -> list[dict]:
     """以表格为准，按分组交代这次的核对情况：核对无误、有问题、部分商品没核对到、没有核对（附原因）。
     范围按输入来定：有图（包括识别失败、没识别出商品的）对应到的分组；
-    whole_sheets=True（用户点名了工作表）时，这些工作表的每一组都算在范围里。
+    whole_sheets=True（用户点名了工作表或按标记颜色筛选）时，这些工作表里命中范围的每一组都算在范围里。
     只核对一个子文件夹时，不把同一工作表的其它分组都列成"没有核对"（它们见 groups_without_images）。"""
     records, assigned = result["records"], result.get("assigned", [])
     touched = _touched_groups(result)
     groups: dict[tuple, list[dict]] = {}
     for sheet in sheets:
+        has_cell = _sheet_has_explicit_marks(sheet, wanted_colors) if wanted_colors else False
         for row in sheet.rows:
             key = (row["sheet"], tuple(row["group"]))
-            if row["values"] and (key in touched or whole_sheets):
+            if wanted_colors:
+                in_scope = row_check_scope(row, wanted_colors, sheet_tab_color=sheet.tab_color,
+                                           sheet_has_cell_marks=has_cell) is not None
+            else:
+                in_scope = bool(row["values"])
+            if in_scope and (key in touched or whole_sheets):
                 groups.setdefault(key, []).append(row)
     names = {key: group_name(rows[0]) for key, rows in groups.items()}
     for r in records:  # 只有 KV 位（不带价格）的组：核对到了文案，也要在分组结论里交代
@@ -899,7 +1465,8 @@ def coverage(sheets: list[Sheet], result: dict, whole_sheets: bool = False) -> l
         unread = sorted((a for a in assigned if a["group"] == key and a["status"] in why_not),
                         key=lambda a: a["status"] != "failed")
         reason = "；".join(f"图片 {a['image']} {why_not[a['status']]}" for a in unread[:3]) + ("等" if len(unread) > 3 else "")
-        entry = {"分组": names[key], "表格里有价格的商品数": len(rows),
+        count_label = "表格里标记核对的商品数" if wanted_colors else "表格里有价格的商品数"
+        entry = {"分组": names[key], count_label: len(rows),
                  "核对到的商品数": len(rows) - len(missing), "有问题的商品数": len(bad_priced),
                  "图片": list(dict.fromkeys(r["item"]["_image"] for r in recs))[:6]}
         if len(bad) > len(bad_priced):
@@ -926,13 +1493,24 @@ def _touched_groups(result: dict) -> set[tuple]:
             | {a["group"] for a in result.get("assigned", []) if a["group"]})
 
 
-def groups_without_images(sheets: list[Sheet], result: dict) -> list[str]:
+def groups_without_images(sheets: list[Sheet], result: dict, wanted_colors: set[str] | None = None) -> list[str]:
     """这次核对到的工作表里，文件夹中没有任何图对应到的带价格分组。不算进结论（用户可能只给了一个子文件夹），
     单独告诉用户：核对整个活动时，它们可能是漏做了图，或图放在别的文件夹。"""
     touched = _touched_groups(result)
     sheets_touched = {key[0] for key in touched}
-    names = [group_name(row) for sheet in sheets if sheet.name in sheets_touched for row in sheet.rows
-             if row["values"] and (row["sheet"], tuple(row["group"])) not in touched]
+    names = []
+    for sheet in sheets:
+        if sheet.name not in sheets_touched:
+            continue
+        has_cell = _sheet_has_explicit_marks(sheet, wanted_colors) if wanted_colors else False
+        for row in sheet.rows:
+            if (row["sheet"], tuple(row["group"])) in touched:
+                continue
+            if wanted_colors:
+                if row_check_scope(row, wanted_colors, sheet_tab_color=sheet.tab_color, sheet_has_cell_marks=has_cell) is not None:
+                    names.append(group_name(row))
+            elif row["values"]:
+                names.append(group_name(row))
     return list(dict.fromkeys(names))
 
 

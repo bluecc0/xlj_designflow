@@ -158,7 +158,12 @@ async def use_shared_images(ctx: ToolContext, args: dict) -> dict:
 
 async def read_table(ctx: ToolContext, args: dict) -> dict:
     sheets, name, _from_image = await _load_sheets(ctx, args.get("source"))
-    return {"file": name, "sheets": price_check.overview(sheets), "表格自身算不通的行": price_check.table_warnings(sheets)}
+    out = {"file": name, "sheets": price_check.overview(sheets), "表格自身算不通的行": price_check.table_warnings(sheets)}
+    marks = price_check.summarize_marks(sheets)
+    if marks["colors"]:
+        out["标记颜色"] = {info["label"]: {"工作表": info["sheets"], "行数": info["rows"], "标签页标色工作表": info["tab_sheets"]}
+                        for info in marks["by_color"].values()}
+    return out
 
 
 async def check_prices(ctx: ToolContext, args: dict) -> dict:
@@ -216,12 +221,59 @@ async def _run_price_check(ctx: ToolContext, args: dict, folder: str, image_ids:
         table_id = table_id or guessed
     sheets, name, from_image = await _load_sheets(ctx, table_id, folder, screenshots)
     sheets = price_check.pick_sheets(sheets, [str(s) for s in (args.get("sheets") or [])])
+
+    raw_colors = args.get("colors")
+    scope_arg = str(args.get("scope") or "").strip().lower()
+    wanted_colors = price_check.normalize_colors(raw_colors) if raw_colors else set()
+    if not wanted_colors and scope_arg == "marked":
+        wanted_colors = {"any"}
+    if wanted_colors and Path(name).suffix.lower() == ".csv":
+        return {"error": "CSV 表格不包含颜色标记信息，请上传 Excel 文件（.xlsx）或表格截图，或改为全量核对"}
+    if not wanted_colors and scope_arg != "all":
+        clarification = price_check.build_mark_clarification(sheets)
+        if clarification:
+            marks = price_check.summarize_marks(sheets)
+            return {
+                "needs_confirmation": True,
+                "clarification": clarification,
+                "检测到的标记": {info["label"]: {"工作表": info["sheets"], "行数": info["rows"]}
+                             for info in marks["by_color"].values()},
+            }
+
+    all_sheets = sheets
+    skipped_sheet_names: list[str] = []
+    if wanted_colors:
+        active_sheets, inactive_sheets = price_check.split_sheets_by_colors(sheets, wanted_colors)
+        if not active_sheets:
+            marks = price_check.summarize_marks(sheets)
+            found_desc = "、".join(info["label"] for info in marks["by_color"].values()) if marks["colors"] else "无任何颜色标记"
+            want_desc = "标记" if "any" in wanted_colors else price_check.format_color_names(wanted_colors)
+            return {"error": f"表格里没有找到{want_desc}区域（当前检测到：{found_desc}）"}
+        sheets = active_sheets
+        skipped_sheet_names = [s.name for s in inactive_sheets]
+
     await notify("正在查找文件夹里的图片")
     shown, truncated = "对话里上传的图片", False
     images: list[tuple[str, object]] = []
+    dates: dict[str, str] | None = None
+    pruned_folders: set[str] = set()
+    pruned_image_count = 0
     if folder:
         shown, files, truncated = await asyncio.to_thread(
             shared_folders.find_files, ctx.user, folder, shared_folders.IMAGE_SUFFIXES, MAX_PRICE_IMAGES)
+        if wanted_colors and files:
+            top_folders = list(dict.fromkeys(rel.split("/", 1)[0] for rel, _p in files if "/" in rel))
+            if len(top_folders) >= 2:
+                target_groups, skipped_groups = price_check.target_and_skipped_groups(all_sheets, wanted_colors)
+                if skipped_groups:
+                    await notify(f"已按标记颜色筛选出 {len(sheets)} 个工作表，正在排除无关文件夹")
+                    pruned_folders = await price_check.prune_folders(shown, top_folders, target_groups, skipped_groups)
+                    if pruned_folders:
+                        kept_files = [(rel, p) for rel, p in files
+                                      if not ("/" in rel and rel.split("/", 1)[0] in pruned_folders)]
+                        if kept_files:
+                            pruned_image_count = len(files) - len(kept_files)
+                            files = kept_files
         images = [(rel, path.read_bytes) for rel, path in files]
         dates = await asyncio.to_thread(_modified_dates, files)
     for number, image_id in enumerate(i for i in image_ids if i != table_id):  # 表格截图本身不算要核对的图
@@ -233,10 +285,12 @@ async def _run_price_check(ctx: ToolContext, args: dict, folder: str, image_ids:
         return {"error": f"{shown} 里没有找到图片"}
 
     result = await price_check.run_check(images, sheets, notify, base=shown if folder else "",
-                                         dates=dates if folder else None)
+                                         dates=dates if folder else None,
+                                         wanted_colors=wanted_colors or None)
     records = result["records"]
     problem = [r for r in records if r["status"] != "一致"]
-    groups = price_check.coverage(sheets, result, whole_sheets=bool(args.get("sheets")))
+    groups = price_check.coverage(sheets, result, whole_sheets=bool(args.get("sheets")) or bool(wanted_colors),
+                                  wanted_colors=wanted_colors or None)
     cards, card_note = await _make_cards(ctx, records, result["uncovered"], dict(images), shown, notify)
 
     # 按"哪张图有什么问题"归类，同一张图的问题放在一起，并带上它的核对卡片
@@ -253,6 +307,14 @@ async def _run_price_check(ctx: ToolContext, args: dict, folder: str, image_ids:
     } for rel, items in by_image.items()]
 
     notes = [card_note] if card_note else []
+    if wanted_colors:
+        color_desc = "所有标记色" if "any" in wanted_colors else f"{price_check.format_color_names(wanted_colors)}标记"
+        skip_parts = []
+        if skipped_sheet_names:
+            skip_parts.append(f"跳过了 {len(skipped_sheet_names)} 个无标记工作表（{'、'.join(skipped_sheet_names[:5])}{'等' if len(skipped_sheet_names) > 5 else ''}）")
+        if pruned_folders:
+            skip_parts.append(f"排除了 {len(pruned_folders)} 个无关子文件夹（共跳过 {pruned_image_count} 张图）")
+        notes.append(f"本次仅核对表格中的{color_desc}区域（单格标色只核对标色字段）" + (f"；{'，'.join(skip_parts)}" if skip_parts else ""))
     if truncated:
         notes.append(f"图片超过 {MAX_PRICE_IMAGES} 张，只核对了前 {MAX_PRICE_IMAGES} 张，其余请缩小到子文件夹再核对")
     if from_image:
@@ -267,10 +329,14 @@ async def _run_price_check(ctx: ToolContext, args: dict, folder: str, image_ids:
         table_groups = list(dict.fromkeys(price_check.group_name(r) for s in sheets for r in s.rows if r["values"]))
         notes.append("文件夹里没有一张图能对应到表格里的分组，可能表格和文件夹不是同一个活动或模块（发错了表格或路径）。"
                      "表格里的分组有：" + "、".join(table_groups[:10]) + ("等" if len(table_groups) > 10 else ""))
-    without = [] if args.get("sheets") else price_check.groups_without_images(sheets, result)
+    without = [] if (args.get("sheets") or wanted_colors) else price_check.groups_without_images(sheets, result)
+    scope_desc = ("全部" if not wanted_colors
+                  else ("仅标记区域（任意颜色）" if "any" in wanted_colors
+                        else f"仅{price_check.format_color_names(wanted_colors)}标记区域"))
     return {
         "概况": {
             "文件夹": shown, "表格": name, "核对的工作表": [s.name for s in sheets],
+            "核对范围": scope_desc,
             "文件夹里的图片数": result["image_count"],
             "其中没有商品的图片数（标题、背景、按钮等，不用核对）": len(result["no_product_images"]) + result["skipped_small"],
             "识别失败的图片数": len(result["failed"]),
@@ -384,6 +450,11 @@ def build_shared_tools() -> list[Tool]:
                                "description": "用户直接上传到对话里要核对的图片 ID（没有共享文件夹时用；可以和 folder 同时给）"},
                  "sheets": {"type": "array", "items": {"type": "string"},
                             "description": "只核对表格里的这几个工作表（用户点名了某个 sheet 时填，名字不用写全）；不填就核对整个表格"},
+                 "colors": {"type": "array", "items": {"type": "string"},
+                            "description": "只核对表格中标记了这些颜色的区域（底色、字体色、工作表标签色都算），例如 [\"yellow\"]、[\"yellow\", \"red\"] 或 [\"any\"]（所有标记色）。"
+                                           "用户明确说了只看某颜色或只看标记区域时填；用户没提颜色时不要猜，留空即可（表格有标记色时工具会自动向用户确认）"},
+                 "scope": {"type": "string", "enum": ["all", "marked"],
+                           "description": "核对范围：用户明确要求全量核对整份表格时填 \"all\"，只核对所有标记颜色区域时填 \"marked\"；用户没说明时留空"},
                  "table": {"type": "string",
                            "description": "表格：上传的 Excel/CSV 的 ID、用户上传的表格截图的图片 ID，或共享文件夹里的表格路径；"
                                           "不填时用对话里上传的 Excel/CSV，没有就用文件夹里的表格"}},
