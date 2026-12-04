@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import copy
 import io
 import json
 import logging
@@ -370,6 +371,15 @@ def _capability_confirmation(reason: str, option: str) -> dict:
         'options': [option, '暂停，保留原要求']}}
 
 
+def _amend_repair_contract(parent: dict, entries: list[dict], turn_id: str) -> dict:
+    contract = copy.deepcopy(parent)
+    requirements = contract.setdefault('user_requirements', [])
+    for entry in entries:
+        if entry.get('turn_id') == turn_id and entry not in requirements:
+            requirements.append(copy.deepcopy(entry))
+    return contract
+
+
 async def _generate_image(ctx: ToolContext, args: dict, release) -> dict:
     items = args.get("images") or []
     if not isinstance(items, list) or not items:
@@ -650,8 +660,10 @@ async def _generate_image(ctx: ToolContext, args: dict, release) -> dict:
             "user_requirements": scoped_requirements(conversation_requirements(events, ctx.turn_id), codes),
         }
         if parent_id and parent.get("submission_contract"):
-            # A repair's new wording is not a new user requirement.
-            item["_submission_contract"] = parent["submission_contract"]
+            # Preserve accepted constraints, adding only new user-authored amendments.
+            # Never promote the Agent's repair prompt to a user requirement.
+            item['_submission_contract'] = _amend_repair_contract(parent['submission_contract'],
+                item['_submission_contract']['user_requirements'], ctx.turn_id)
     repair_error = repair_policy.check(ctx, items, outputs)
     if repair_error:
         return repair_error
@@ -785,10 +797,24 @@ async def analyze_image(ctx: ToolContext, args: dict) -> dict:
     # Generated-image inspection uses the actual source references by default.
     reference_ids = list(dict.fromkeys([*reference_ids, *expected]))
     contract = meta.get("submission_contract") or (ctx.state.get("outputs", {}).get(args.get("image_id")) or {}).get("submission_contract") or {}
+    if contract and meta.get('repair_of') and artifact.get('source_tool_call_id'):
+        # Older repair artifacts may lack amendments. Recover only user input
+        # before that exact submission; later chat must not rewrite an old image.
+        source_events = store.list_events(artifact['session_id'])
+        for index, event in enumerate(source_events):
+            payload = event.get('payload') or {}
+            if (event.get('type') == 'tool.started' and payload.get('tool') == 'generate_image'
+                    and payload.get('call_id') == artifact['source_tool_call_id']):
+                source_turn = event['turn_id']
+                codes = set(re.findall(r'(?<!\d)\d{4}(?!\d)', str(contract.get('label') or '')))
+                entries = scoped_requirements(conversation_requirements(source_events[:index], source_turn), codes)
+                contract = _amend_repair_contract(contract, entries, source_turn)
+                break
     if expected or contract:
         question += "\n这是生成结果验收，不是图片描述。按用户要求分别检查人物、商品、场景、动作、表情、机位和构图，每项回答符合/不符合/无法判断及可见证据。场景必须对照指定场景图，带入动作图独有的背景、海报、招牌才是不符合；指定场景原有门窗、涂鸦、木牌、装饰均属于场景，不得凭空要求删除。只去除场景原人物，不等于删除场景标识。"
         if contract:
             question += "\n该输出实际提交合同：" + json.dumps(contract, ensure_ascii=False)
+            question += "\n用户要求按时间排序：明确的新修改覆盖冲突的旧要求，其余旧约束继续保留。不得用旧版要求否定用户已指定的返修。"
         else:
             history = conversation_requirements(store.list_events(ctx.session_id), ctx.turn_id)
             question += "\n用户要求（按时间，仅适用于明确指向本图的部分）：" + json.dumps(
