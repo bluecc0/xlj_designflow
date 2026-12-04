@@ -53,6 +53,7 @@ interface Props {
   onOpenCompareModal?: (imageA: CanvasImage, imageB: CanvasImage) => void
   onOpenOutfitChange?: (image: CanvasImage) => void
   onOpenViewAngle?: (image: CanvasImage) => void
+  onPublishInspiration?: (images: CanvasImage[]) => void
 }
 
 const isMac = typeof navigator !== 'undefined' && navigator.platform.toUpperCase().indexOf('MAC') >= 0
@@ -67,6 +68,7 @@ export const ContextMenu = memo(function ContextMenu({
   onOpenCompareModal,
   onOpenOutfitChange,
   onOpenViewAngle,
+  onPublishInspiration,
 }: Props) {
   const menuRef = useRef<HTMLDivElement>(null)
   const [activeSubmenu, setActiveSubmenu] = useState<string | null>(null)
@@ -116,7 +118,7 @@ export const ContextMenu = memo(function ContextMenu({
   // 边界防溢出计算
   const menuWidth = 196
   // 单图菜单含快捷编辑 / AI 换装 / 属性，比通用菜单更高
-  const menuHeight = selectedType === 'image' && selectedIds.length === 1 ? 332 : 220
+  const menuHeight = selectedType === 'image' && selectedIds.length === 1 ? 368 : 256
   const winW = window.innerWidth
   const winH = window.innerHeight
 
@@ -649,6 +651,30 @@ export const ContextMenu = memo(function ContextMenu({
                 <Info size={14} color="#687083" strokeWidth={1.8} style={{ pointerEvents: 'none' }} />
                 <span style={{ flex: 1, color: '#1e232d' }}>属性</span>
                 <span style={shortcutStyle}>{isMac ? '⌥I' : 'Alt+I'}</span>
+              </div>
+            </>
+          )}
+
+          {/* 单选或多选图片：发布到灵感 */}
+          {selectedType === 'image' && selectedImages.length > 0 && onPublishInspiration && (
+            <>
+              <div style={dividerStyle} />
+              <div
+                data-action="publish-inspiration"
+                onClick={() => {
+                  onPublishInspiration(selectedImages)
+                  onClose()
+                }}
+                style={menuItemStyle}
+                onMouseEnter={(e) => (e.currentTarget.style.backgroundColor = '#f1f4f8')}
+                onMouseLeave={(e) => (e.currentTarget.style.backgroundColor = 'transparent')}
+              >
+                <Sparkles size={14} color="#687083" strokeWidth={1.8} style={{ pointerEvents: 'none' }} />
+                <span style={{ flex: 1, color: '#1e232d' }}>
+                  {selectedImages.length > 1
+                    ? `批量发布到灵感 (${selectedImages.length})`
+                    : '发布到灵感'}
+                </span>
               </div>
             </>
           )}

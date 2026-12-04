@@ -1,6 +1,6 @@
 import { notifyError } from '../utils/feedback'
 import React, { useState } from 'react'
-import { Rotate3d } from 'lucide-react'
+import { Rotate3d, Sparkles } from 'lucide-react'
 import { gridResultPlacement, useCanvasStore } from '../store/canvasStore'
 import { useTeamStore } from '../store/teamStore'
 import { NOT_PLACED_MESSAGE, sameCanvasSource } from '../utils/canvasTask'
@@ -28,6 +28,7 @@ interface Props {
   onCancelOutpainting?: () => void
   onOpenCompareModal?: (imageA: CanvasImage, imageB: CanvasImage) => void
   onOpenViewAngle?: (image: CanvasImage) => void
+  onPublishInspiration?: (images: CanvasImage[]) => void
 }
 
 /**
@@ -134,6 +135,7 @@ export function ContextualToolbar({
   onCancelOutpainting,
   onOpenCompareModal,
   onOpenViewAngle,
+  onPublishInspiration,
 }: Props) {
   const selectedIds = useCanvasStore((s) => s.selectedIds)
   const selectedType = useCanvasStore((s) => s.selectedType)
@@ -194,7 +196,7 @@ export function ContextualToolbar({
   const screenCenterX = ((minX + maxX) / 2) * zoom + panX
   const screenTopY = minY * zoom + panY - 52
 
-  const halfWidth = selectedImages.length === 1 ? 200 : 280
+  const halfWidth = selectedImages.length === 1 ? 230 : 260
   const clampedX = Math.max(halfWidth + 16, Math.min(window.innerWidth - (halfWidth + 16), screenCenterX))
   const clampedY = Math.max(62, screenTopY)
 
@@ -600,9 +602,26 @@ export function ContextualToolbar({
                 </button>
               </>
             )}
+
+            {onPublishInspiration && (
+              <>
+                <span className="designflow-toolbar-divider" />
+
+                {/* 8. 发布到灵感 */}
+                <button
+                  onClick={() => onPublishInspiration([firstImage])}
+                  className="designflow-toolbar-button"
+                  title="发布到灵感"
+                  disabled={isOutpainting}
+                >
+                  <Sparkles size={16} strokeWidth={1.6} />
+                  <span className="designflow-toolbar-label">发布灵感</span>
+                </button>
+              </>
+            )}
           </>
         ) : (
-          /* 多图选中：批量打包下载与对齐操作组 */
+          /* 多图选中：批量打包下载、发布灵感与对齐操作组 */
           <>
             {/* 选中恰好 2 张图片时显示前后对比按钮 */}
             {selectedImages.length === 2 && onOpenCompareModal && (
@@ -614,6 +633,22 @@ export function ContextualToolbar({
                 >
                   <DesignflowToolbarIcon name="compare" />
                   <span className="designflow-toolbar-label">前后对比</span>
+                </button>
+                <span className="designflow-toolbar-divider" />
+              </>
+            )}
+
+            {onPublishInspiration && (
+              <>
+                <button
+                  onClick={() => onPublishInspiration(selectedImages)}
+                  className="designflow-toolbar-button"
+                  title={`批量发布选中图片到灵感 (${selectedImages.length})`}
+                >
+                  <Sparkles size={16} strokeWidth={1.6} />
+                  <span className="designflow-toolbar-label">
+                    {`发布灵感 (${selectedImages.length})`}
+                  </span>
                 </button>
                 <span className="designflow-toolbar-divider" />
               </>
@@ -636,7 +671,7 @@ export function ContextualToolbar({
               )}
               <span
                 className="designflow-toolbar-label"
-                style={{ maxWidth: 130, opacity: 1, marginInlineStart: 6 }}
+                style={isZipping ? { maxWidth: 130, opacity: 1, marginInlineStart: 6 } : undefined}
               >
                 {isZipping
                   ? `打包中 ${zipProgress ? `${zipProgress.current}/${zipProgress.total}` : ''}`

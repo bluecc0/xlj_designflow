@@ -272,10 +272,11 @@ def generate_inspiration_thumb(image_url: str, user_id: str, job_id: str, max_wi
     """从 image_url 加载原图，生成 ≤max_width 宽度的 webp 缩略图，返回 (URL 路径, 缩略图宽, 缩略图高)。
     失败时回退返回 (原 URL, 0, 0)。"""
     from PIL import Image
+    from urllib.parse import unquote
     # 从 image_url (/ai-images/xxx) 推断磁盘路径
     if not image_url.startswith("/ai-images/"):
         return image_url, 0, 0
-    rel = image_url[len("/ai-images/"):]
+    rel = unquote(image_url[len("/ai-images/"):])
     src_path = _OUTPUT_DIR / rel
     if not src_path.exists():
         return image_url, 0, 0

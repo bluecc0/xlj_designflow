@@ -27,6 +27,7 @@ import { ContextMenu, type ContextMenuState } from './components/ContextMenu'
 import { ImportProductModal } from './components/ImportProductModal'
 import { ImagePropertiesModal } from './components/ImagePropertiesModal'
 import { ImageCompareModal } from './components/ImageCompareModal'
+import { PublishInspirationModal } from './components/PublishInspirationModal'
 import { QuickEditPopover } from './components/QuickEditPopover'
 import { OutfitChangeModal } from './components/OutfitChangeModal'
 import { OutfitTaskTray, type OutfitTask } from './components/OutfitTaskTray'
@@ -246,6 +247,7 @@ export function App() {
   }>({ visible: false, targetPos: null })
   const [propertiesModalImage, setPropertiesModalImage] = useState<any>(null)
   const [compareImages, setCompareImages] = useState<[CanvasImage, CanvasImage] | null>(null)
+  const [publishInspirationImages, setPublishInspirationImages] = useState<CanvasImage[] | null>(null)
   const [quickEditImage, setQuickEditImage] = useState<CanvasImage | null>(null)
   const [quickEditMarkers, setQuickEditMarkers] = useState<QuickEditMarker[]>([])
   const [quickEditToast, setQuickEditToast] = useState<string | null>(null)
@@ -2159,6 +2161,9 @@ export function App() {
             setQuickEditImage(null)
             setViewAngleImage(img)
           }}
+          onPublishInspiration={(imgs) => {
+            if (imgs.length > 0) setPublishInspirationImages(imgs)
+          }}
         />
       </div>
 
@@ -2187,6 +2192,9 @@ export function App() {
           setQuickEditImage(null)
           setViewAngleImage(img)
         }}
+        onPublishInspiration={(imgs) => {
+          if (imgs.length > 0) setPublishInspirationImages(imgs)
+        }}
       />
 
       {/* 导入产品图输入弹窗 */}
@@ -2210,6 +2218,14 @@ export function App() {
           imageA={compareImages[0]}
           imageB={compareImages[1]}
           onClose={() => setCompareImages(null)}
+        />
+      )}
+
+      {/* 画布单选/多选发布到灵感弹窗 */}
+      {publishInspirationImages && publishInspirationImages.length > 0 && (
+        <PublishInspirationModal
+          images={publishInspirationImages}
+          onClose={() => setPublishInspirationImages(null)}
         />
       )}
 

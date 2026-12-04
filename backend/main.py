@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import functools
+import hashlib
 import html
 import io
 import json
@@ -6097,10 +6098,42 @@ def _extract_sse_chat_content(text: str) -> str:
     return "".join(parts).strip()
 
 
+def _prepare_canvas_inspiration_asset(image_url: str, user: dict) -> tuple[str, str, str]:
+    """把画布上的合法站内图片规范化到 /ai-images/ 路径，返回 (canonical_url, synthetic_job_id, size_str)。"""
+    src_path = _resolve_public_asset_path(image_url, user=user)
+    ai_root = (settings.output_path / "ai-images").resolve()
+    safe_user_id = _safe_asset_owner_id(str(user.get("id") or ""))
+    if ai_root in src_path.parents:
+        rel = src_path.relative_to(ai_root).as_posix()
+        canonical_url = "/ai-images/" + quote(rel, safe="/")
+    else:
+        ext = src_path.suffix.lower()
+        if ext not in {".png", ".jpg", ".jpeg", ".webp", ".gif"}:
+            ext = ".png"
+        file_digest = hashlib.sha256(str(src_path).encode("utf-8")).hexdigest()[:24]
+        dest_dir = ai_root / safe_user_id / "inspiration"
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        dest_path = dest_dir / f"{file_digest}{ext}"
+        if not dest_path.exists():
+            shutil.copy2(src_path, dest_path)
+        canonical_url = f"/ai-images/{quote(safe_user_id)}/inspiration/{file_digest}{ext}"
+
+    synthetic_job_id = "canvas_" + hashlib.sha256(canonical_url.encode("utf-8")).hexdigest()[:24]
+    size_str = ""
+    try:
+        from PIL import Image
+        with Image.open(src_path) as im:
+            if im.width and im.height:
+                size_str = f"{im.width}x{im.height}"
+    except Exception:
+        size_str = ""
+    return canonical_url, synthetic_job_id, size_str
+
+
 @app.post("/inspiration")
 async def publish_inspiration(request: Request):
-    """把已完成的生图结果发布到灵感页。同一 job_id 只能发布一次。
-    支持 job_id 或 image_url（用于从历史消息里点发布时拿不到 job_id 的场景）。"""
+    """把已完成的生图结果或画布图片发布到灵感页。同一 job_id 只能发布一次。
+    支持 job_id 或 image_url（用于历史消息或画布单选/多选发布）。"""
     user = _current_user(request)
     body = await request.json()
     job_id = (body.get("job_id") or "").strip()
@@ -6110,25 +6143,56 @@ async def publish_inspiration(request: Request):
 
     job = None
     if job_id:
-        job = load_ai_image_job(job_id)
-    elif image_url:
+        candidate_job = load_ai_image_job(job_id)
+        if candidate_job:
+            if _is_admin(user) or candidate_job.get("user_id") == user["id"]:
+                job = candidate_job
+            elif not image_url:
+                raise HTTPException(404, "任务不存在")
+            else:
+                # 共享画布上的图片：验证当前用户对任务实际图片有读取权限后才允许复用任务元数据
+                job_img = candidate_job.get("image_url") or ""
+                if not job_img:
+                    raise HTTPException(404, "任务不存在")
+                job_file = _resolve_public_asset_path(job_img, user=user)
+                req_file = _resolve_public_asset_path(image_url, user=user)
+                if job_file != req_file:
+                    raise HTTPException(404, "任务不存在")
+                job = candidate_job
+    if not job and image_url:
         job = load_ai_image_job_by_image_url(image_url, user_id=user["id"])
-    if not job:
+
+    if job:
+        if job.get("status") != "done":
+            raise HTTPException(400, "生图任务未完成，不能发布")
+        job_id = job["id"]
+        image_url = job.get("image_url") or ""
+        if not image_url:
+            raise HTTPException(400, "任务没有图片 URL")
+        prompt = job.get("prompt") or ""
+        original_prompt = job.get("original_prompt") or ""
+        resolved_prompt = job.get("resolved_prompt") or prompt
+        model = job.get("model") or "gpt-image-2.5"
+        size = job.get("size") or "1024x1024"
+        resolution = job.get("resolution") or ""
+        has_ref = bool(job.get("has_reference"))
+    elif image_url:
+        image_url, job_id, detected_size = _prepare_canvas_inspiration_asset(image_url, user)
+        prompt = str(body.get("prompt") or "").strip()
+        original_prompt = str(body.get("original_prompt") or "").strip()
+        resolved_prompt = str(body.get("resolved_prompt") or prompt).strip()
+        model = str(body.get("model") or "").strip() or "画布素材"
+        size = str(body.get("size") or "").strip() or detected_size
+        resolution = str(body.get("resolution") or "").strip()
+        has_ref = bool(body.get("has_ref"))
+    else:
         raise HTTPException(404, "任务不存在")
-    if not _is_admin(user) and job.get("user_id") != user["id"]:
-        raise HTTPException(404, "任务不存在")
-    if job.get("status") != "done":
-        raise HTTPException(400, "生图任务未完成，不能发布")
-    job_id = job["id"]
-    image_url = job.get("image_url") or ""
-    if not image_url:
-        raise HTTPException(400, "任务没有图片 URL")
 
     existing = get_inspiration_post_by_job(job_id)
     if existing:
         # 兼容旧记录：没 thumb_url 就补一张
         if not existing.get("thumb_url"):
-            thumb_url, tw, th = generate_inspiration_thumb(image_url, user["id"], job_id)
+            thumb_url, tw, th = generate_inspiration_thumb(image_url, _safe_asset_owner_id(str(user["id"])), job_id)
             update_inspiration_thumb_url(existing["id"], thumb_url)
             existing = dict(existing)
             existing["thumb_url"] = thumb_url
@@ -6136,7 +6200,7 @@ async def publish_inspiration(request: Request):
 
     post_id = uuid.uuid4().hex
     created_at = time.time()
-    thumb_url, tw, th = generate_inspiration_thumb(image_url, user["id"], job_id)
+    thumb_url, tw, th = generate_inspiration_thumb(image_url, _safe_asset_owner_id(str(user["id"])), job_id)
     # 缩略图尺寸即瀑布流要用的尺寸
     inserted = create_inspiration_post(
         post_id=post_id,
@@ -6144,13 +6208,13 @@ async def publish_inspiration(request: Request):
         user_id=user["id"],
         image_url=image_url,
         thumb_url=thumb_url,
-        prompt=job.get("prompt") or "",
-        original_prompt=job.get("original_prompt") or "",
-        resolved_prompt=job.get("resolved_prompt") or job.get("prompt") or "",
-        model=job.get("model") or "gpt-image-2.5",
-        size=job.get("size") or "1024x1024",
-        resolution=job.get("resolution") or "",
-        has_ref=bool(job.get("has_reference")),
+        prompt=prompt,
+        original_prompt=original_prompt,
+        resolved_prompt=resolved_prompt,
+        model=model,
+        size=size,
+        resolution=resolution,
+        has_ref=has_ref,
         image_width=tw,
         image_height=th,
         created_at=created_at,
@@ -6166,8 +6230,8 @@ async def publish_inspiration(request: Request):
     log_operation(
         user_id=user["id"], username=user["username"],
         action="inspiration_publish",
-        detail=f"post={post_id[:8]} job={job_id[:8]} category={category} model={job.get('model')}",
-        payload=json.dumps({"post_id": post_id, "job_id": job_id, "model": job.get("model"), "category": category, "tags": tags}, ensure_ascii=False),
+        detail=f"post={post_id[:8]} job={job_id[:8]} category={category} model={model}",
+        payload=json.dumps({"post_id": post_id, "job_id": job_id, "model": model, "category": category, "tags": tags}, ensure_ascii=False),
     )
     post = get_inspiration_post(post_id)
     return {"post": _inspiration_to_api(post, current_user=user), "already_published": False}
