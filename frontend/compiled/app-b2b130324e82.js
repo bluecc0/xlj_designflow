@@ -14650,84 +14650,6 @@ function AdminAgentUsage({
     }, /*#__PURE__*/React.createElement("span", null, item[0]), /*#__PURE__*/React.createElement("strong", null, item[1] == null ? 0 : item[1]));
   })));
 }
-function AdminPsExpandUsage({
-  data,
-  hours
-}) {
-  if (!data) return null;
-  var formatDuration = function (ms) {
-    var v = Number(ms || 0);
-    if (!v || v <= 0) return '-';
-    return (v / 1000).toFixed(1) + 's';
-  };
-  var formatRate = function (rate) {
-    return rate == null ? '-' : rate + '%';
-  };
-  var items = [['总次数', data.total || 0], ['成功率', formatRate(data.success_rate)], ['失败 / 超时', (data.failed || 0) + ' / ' + (data.timeout || 0)], ['平均耗时', formatDuration(data.avg_duration_ms)]];
-  var probe = data.probe || {};
-  var testStats = data.test || {};
-  var clients = data.by_client || [];
-  var failures = data.recent_failures || [];
-  return /*#__PURE__*/React.createElement("section", {
-    className: "df-admin-card df-admin-section"
-  }, /*#__PURE__*/React.createElement("div", {
-    className: "df-admin-cardhead"
-  }, /*#__PURE__*/React.createElement("span", {
-    className: "df-admin-cardtitle"
-  }, "Loom AI \u6269\u56FE"), /*#__PURE__*/React.createElement("span", {
-    className: "df-admin-cardmeta"
-  }, adminRangeLabel(hours), " \xB7 \u7528\u6237\u6269\u56FE\u5DF2\u8BA1\u5165\u4E1A\u52A1\u4EFB\u52A1\u603B\u91CF\uFF1B\u63A2\u6D4B\u4E0E\u6D4B\u8BD5\u5355\u72EC\u7EDF\u8BA1")), /*#__PURE__*/React.createElement("div", {
-    className: "df-admin-agentstats"
-  }, items.map(function (item) {
-    return /*#__PURE__*/React.createElement("div", {
-      className: "df-admin-detailcard",
-      key: item[0]
-    }, /*#__PURE__*/React.createElement("span", null, item[0]), /*#__PURE__*/React.createElement("strong", null, item[1]));
-  })), /*#__PURE__*/React.createElement("div", {
-    className: "df-admin-expandsub"
-  }, /*#__PURE__*/React.createElement("span", null, "\u6BCF\u5C0F\u65F6\u63A2\u6D4B\uFF08\u4E0D\u8BA1\u5165\u4E1A\u52A1\uFF09\uFF1A", /*#__PURE__*/React.createElement("strong", null, probe.total || 0), " \u6B21 \xB7 \u6210\u529F ", probe.succeeded || 0, " \xB7 \u5931\u8D25/\u8D85\u65F6 ", (probe.failed || 0) + '/' + (probe.timeout || 0), " \xB7 \u6210\u529F\u7387 ", formatRate(probe.success_rate)), /*#__PURE__*/React.createElement("span", null, "\u6D4B\u8BD5\u4EFB\u52A1\uFF08\u4E0D\u8BA1\u5165\u4E1A\u52A1\uFF09\uFF1A", /*#__PURE__*/React.createElement("strong", null, testStats.total || 0), " \u6B21 \xB7 \u6210\u529F ", testStats.succeeded || 0, " \xB7 \u5931\u8D25/\u8D85\u65F6 ", (testStats.failed || 0) + '/' + (testStats.timeout || 0))), clients.length ? /*#__PURE__*/React.createElement("div", {
-    className: "df-admin-tablewrap",
-    style: {
-      borderTop: '1px solid #eff0ec'
-    }
-  }, /*#__PURE__*/React.createElement("table", {
-    className: "df-admin-table"
-  }, /*#__PURE__*/React.createElement("thead", null, /*#__PURE__*/React.createElement("tr", null, /*#__PURE__*/React.createElement("th", null, "\u4EBA\u5458 / \u8BBE\u5907"), /*#__PURE__*/React.createElement("th", null, "\u603B\u6B21\u6570"), /*#__PURE__*/React.createElement("th", null, "\u6210\u529F"), /*#__PURE__*/React.createElement("th", null, "\u5931\u8D25 / \u8D85\u65F6"), /*#__PURE__*/React.createElement("th", null, "\u6210\u529F\u7387"), /*#__PURE__*/React.createElement("th", null, "\u5E73\u5747\u8017\u65F6"), /*#__PURE__*/React.createElement("th", null, "\u6700\u8FD1\u4F7F\u7528"))), /*#__PURE__*/React.createElement("tbody", null, clients.map(function (row) {
-    return /*#__PURE__*/React.createElement("tr", {
-      key: row.client_id
-    }, /*#__PURE__*/React.createElement("td", {
-      className: "df-admin-nowrap"
-    }, row.client_id), /*#__PURE__*/React.createElement("td", {
-      className: "df-admin-breakvalue"
-    }, row.total || 0), /*#__PURE__*/React.createElement("td", null, row.succeeded || 0), /*#__PURE__*/React.createElement("td", null, (row.failed || 0) + ' / ' + (row.timeout || 0)), /*#__PURE__*/React.createElement("td", null, formatRate(row.success_rate)), /*#__PURE__*/React.createElement("td", null, formatDuration(row.avg_duration_ms)), /*#__PURE__*/React.createElement("td", {
-      className: "df-admin-faint"
-    }, row.last_used_at ? adminFormatTime(row.last_used_at) : '-'));
-  })))) : /*#__PURE__*/React.createElement("div", {
-    className: "df-admin-expandempty"
-  }, "\u5F53\u524D\u5468\u671F\u6682\u65E0\u7528\u6237\u6269\u56FE\u8BB0\u5F55"), failures.length ? /*#__PURE__*/React.createElement("div", {
-    className: "df-admin-tablewrap",
-    style: {
-      borderTop: '1px solid #eff0ec'
-    }
-  }, /*#__PURE__*/React.createElement("table", {
-    className: "df-admin-table"
-  }, /*#__PURE__*/React.createElement("thead", null, /*#__PURE__*/React.createElement("tr", null, /*#__PURE__*/React.createElement("th", null, "\u5931\u8D25\u4EFB\u52A1 ID"), /*#__PURE__*/React.createElement("th", null, "\u4EBA\u5458 / \u8BBE\u5907"), /*#__PURE__*/React.createElement("th", null, "\u9519\u8BEF\u7801"), /*#__PURE__*/React.createElement("th", null, "\u5931\u8D25\u539F\u56E0\uFF08\u5185\u90E8\u6392\u67E5\uFF09"), /*#__PURE__*/React.createElement("th", null, "\u65F6\u95F4"))), /*#__PURE__*/React.createElement("tbody", null, failures.slice(0, 6).map(function (f) {
-    return /*#__PURE__*/React.createElement("tr", {
-      key: f.task_id
-    }, /*#__PURE__*/React.createElement("td", {
-      className: "df-admin-mono"
-    }, f.task_id), /*#__PURE__*/React.createElement("td", {
-      className: "df-admin-nowrap"
-    }, f.client_id), /*#__PURE__*/React.createElement("td", {
-      className: "df-admin-mono"
-    }, f.error_code || (f.status === 'timeout' ? 'TIMEOUT' : 'FAILED')), /*#__PURE__*/React.createElement("td", {
-      className: "df-admin-ellipsis df-admin-muted",
-      title: f.error_message
-    }, f.error_message), /*#__PURE__*/React.createElement("td", {
-      className: "df-admin-faint"
-    }, f.created_at ? adminFormatTime(f.created_at) : '-'));
-  })))) : null);
-}
 const ADMIN_TASK_TYPES = {
   ai_image: 'AI 生图',
   agent_image: '旧版 Agent 生图',
@@ -14936,9 +14858,6 @@ const ADMIN_CSS = `
   .df-admin-legend .is-compose i { background: #55bc91; }
   .df-admin-legend .is-special i { background: #e7ad42; }
   .df-admin-legend .is-expand i { background: #0d9488; }
-  .df-admin-expandsub { display: flex; flex-wrap: wrap; gap: 8px 18px; padding: 0 16px 12px; font-size: 11px; color: var(--admin-muted); font-variant-numeric: tabular-nums; }
-  .df-admin-expandsub strong { color: var(--admin-ink); font-weight: 640; }
-  .df-admin-expandempty { padding: 12px 16px 16px; border-top: 1px solid #eff0ec; font-size: 11px; color: var(--admin-faint); }
   .df-admin-breakdown { padding: 7px 16px 13px; }
   .df-admin-breakrow { padding: 11px 0; border-bottom: 1px solid #eff0ec; }
   .df-admin-breakrow:last-child { border-bottom: 0; }
@@ -16953,9 +16872,6 @@ function AdminPage({
       })));
     })))), /*#__PURE__*/React.createElement(AdminAgentUsage, {
       usage: overview.agent
-    }), /*#__PURE__*/React.createElement(AdminPsExpandUsage, {
-      data: overview.ps_expand,
-      hours: overview.range_hours
     }), /*#__PURE__*/React.createElement("div", {
       className: "df-admin-overviewtriple"
     }, /*#__PURE__*/React.createElement(AdminUserRanking, {

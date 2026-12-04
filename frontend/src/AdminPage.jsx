@@ -44,93 +44,6 @@ function AdminAgentUsage({ usage }) {
   );
 }
 
-function AdminPsExpandUsage({ data, hours }) {
-  if (!data) return null;
-  var formatDuration = function(ms) {
-    var v = Number(ms || 0);
-    if (!v || v <= 0) return '-';
-    return (v / 1000).toFixed(1) + 's';
-  };
-  var formatRate = function(rate) {
-    return rate == null ? '-' : (rate + '%');
-  };
-  var items = [
-    ['总次数', data.total || 0],
-    ['成功率', formatRate(data.success_rate)],
-    ['失败 / 超时', (data.failed || 0) + ' / ' + (data.timeout || 0)],
-    ['平均耗时', formatDuration(data.avg_duration_ms)],
-  ];
-  var probe = data.probe || {};
-  var testStats = data.test || {};
-  var clients = data.by_client || [];
-  var failures = data.recent_failures || [];
-  return (
-    <section className="df-admin-card df-admin-section">
-      <div className="df-admin-cardhead">
-        <span className="df-admin-cardtitle">Loom AI 扩图</span>
-        <span className="df-admin-cardmeta">{adminRangeLabel(hours)} · 用户扩图已计入业务任务总量；探测与测试单独统计</span>
-      </div>
-      <div className="df-admin-agentstats">
-        {items.map(function(item) {
-          return <div className="df-admin-detailcard" key={item[0]}><span>{item[0]}</span><strong>{item[1]}</strong></div>;
-        })}
-      </div>
-      <div className="df-admin-expandsub">
-        <span>每小时探测（不计入业务）：<strong>{probe.total || 0}</strong> 次 · 成功 {probe.succeeded || 0} · 失败/超时 {(probe.failed || 0) + '/' + (probe.timeout || 0)} · 成功率 {formatRate(probe.success_rate)}</span>
-        <span>测试任务（不计入业务）：<strong>{testStats.total || 0}</strong> 次 · 成功 {testStats.succeeded || 0} · 失败/超时 {(testStats.failed || 0) + '/' + (testStats.timeout || 0)}</span>
-      </div>
-      {clients.length ? (
-        <div className="df-admin-tablewrap" style={{ borderTop: '1px solid #eff0ec' }}>
-          <table className="df-admin-table">
-            <thead>
-              <tr><th>人员 / 设备</th><th>总次数</th><th>成功</th><th>失败 / 超时</th><th>成功率</th><th>平均耗时</th><th>最近使用</th></tr>
-            </thead>
-            <tbody>
-              {clients.map(function(row) {
-                return (
-                  <tr key={row.client_id}>
-                    <td className="df-admin-nowrap">{row.client_id}</td>
-                    <td className="df-admin-breakvalue">{row.total || 0}</td>
-                    <td>{row.succeeded || 0}</td>
-                    <td>{(row.failed || 0) + ' / ' + (row.timeout || 0)}</td>
-                    <td>{formatRate(row.success_rate)}</td>
-                    <td>{formatDuration(row.avg_duration_ms)}</td>
-                    <td className="df-admin-faint">{row.last_used_at ? adminFormatTime(row.last_used_at) : '-'}</td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
-      ) : (
-        <div className="df-admin-expandempty">当前周期暂无用户扩图记录</div>
-      )}
-      {failures.length ? (
-        <div className="df-admin-tablewrap" style={{ borderTop: '1px solid #eff0ec' }}>
-          <table className="df-admin-table">
-            <thead>
-              <tr><th>失败任务 ID</th><th>人员 / 设备</th><th>错误码</th><th>失败原因（内部排查）</th><th>时间</th></tr>
-            </thead>
-            <tbody>
-              {failures.slice(0, 6).map(function(f) {
-                return (
-                  <tr key={f.task_id}>
-                    <td className="df-admin-mono">{f.task_id}</td>
-                    <td className="df-admin-nowrap">{f.client_id}</td>
-                    <td className="df-admin-mono">{f.error_code || (f.status === 'timeout' ? 'TIMEOUT' : 'FAILED')}</td>
-                    <td className="df-admin-ellipsis df-admin-muted" title={f.error_message}>{f.error_message}</td>
-                    <td className="df-admin-faint">{f.created_at ? adminFormatTime(f.created_at) : '-'}</td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
-      ) : null}
-    </section>
-  );
-}
-
 const ADMIN_TASK_TYPES = {
   ai_image: 'AI 生图',
   agent_image: '旧版 Agent 生图',
@@ -342,9 +255,6 @@ const ADMIN_CSS = `
   .df-admin-legend .is-compose i { background: #55bc91; }
   .df-admin-legend .is-special i { background: #e7ad42; }
   .df-admin-legend .is-expand i { background: #0d9488; }
-  .df-admin-expandsub { display: flex; flex-wrap: wrap; gap: 8px 18px; padding: 0 16px 12px; font-size: 11px; color: var(--admin-muted); font-variant-numeric: tabular-nums; }
-  .df-admin-expandsub strong { color: var(--admin-ink); font-weight: 640; }
-  .df-admin-expandempty { padding: 12px 16px 16px; border-top: 1px solid #eff0ec; font-size: 11px; color: var(--admin-faint); }
   .df-admin-breakdown { padding: 7px 16px 13px; }
   .df-admin-breakrow { padding: 11px 0; border-bottom: 1px solid #eff0ec; }
   .df-admin-breakrow:last-child { border-bottom: 0; }
@@ -1852,7 +1762,6 @@ function AdminPage({ user, onBack }) {
           </section>
         </div>
         <AdminAgentUsage usage={overview.agent} />
-        <AdminPsExpandUsage data={overview.ps_expand} hours={overview.range_hours} />
         <div className="df-admin-overviewtriple">
           <AdminUserRanking items={overview.user_ranking} hours={overview.range_hours} />
           <section className="df-admin-card">
