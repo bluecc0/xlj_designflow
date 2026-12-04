@@ -1,13 +1,15 @@
 import React, { useRef, useState, useEffect } from 'react'
-import type { CanvasImage, ResizeHandle } from '../types'
+import type { CanvasImage, CanvasText, ResizeHandle } from '../types'
 import { useViewportStore } from '../store/viewportStore'
 import { useCanvasStore } from '../store/canvasStore'
 import { useHistoryStore } from '../store/historyStore'
-import { calculateSnap, calculateResizeSnap, getSnapTargets, type SnapLine, type RectBox } from '../utils/snapping'
+import { calculateSnap, calculateResizeSnap, getSnapTargets } from '../utils/snapping'
 import { useSnapStore } from '../store/snapStore'
+import { getTextBoundingBox } from '../utils/textBounds'
 
 interface Props {
-  image: CanvasImage
+  images: CanvasImage[]
+  texts?: CanvasText[]
   onContextMenu?: (e: React.MouseEvent) => void
   onDoubleClick?: () => void
 }
@@ -23,13 +25,28 @@ const HANDLES: { pos: ResizeHandle; cursor: string; x: string; y: string }[] = [
   { pos: 'w', cursor: 'ew-resize', x: '0%', y: '50%' },
 ]
 
-export function SelectionOverlay({ image, onContextMenu, onDoubleClick }: Props) {
+interface InitialImageSnapshot {
+  id: string
+  x: number
+  y: number
+  width: number
+  height: number
+}
+
+interface InitialTextSnapshot {
+  id: string
+  x: number
+  y: number
+  width: number
+  height: number
+  fontSize: number
+}
+
+export function SelectionOverlay({ images, texts = [], onContextMenu, onDoubleClick }: Props) {
   const zoom = useViewportStore((s) => s.zoom)
   const screenToCanvas = useViewportStore((s) => s.screenToCanvas)
   const updateImage = useCanvasStore((s) => s.updateImage)
-  const frames = useCanvasStore((s) => s.frames)
-  const images = useCanvasStore((s) => s.images)
-  const activePageId = useCanvasStore((s) => s.activePageId)
+  const updateSelectionItems = useCanvasStore((s) => s.updateSelectionItems)
 
   const [isDragging, setIsDragging] = useState(false)
   const [activeHandle, setActiveHandle] = useState<ResizeHandle | null>(null)
@@ -38,124 +55,250 @@ export function SelectionOverlay({ image, onContextMenu, onDoubleClick }: Props)
   const dragStartRef = useRef<{
     clientX: number
     clientY: number
-    imgX: number
-    imgY: number
-    imgW: number
-    imgH: number
+    boxX: number
+    boxY: number
+    boxW: number
+    boxH: number
     aspect: number
-  }>({ clientX: 0, clientY: 0, imgX: 0, imgY: 0, imgW: 0, imgH: 0, aspect: 1 })
+    pageId: string
+    isSingleImage: boolean
+    initialImages: InitialImageSnapshot[]
+    initialTexts: InitialTextSnapshot[]
+  }>({
+    clientX: 0,
+    clientY: 0,
+    boxX: 0,
+    boxY: 0,
+    boxW: 1,
+    boxH: 1,
+    aspect: 1,
+    pageId: '',
+    isSingleImage: true,
+    initialImages: [],
+    initialTexts: [],
+  })
 
-  // 1. 拖拽移动
-  const handleMoveMouseDown = (e: React.MouseEvent) => {
-    if (e.button !== 0) return
-    e.stopPropagation()
-    if (e.shiftKey || e.metaKey) {
-      useCanvasStore.getState().toggleSelected(image.id, 'image')
-      return
-    }
-    snapshotBeforeActionRef.current = useCanvasStore.getState().getDocument()
-    hasRecordedActionRef.current = false
-    setIsDragging(true)
+  if (images.length === 0 && texts.length === 0) return null
+
+  const isSingleImage = images.length === 1 && texts.length === 0
+  const singleImage = isSingleImage ? images[0] : null
+  const pageId = images[0]?.pageId || texts[0]?.pageId || ''
+
+  // 计算选区统一包围盒
+  let minX = Infinity
+  let minY = Infinity
+  let maxX = -Infinity
+  let maxY = -Infinity
+
+  for (const im of images) {
+    minX = Math.min(minX, im.x)
+    minY = Math.min(minY, im.y)
+    maxX = Math.max(maxX, im.x + im.width)
+    maxY = Math.max(maxY, im.y + im.height)
+  }
+  for (const txt of texts) {
+    const b = getTextBoundingBox(txt)
+    minX = Math.min(minX, b.x)
+    minY = Math.min(minY, b.y)
+    maxX = Math.max(maxX, b.x + b.width)
+    maxY = Math.max(maxY, b.y + b.height)
+  }
+
+  if (minX === Infinity) return null
+
+  const boxX = minX
+  const boxY = minY
+  const boxW = Math.max(1, maxX - minX)
+  const boxH = Math.max(1, maxY - minY)
+
+  const captureDragStart = (e: React.MouseEvent) => {
     dragStartRef.current = {
       clientX: e.clientX,
       clientY: e.clientY,
-      imgX: image.x,
-      imgY: image.y,
-      imgW: image.width,
-      imgH: image.height,
-      aspect: image.width / image.height,
+      boxX,
+      boxY,
+      boxW,
+      boxH,
+      aspect: boxW / boxH,
+      pageId,
+      isSingleImage,
+      initialImages: images.map((im) => ({
+        id: im.id,
+        x: im.x,
+        y: im.y,
+        width: im.width,
+        height: im.height,
+      })),
+      initialTexts: texts.map((txt) => {
+        const b = getTextBoundingBox(txt)
+        return {
+          id: txt.id,
+          x: txt.x,
+          y: txt.y,
+          width: b.width,
+          height: b.height,
+          fontSize: txt.fontSize || 24,
+        }
+      }),
     }
   }
 
-  // 2. 拖拽缩放
+  // 1. 拖拽移动（支持单图、多图及图文混合）
+  const handleMoveMouseDown = (e: React.MouseEvent) => {
+    if (e.button !== 0) return
+    e.stopPropagation()
+
+    if (e.shiftKey || e.metaKey) {
+      if (isSingleImage && singleImage) {
+        useCanvasStore.getState().toggleSelected(singleImage.id, 'image')
+        return
+      }
+      // 多选状态下 Shift/Cmd 点击：命中哪个图元就切换该图元
+      const pt = screenToCanvas({ x: e.clientX, y: e.clientY })
+      for (let i = texts.length - 1; i >= 0; i -= 1) {
+        const b = getTextBoundingBox(texts[i])
+        if (pt.x >= b.x && pt.x <= b.x + b.width && pt.y >= b.y && pt.y <= b.y + b.height) {
+          useCanvasStore.getState().toggleSelected(texts[i].id, 'text')
+          return
+        }
+      }
+      for (let i = images.length - 1; i >= 0; i -= 1) {
+        const im = images[i]
+        if (pt.x >= im.x && pt.x <= im.x + im.width && pt.y >= im.y && pt.y <= im.y + im.height) {
+          useCanvasStore.getState().toggleSelected(im.id, 'image')
+          return
+        }
+      }
+      return
+    }
+
+    snapshotBeforeActionRef.current = useCanvasStore.getState().getDocument()
+    hasRecordedActionRef.current = false
+    captureDragStart(e)
+    setIsDragging(true)
+  }
+
+  // 2. 拖拽缩放（支持单图与多选等比/自由缩放）
   const handleResizeMouseDown = (handle: ResizeHandle, e: React.MouseEvent) => {
     if (e.button !== 0) return
     e.stopPropagation()
     snapshotBeforeActionRef.current = useCanvasStore.getState().getDocument()
     hasRecordedActionRef.current = false
+    captureDragStart(e)
     setActiveHandle(handle)
-    dragStartRef.current = {
-      clientX: e.clientX,
-      clientY: e.clientY,
-      imgX: image.x,
-      imgY: image.y,
-      imgW: image.width,
-      imgH: image.height,
-      aspect: image.width / image.height,
-    }
   }
 
   useEffect(() => {
     if (!isDragging && !activeHandle) return
 
     const onMouseMove = (e: MouseEvent) => {
-      const dist = Math.hypot(e.clientX - dragStartRef.current.clientX, e.clientY - dragStartRef.current.clientY)
+      const start = dragStartRef.current
+      const dist = Math.hypot(e.clientX - start.clientX, e.clientY - start.clientY)
       if (dist > 3 && !hasRecordedActionRef.current && snapshotBeforeActionRef.current) {
         useHistoryStore.getState().record(snapshotBeforeActionRef.current)
         hasRecordedActionRef.current = true
       }
 
-      const dx = (e.clientX - dragStartRef.current.clientX) / zoom
-      const dy = (e.clientY - dragStartRef.current.clientY) / zoom
+      const dx = (e.clientX - start.clientX) / zoom
+      const dy = (e.clientY - start.clientY) / zoom
 
-      // 统一收集对齐目标
-      const snapTargets = getSnapTargets([image.id], image.pageId)
+      const excludeIds = [
+        ...start.initialImages.map((im) => im.id),
+        ...start.initialTexts.map((t) => t.id),
+      ]
+      const snapTargets = getSnapTargets(excludeIds, start.pageId)
 
       if (isDragging) {
-        const rawX = dragStartRef.current.imgX + dx
-        const rawY = dragStartRef.current.imgY + dy
-
-        let finalX = rawX
-        let finalY = rawY
+        const rawX = start.boxX + dx
+        const rawY = start.boxY + dy
+        let effectiveDx = dx
+        let effectiveDy = dy
 
         if (!e.altKey) {
           const snap = calculateSnap(
-            { id: image.id, x: rawX, y: rawY, width: image.width, height: image.height },
+            {
+              id: excludeIds.length === 1 ? excludeIds[0] : undefined,
+              x: rawX,
+              y: rawY,
+              width: start.boxW,
+              height: start.boxH,
+            },
             snapTargets,
-            zoom
+            zoom,
           )
           useSnapStore.getState().setSnapLines(snap.lines)
-          finalX = snap.snappedX
-          finalY = snap.snappedY
+          effectiveDx = snap.snappedX - start.boxX
+          effectiveDy = snap.snappedY - start.boxY
         } else {
           useSnapStore.getState().clearSnapLines()
         }
 
-        updateImage(image.id, {
-          x: Math.round(finalX),
-          y: Math.round(finalY),
-        })
+        if (start.isSingleImage && start.initialImages.length === 1) {
+          const orig = start.initialImages[0]
+          updateImage(orig.id, {
+            x: Math.round(orig.x + effectiveDx),
+            y: Math.round(orig.y + effectiveDy),
+          })
+        } else {
+          updateSelectionItems(
+            start.initialImages.map((im) => ({
+              id: im.id,
+              patch: {
+                x: Math.round(im.x + effectiveDx),
+                y: Math.round(im.y + effectiveDy),
+              },
+            })),
+            start.initialTexts.map((t) => ({
+              id: t.id,
+              patch: {
+                x: Math.round(t.x + effectiveDx),
+                y: Math.round(t.y + effectiveDy),
+              },
+            })),
+          )
+        }
       } else if (activeHandle) {
-        const { imgX, imgY, imgW, imgH, aspect } = dragStartRef.current
-        let nextW = imgW
-        let nextH = imgH
-        let nextX = imgX
-        let nextY = imgY
+        const { boxX: origX, boxY: origY, boxW: origW, boxH: origH, aspect } = start
+        const minSize = 30
+        let nextW = origW
+        let nextH = origH
+        let nextX = origX
+        let nextY = origY
 
-        // 根据不同手柄计算新尺寸
-        if (activeHandle.includes('e')) nextW = Math.max(30, imgW + dx)
-        if (activeHandle.includes('s')) nextH = Math.max(30, imgH + dy)
+        if (activeHandle.includes('e')) nextW = Math.max(minSize, origW + dx)
+        if (activeHandle.includes('s')) nextH = Math.max(minSize, origH + dy)
         if (activeHandle.includes('w')) {
-          const possibleW = Math.max(30, imgW - dx)
-          nextX = imgX + (imgW - possibleW)
+          const possibleW = Math.max(minSize, origW - dx)
+          nextX = origX + (origW - possibleW)
           nextW = possibleW
         }
         if (activeHandle.includes('n')) {
-          const possibleH = Math.max(30, imgH - dy)
-          nextY = imgY + (imgH - possibleH)
+          const possibleH = Math.max(minSize, origH - dy)
+          nextY = origY + (origH - possibleH)
           nextH = possibleH
         }
 
-        const isCorner = activeHandle === 'se' || activeHandle === 'ne' || activeHandle === 'sw' || activeHandle === 'nw'
-        const keepAspect = e.shiftKey && isCorner
+        const isCorner =
+          activeHandle === 'se' ||
+          activeHandle === 'ne' ||
+          activeHandle === 'sw' ||
+          activeHandle === 'nw'
+        // 多选拖角手柄默认等比缩放（避免多张图同时拉伸变形）；单图保持原有 Shift 锁定比例行为
+        const keepAspect = isCorner && (start.isSingleImage ? e.shiftKey : !e.shiftKey)
 
         if (!e.altKey) {
           const resizeSnap = calculateResizeSnap(
             activeHandle,
-            { id: image.id, x: nextX, y: nextY, width: nextW, height: nextH },
+            {
+              id: excludeIds.length === 1 ? excludeIds[0] : undefined,
+              x: nextX,
+              y: nextY,
+              width: nextW,
+              height: nextH,
+            },
             snapTargets,
             zoom,
-            keepAspect ? aspect : undefined
+            keepAspect ? aspect : undefined,
           )
           nextX = resizeSnap.box.x
           nextY = resizeSnap.box.y
@@ -164,23 +307,61 @@ export function SelectionOverlay({ image, onContextMenu, onDoubleClick }: Props)
           useSnapStore.getState().setSnapLines(resizeSnap.lines)
         } else {
           if (keepAspect) {
-            nextH = Math.round(nextW / aspect)
+            const lockedH = Math.max(minSize, Math.round(nextW / aspect))
+            if (activeHandle.includes('n')) {
+              nextY = origY + (origH - lockedH)
+            }
+            nextH = lockedH
           }
           useSnapStore.getState().clearSnapLines()
         }
 
-        updateImage(image.id, {
-          x: Math.round(nextX),
-          y: Math.round(nextY),
-          width: Math.round(nextW),
-          height: Math.round(nextH),
-        })
+        if (start.isSingleImage && start.initialImages.length === 1) {
+          updateImage(start.initialImages[0].id, {
+            x: Math.round(nextX),
+            y: Math.round(nextY),
+            width: Math.round(nextW),
+            height: Math.round(nextH),
+          })
+        } else {
+          const scaleX = nextW / Math.max(1, origW)
+          const scaleY = nextH / Math.max(1, origH)
+          const fontScale = Math.min(scaleX, scaleY)
+
+          updateSelectionItems(
+            start.initialImages.map((im) => ({
+              id: im.id,
+              patch: {
+                x: Math.round(nextX + (im.x - origX) * scaleX),
+                y: Math.round(nextY + (im.y - origY) * scaleY),
+                width: Math.max(16, Math.round(im.width * scaleX)),
+                height: Math.max(16, Math.round(im.height * scaleY)),
+              },
+            })),
+            start.initialTexts.map((t) => ({
+              id: t.id,
+              patch: {
+                x: Math.round(nextX + (t.x - origX) * scaleX),
+                y: Math.round(nextY + (t.y - origY) * scaleY),
+                fontSize: Math.max(10, Math.round(t.fontSize * fontScale)),
+              },
+            })),
+          )
+        }
       }
     }
 
     const onMouseUp = () => {
+      const start = dragStartRef.current
       if (isDragging) {
-        useCanvasStore.getState().recalcFrameAttachment('image', [image.id])
+        const imgIds = start.initialImages.map((im) => im.id)
+        const txtIds = start.initialTexts.map((t) => t.id)
+        if (imgIds.length > 0) {
+          useCanvasStore.getState().recalcFrameAttachment('image', imgIds)
+        }
+        if (txtIds.length > 0) {
+          useCanvasStore.getState().recalcFrameAttachment('text', txtIds)
+        }
       }
       setIsDragging(false)
       setActiveHandle(null)
@@ -193,17 +374,17 @@ export function SelectionOverlay({ image, onContextMenu, onDoubleClick }: Props)
       window.removeEventListener('mousemove', onMouseMove)
       window.removeEventListener('mouseup', onMouseUp)
     }
-  }, [isDragging, activeHandle, image.id, zoom, updateImage, frames, images, activePageId])
+  }, [isDragging, activeHandle, zoom, updateImage, updateSelectionItems])
 
   return (
     <div
       style={{
         position: 'absolute',
-        left: image.x,
-        top: image.y,
-        width: image.width,
-        height: image.height,
-        transform: `rotate(${image.rotation}deg)`,
+        left: boxX,
+        top: boxY,
+        width: boxW,
+        height: boxH,
+        transform: singleImage ? `rotate(${singleImage.rotation}deg)` : undefined,
         transformOrigin: 'center center',
         pointerEvents: 'none',
         zIndex: 50,
@@ -213,6 +394,7 @@ export function SelectionOverlay({ image, onContextMenu, onDoubleClick }: Props)
       <div
         onMouseDown={handleMoveMouseDown}
         onDoubleClick={(e) => {
+          if (!isSingleImage) return
           e.stopPropagation()
           onDoubleClick?.()
         }}
@@ -251,7 +433,7 @@ export function SelectionOverlay({ image, onContextMenu, onDoubleClick }: Props)
           WebkitFontSmoothing: 'antialiased',
         }}
       >
-        {Math.round(image.width)} × {Math.round(image.height)}
+        {Math.round(boxW)} × {Math.round(boxH)}
       </div>
 
       {/* 8 个控制手柄（保持 8px 屏幕像素与清晰边框） */}

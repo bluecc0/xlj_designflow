@@ -5,6 +5,7 @@ import { useCanvasStore } from '../store/canvasStore'
 import { useHistoryStore } from '../store/historyStore'
 import { calculateSnap, getSnapTargets } from '../utils/snapping'
 import { useSnapStore } from '../store/snapStore'
+import { getTextBoundingBox } from '../utils/textBounds'
 import { RecoverableImage } from './RecoverableImage'
 
 interface Props {
@@ -29,7 +30,7 @@ function ImageShapeInner({
   onDoubleClick,
 }: Props) {
   const zoom = useViewportStore((s) => s.zoom)
-  const updateImages = useCanvasStore((s) => s.updateImages)
+  const updateSelectionItems = useCanvasStore((s) => s.updateSelectionItems)
 
   const handleMouseDown = (e: React.MouseEvent) => {
     // 仅响应鼠标主键（左键）
@@ -56,12 +57,20 @@ function ImageShapeInner({
     const snapshotBeforeDrag = useCanvasStore.getState().getDocument()
     let hasRecordedHistory = false
 
-    // 获取当前选区内的所有图片及其初始坐标
-    const { selectedIds, selectedType, images } = useCanvasStore.getState()
-    const isMulti = isSelected && selectedType === 'image' && selectedIds.length > 1
-    const targetIds = isMulti ? selectedIds : [image.id]
-    const targetImages = images.filter((im) => targetIds.includes(im.id))
-    const initialPositions = targetImages.map((im) => ({ id: im.id, x: im.x, y: im.y }))
+    // 获取当前选区内的所有图片（以及混合选区时的文本）及其初始坐标
+    const { selectedIds, selectedType, images, texts } = useCanvasStore.getState()
+    const isMulti = isSelected && (selectedType === 'image' || selectedType === 'mixed') && selectedIds.length > 1
+    const targetImages = isMulti
+      ? images.filter((im) => selectedIds.includes(im.id))
+      : [image]
+    const targetTexts = isMulti && selectedType === 'mixed'
+      ? texts.filter((t) => selectedIds.includes(t.id))
+      : []
+    const targetImageIds = targetImages.map((im) => im.id)
+    const targetTextIds = targetTexts.map((t) => t.id)
+    const targetIds = [...targetImageIds, ...targetTextIds]
+    const initialImagePositions = targetImages.map((im) => ({ id: im.id, x: im.x, y: im.y }))
+    const initialTextPositions = targetTexts.map((t) => ({ id: t.id, x: t.x, y: t.y }))
 
     // 计算待移动整体的基准包围盒
     let baseMinX = Infinity
@@ -73,6 +82,13 @@ function ImageShapeInner({
       baseMinY = Math.min(baseMinY, im.y)
       baseMaxX = Math.max(baseMaxX, im.x + im.width)
       baseMaxY = Math.max(baseMaxY, im.y + im.height)
+    }
+    for (const t of targetTexts) {
+      const b = getTextBoundingBox(t)
+      baseMinX = Math.min(baseMinX, b.x)
+      baseMinY = Math.min(baseMinY, b.y)
+      baseMaxX = Math.max(baseMaxX, b.x + b.width)
+      baseMaxY = Math.max(baseMaxY, b.y + b.height)
     }
     const baseBoxWidth = baseMaxX - baseMinX
     const baseBoxHeight = baseMaxY - baseMinY
@@ -114,14 +130,21 @@ function ImageShapeInner({
           useSnapStore.getState().clearSnapLines()
         }
 
-        updateImages(
-          initialPositions.map((pos) => ({
+        updateSelectionItems(
+          initialImagePositions.map((pos) => ({
             id: pos.id,
             patch: {
               x: Math.round(pos.x + effectiveDx),
               y: Math.round(pos.y + effectiveDy),
             },
-          }))
+          })),
+          initialTextPositions.map((pos) => ({
+            id: pos.id,
+            patch: {
+              x: Math.round(pos.x + effectiveDx),
+              y: Math.round(pos.y + effectiveDy),
+            },
+          })),
         )
       }
     }
@@ -131,7 +154,12 @@ function ImageShapeInner({
       window.removeEventListener('mouseup', onMouseUp)
       useSnapStore.getState().clearSnapLines()
       if (hasMoved) {
-        useCanvasStore.getState().recalcFrameAttachment('image', targetIds)
+        if (targetImageIds.length > 0) {
+          useCanvasStore.getState().recalcFrameAttachment('image', targetImageIds)
+        }
+        if (targetTextIds.length > 0) {
+          useCanvasStore.getState().recalcFrameAttachment('text', targetTextIds)
+        }
       }
     }
 

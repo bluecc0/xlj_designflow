@@ -17,6 +17,7 @@ import {
 } from '../services/aiImageService'
 import { downloadImagesAsZip } from '../utils/zipDownload'
 import { getImageDownloadTarget } from '../utils/imageDownload'
+import { getTextBoundingBox } from '../utils/textBounds'
 import type { OutpaintingPlan } from '../utils/outpainting'
 
 interface Props {
@@ -140,6 +141,7 @@ export function ContextualToolbar({
   const selectedIds = useCanvasStore((s) => s.selectedIds)
   const selectedType = useCanvasStore((s) => s.selectedType)
   const images = useCanvasStore((s) => s.images)
+  const texts = useCanvasStore((s) => s.texts)
   const addImage = useCanvasStore((s) => s.addImage)
   const addImages = useCanvasStore((s) => s.addImages)
   const alignSelected = useCanvasStore((s) => s.alignSelected)
@@ -162,14 +164,15 @@ export function ContextualToolbar({
   const [zipProgress, setZipProgress] = useState<{ current: number; total: number } | null>(null)
 
   const selectedImages = images.filter((im) => selectedIds.includes(im.id))
+  const selectedTexts = selectedType === 'mixed' ? (texts || []).filter((t) => selectedIds.includes(t.id)) : []
 
   // 文本选中时显示文本专属控制工具条
   if (selectedType === 'text') {
     return <TextToolbar />
   }
 
-  // 仅在有选中图片时显示（画板不显示此图片工具条）
-  if (selectedType !== 'image' || selectedImages.length === 0) return null
+  // 仅在有选中图片（含图文混合选区）时显示（画板不显示此图片工具条）
+  if ((selectedType !== 'image' && selectedType !== 'mixed') || selectedImages.length === 0) return null
 
   // 计算选区在屏幕坐标系的中心与顶部位置
   let minX = Infinity
@@ -182,6 +185,13 @@ export function ContextualToolbar({
     minY = Math.min(minY, im.y)
     maxX = Math.max(maxX, im.x + im.width)
     maxY = Math.max(maxY, im.y + im.height)
+  }
+  for (const t of selectedTexts) {
+    const b = getTextBoundingBox(t)
+    minX = Math.min(minX, b.x)
+    minY = Math.min(minY, b.y)
+    maxX = Math.max(maxX, b.x + b.width)
+    maxY = Math.max(maxY, b.y + b.height)
   }
 
   if (minX === Infinity) return null
@@ -196,7 +206,8 @@ export function ContextualToolbar({
   const screenCenterX = ((minX + maxX) / 2) * zoom + panX
   const screenTopY = minY * zoom + panY - 52
 
-  const halfWidth = selectedImages.length === 1 ? 230 : 260
+  const isSingleImage = selectedType === 'image' && selectedImages.length === 1
+  const halfWidth = isSingleImage ? 230 : 260
   const clampedX = Math.max(halfWidth + 16, Math.min(window.innerWidth - (halfWidth + 16), screenCenterX))
   const clampedY = Math.max(62, screenTopY)
 
@@ -417,7 +428,6 @@ export function ContextualToolbar({
     }
   }
 
-  const isSingleImage = selectedImages.length === 1
   const firstImage = selectedImages[0]
   const isAiBusy = aiState.status === 'running'
   const isOutpaintBusy = isAiBusy && aiState.type === 'outpainting'

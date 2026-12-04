@@ -655,8 +655,8 @@ export const ContextMenu = memo(function ContextMenu({
             </>
           )}
 
-          {/* 单选或多选图片：发布到灵感 */}
-          {selectedType === 'image' && selectedImages.length > 0 && onPublishInspiration && (
+          {/* 单选或多选图片（含图文混合）：发布到灵感 */}
+          {(selectedType === 'image' || selectedType === 'mixed') && selectedImages.length > 0 && onPublishInspiration && (
             <>
               <div style={dividerStyle} />
               <div

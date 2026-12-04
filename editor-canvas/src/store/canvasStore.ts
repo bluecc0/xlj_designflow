@@ -1,6 +1,7 @@
 import { create } from 'zustand'
 import type { CanvasDocument, CanvasFrame, CanvasImage, CanvasPage, CanvasPageGroup, CanvasText, CanvasTool } from '../types'
 import { useHistoryStore } from './historyStore'
+import { getTextBoundingBox } from '../utils/textBounds'
 import {
   useViewportStore,
   hasLocalStoredViewport,
@@ -45,7 +46,7 @@ interface CanvasState {
 
   // 选区与工具
   selectedIds: string[]
-  selectedType: 'image' | 'frame' | 'text' | null
+  selectedType: 'image' | 'frame' | 'text' | 'mixed' | null
   activeTool: CanvasTool
 
   // 持久化与状态
@@ -87,6 +88,11 @@ interface CanvasState {
   // 文本操作
   addText: (text: Partial<CanvasText> & { x: number; y: number }) => CanvasText
   updateText: (id: string, patch: Partial<CanvasText>) => void
+  updateTexts: (patches: { id: string; patch: Partial<CanvasText> }[]) => void
+  updateSelectionItems: (
+    imagePatches: { id: string; patch: Partial<CanvasImage> }[],
+    textPatches: { id: string; patch: Partial<CanvasText> }[],
+  ) => void
   deleteText: (id: string) => void
 
   deleteSelected: () => void
@@ -102,7 +108,7 @@ interface CanvasState {
   selectAll: () => void
 
   // 选区与工具
-  setSelected: (ids: string[], type: 'image' | 'frame' | 'text' | null) => void
+  setSelected: (ids: string[], type: 'image' | 'frame' | 'text' | 'mixed' | null) => void
   toggleSelected: (id: string, type: 'image' | 'frame' | 'text') => void
   clearSelection: () => void
   setActiveTool: (tool: CanvasTool) => void
@@ -900,13 +906,57 @@ export const useCanvasStore = create<CanvasState>((set, get) => ({
     }))
   },
 
+  updateTexts: (patches) => {
+    const patchMap = new Map(patches.map((p) => [p.id, p.patch]))
+    set((s) => withMutation(s, {
+      texts: s.texts.map((t) => {
+        const p = patchMap.get(t.id)
+        return p ? { ...t, ...p } : t
+      }),
+    }))
+  },
+
+  updateSelectionItems: (imagePatches, textPatches) => {
+    const imageMap = new Map(imagePatches.map((p) => [p.id, p.patch]))
+    const textMap = new Map(textPatches.map((p) => [p.id, p.patch]))
+    set((s) => withMutation(s, {
+      images: imageMap.size > 0
+        ? s.images.map((im) => {
+            const p = imageMap.get(im.id)
+            return p ? { ...im, ...p } : im
+          })
+        : s.images,
+      texts: textMap.size > 0
+        ? s.texts.map((t) => {
+            const p = textMap.get(t.id)
+            return p ? { ...t, ...p } : t
+          })
+        : s.texts,
+    }))
+  },
+
   deleteText: (id) => {
     recordHistory(get)
-    set((s) => withMutation(s, {
-      texts: s.texts.filter((t) => t.id !== id),
-      selectedIds: s.selectedIds.filter((selId) => selId !== id),
-      selectedType: s.selectedIds.includes(id) && s.selectedIds.length === 1 ? null : s.selectedType,
-    }, 'user_delete'))
+    set((s) => {
+      const nextTexts = s.texts.filter((t) => t.id !== id)
+      const nextSelectedIds = s.selectedIds.filter((selId) => selId !== id)
+      const hasImg = nextSelectedIds.some((selId) => s.images.some((im) => im.id === selId))
+      const hasTxt = nextSelectedIds.some((selId) => nextTexts.some((t) => t.id === selId))
+      const nextType = nextSelectedIds.length === 0
+        ? null
+        : hasImg && hasTxt
+          ? 'mixed'
+          : hasImg
+            ? 'image'
+            : hasTxt
+              ? 'text'
+              : s.selectedType
+      return withMutation(s, {
+        texts: nextTexts,
+        selectedIds: nextSelectedIds,
+        selectedType: nextType,
+      }, 'user_delete')
+    })
   },
 
   deleteSelected: () => {
@@ -917,6 +967,14 @@ export const useCanvasStore = create<CanvasState>((set, get) => ({
     if (selectedType === 'frame') {
       const frameId = selectedIds[0]
       get().deleteFrame(frameId)
+    } else if (selectedType === 'mixed') {
+      const idSet = new Set(selectedIds)
+      set((s) => withMutation(s, {
+        images: s.images.filter((im) => !idSet.has(im.id)),
+        texts: s.texts.filter((t) => !idSet.has(t.id)),
+        selectedIds: [],
+        selectedType: null,
+      }, 'user_delete'))
     } else if (selectedType === 'text') {
       const idSet = new Set(selectedIds)
       set((s) => withMutation(s, {
@@ -976,6 +1034,41 @@ export const useCanvasStore = create<CanvasState>((set, get) => ({
         texts: [...s.texts, ...newTexts],
         selectedIds: [newFrameId],
         selectedType: 'frame',
+      }))
+      return
+    }
+
+    if (selectedType === 'mixed') {
+      const idSet = new Set(selectedIds)
+      const dupImages: CanvasImage[] = images
+        .filter((im) => idSet.has(im.id))
+        .map((im) => ({
+          ...im,
+          id: 'img-' + Math.random().toString(36).slice(2, 10),
+          x: im.x + 30,
+          y: im.y + 30,
+          pageId: activePageId,
+        }))
+      const dupTexts: CanvasText[] = texts
+        .filter((t) => idSet.has(t.id))
+        .map((t) => ({
+          ...t,
+          id: 'txt-' + Math.random().toString(36).slice(2, 10),
+          x: t.x + 30,
+          y: t.y + 30,
+          pageId: activePageId,
+        }))
+      set((s) => withMutation(s, {
+        images: [...s.images, ...dupImages],
+        texts: [...s.texts, ...dupTexts],
+        selectedIds: [...dupImages.map((d) => d.id), ...dupTexts.map((d) => d.id)],
+        selectedType: dupImages.length > 0 && dupTexts.length > 0
+          ? 'mixed'
+          : dupImages.length > 0
+            ? 'image'
+            : dupTexts.length > 0
+              ? 'text'
+              : null,
       }))
       return
     }
@@ -1122,19 +1215,33 @@ export const useCanvasStore = create<CanvasState>((set, get) => ({
   },
 
   alignSelected: (type) => {
-    const { selectedIds, images } = get()
+    const { selectedIds, images, texts } = get()
     if (selectedIds.length <= 1) return
-    recordHistory(get)
 
     const idSet = new Set(selectedIds)
-    const targets = images.filter((im) => idSet.has(im.id))
+    const targets: Array<{ kind: 'image' | 'text'; id: string; x: number; y: number; width: number; height: number }> = [
+      ...images
+        .filter((im) => idSet.has(im.id))
+        .map((im) => ({ kind: 'image' as const, id: im.id, x: im.x, y: im.y, width: im.width, height: im.height })),
+      ...(texts || [])
+        .filter((t) => idSet.has(t.id))
+        .map((t) => {
+          const b = getTextBoundingBox(t)
+          return { kind: 'text' as const, id: t.id, x: b.x, y: b.y, width: b.width, height: b.height }
+        }),
+    ]
+    if (targets.length < 2) return
+    recordHistory(get)
 
     const minX = Math.min(...targets.map((t) => t.x))
     const maxX = Math.max(...targets.map((t) => t.x + t.width))
     const minY = Math.min(...targets.map((t) => t.y))
     const maxY = Math.max(...targets.map((t) => t.y + t.height))
 
-    const patches = targets.map((t) => {
+    const imagePatches: { id: string; patch: Partial<CanvasImage> }[] = []
+    const textPatches: { id: string; patch: Partial<CanvasText> }[] = []
+
+    for (const t of targets) {
       let nextX = t.x
       let nextY = t.y
       if (type === 'left') nextX = minX
@@ -1143,19 +1250,37 @@ export const useCanvasStore = create<CanvasState>((set, get) => ({
       if (type === 'top') nextY = minY
       if (type === 'middle') nextY = minY + (maxY - minY) / 2 - t.height / 2
       if (type === 'bottom') nextY = maxY - t.height
-      return { id: t.id, patch: { x: nextX, y: nextY } }
-    })
+      const patch = { x: Math.round(nextX), y: Math.round(nextY) }
+      if (t.kind === 'image') imagePatches.push({ id: t.id, patch })
+      else textPatches.push({ id: t.id, patch })
+    }
 
-    get().updateImages(patches)
+    get().updateSelectionItems(imagePatches, textPatches)
+    if (imagePatches.length > 0) get().recalcFrameAttachment('image', imagePatches.map((p) => p.id))
+    if (textPatches.length > 0) get().recalcFrameAttachment('text', textPatches.map((p) => p.id))
   },
 
   distributeSelected: (type) => {
-    const { selectedIds, images } = get()
+    const { selectedIds, images, texts } = get()
     if (selectedIds.length < 3) return
-    recordHistory(get)
 
     const idSet = new Set(selectedIds)
-    const targets = images.filter((im) => idSet.has(im.id))
+    const targets: Array<{ kind: 'image' | 'text'; id: string; x: number; y: number; width: number; height: number }> = [
+      ...images
+        .filter((im) => idSet.has(im.id))
+        .map((im) => ({ kind: 'image' as const, id: im.id, x: im.x, y: im.y, width: im.width, height: im.height })),
+      ...(texts || [])
+        .filter((t) => idSet.has(t.id))
+        .map((t) => {
+          const b = getTextBoundingBox(t)
+          return { kind: 'text' as const, id: t.id, x: b.x, y: b.y, width: b.width, height: b.height }
+        }),
+    ]
+    if (targets.length < 3) return
+    recordHistory(get)
+
+    const imagePatches: { id: string; patch: Partial<CanvasImage> }[] = []
+    const textPatches: { id: string; patch: Partial<CanvasText> }[] = []
 
     if (type === 'horizontal') {
       const sorted = [...targets].sort((a, b) => a.x - b.x)
@@ -1166,12 +1291,12 @@ export const useCanvasStore = create<CanvasState>((set, get) => ({
       const gap = (totalSpan - totalWidths) / (sorted.length - 1)
 
       let currentX = first.x
-      const patches = sorted.map((item) => {
-        const patch = { id: item.id, patch: { x: Math.round(currentX) } }
+      for (const item of sorted) {
+        const patch = { x: Math.round(currentX) }
+        if (item.kind === 'image') imagePatches.push({ id: item.id, patch })
+        else textPatches.push({ id: item.id, patch })
         currentX += item.width + gap
-        return patch
-      })
-      get().updateImages(patches)
+      }
     } else {
       const sorted = [...targets].sort((a, b) => a.y - b.y)
       const first = sorted[0]
@@ -1181,47 +1306,63 @@ export const useCanvasStore = create<CanvasState>((set, get) => ({
       const gap = (totalSpan - totalHeights) / (sorted.length - 1)
 
       let currentY = first.y
-      const patches = sorted.map((item) => {
-        const patch = { id: item.id, patch: { y: Math.round(currentY) } }
+      for (const item of sorted) {
+        const patch = { y: Math.round(currentY) }
+        if (item.kind === 'image') imagePatches.push({ id: item.id, patch })
+        else textPatches.push({ id: item.id, patch })
         currentY += item.height + gap
-        return patch
-      })
-      get().updateImages(patches)
+      }
     }
+
+    get().updateSelectionItems(imagePatches, textPatches)
+    if (imagePatches.length > 0) get().recalcFrameAttachment('image', imagePatches.map((p) => p.id))
+    if (textPatches.length > 0) get().recalcFrameAttachment('text', textPatches.map((p) => p.id))
   },
 
   tidyUpSelected: (mode, gap = 24) => {
-    const { selectedIds, images } = get()
+    const { selectedIds, images, texts } = get()
     if (selectedIds.length < 2) return
-    recordHistory(get)
 
     const idSet = new Set(selectedIds)
-    const targets = images.filter((im) => idSet.has(im.id))
+    const targets: Array<{ kind: 'image' | 'text'; id: string; x: number; y: number; width: number; height: number }> = [
+      ...images
+        .filter((im) => idSet.has(im.id))
+        .map((im) => ({ kind: 'image' as const, id: im.id, x: im.x, y: im.y, width: im.width, height: im.height })),
+      ...(texts || [])
+        .filter((t) => idSet.has(t.id))
+        .map((t) => {
+          const b = getTextBoundingBox(t)
+          return { kind: 'text' as const, id: t.id, x: b.x, y: b.y, width: b.width, height: b.height }
+        }),
+    ]
     if (targets.length < 2) return
+    recordHistory(get)
 
     const minX = Math.min(...targets.map((t) => t.x))
     const minY = Math.min(...targets.map((t) => t.y))
+    const imagePatches: { id: string; patch: Partial<CanvasImage> }[] = []
+    const textPatches: { id: string; patch: Partial<CanvasText> }[] = []
 
     if (mode === 'horizontal') {
       // 从左到右次序排列，顶端对齐，统一固定间距
       const sorted = [...targets].sort((a, b) => a.x + a.width / 2 - (b.x + b.width / 2))
       let currentX = minX
-      const patches = sorted.map((item) => {
-        const patch = { id: item.id, patch: { x: Math.round(currentX), y: minY } }
+      for (const item of sorted) {
+        const patch = { x: Math.round(currentX), y: Math.round(minY) }
+        if (item.kind === 'image') imagePatches.push({ id: item.id, patch })
+        else textPatches.push({ id: item.id, patch })
         currentX += item.width + gap
-        return patch
-      })
-      get().updateImages(patches)
+      }
     } else if (mode === 'vertical') {
       // 从上到下次序排列，左侧对齐，统一固定间距
       const sorted = [...targets].sort((a, b) => a.y + a.height / 2 - (b.y + b.height / 2))
       let currentY = minY
-      const patches = sorted.map((item) => {
-        const patch = { id: item.id, patch: { x: minX, y: Math.round(currentY) } }
+      for (const item of sorted) {
+        const patch = { x: Math.round(minX), y: Math.round(currentY) }
+        if (item.kind === 'image') imagePatches.push({ id: item.id, patch })
+        else textPatches.push({ id: item.id, patch })
         currentY += item.height + gap
-        return patch
-      })
-      get().updateImages(patches)
+      }
     } else if (mode === 'grid') {
       // 类似 Figma / Photoshop Tidy Up：网格矩阵排列
       const count = targets.length
@@ -1234,7 +1375,6 @@ export const useCanvasStore = create<CanvasState>((set, get) => ({
 
       let currentX = minX
       let currentY = minY
-      const patches: { id: string; patch: Partial<CanvasImage> }[] = []
 
       for (let r = 0; r < Math.ceil(count / cols); r++) {
         const rowItems = sorted.slice(r * cols, (r + 1) * cols)
@@ -1242,42 +1382,52 @@ export const useCanvasStore = create<CanvasState>((set, get) => ({
         currentX = minX
 
         for (const item of rowItems) {
-          patches.push({
-            id: item.id,
-            patch: { x: Math.round(currentX), y: Math.round(currentY) },
-          })
+          const patch = { x: Math.round(currentX), y: Math.round(currentY) }
+          if (item.kind === 'image') imagePatches.push({ id: item.id, patch })
+          else textPatches.push({ id: item.id, patch })
           currentX += item.width + gap
         }
         currentY += maxRowH + gap
       }
-
-      get().updateImages(patches)
     }
 
-    get().recalcFrameAttachment('image', targets.map((t) => t.id))
+    get().updateSelectionItems(imagePatches, textPatches)
+    if (imagePatches.length > 0) get().recalcFrameAttachment('image', imagePatches.map((p) => p.id))
+    if (textPatches.length > 0) get().recalcFrameAttachment('text', textPatches.map((p) => p.id))
   },
 
   toggleLockSelected: () => {
-    const { selectedIds, images } = get()
+    const { selectedIds, images, texts } = get()
     if (selectedIds.length === 0) return
     recordHistory(get)
     const idSet = new Set(selectedIds)
-    const targets = images.filter((im) => idSet.has(im.id))
-    const anyUnlocked = targets.some((im) => !im.locked)
-    const patches = targets.map((im) => ({
-      id: im.id,
-      patch: { locked: anyUnlocked },
-    }))
-    get().updateImages(patches)
+    const targetImages = images.filter((im) => idSet.has(im.id))
+    const targetTexts = (texts || []).filter((t) => idSet.has(t.id))
+    const anyUnlocked = targetImages.some((im) => !im.locked) || targetTexts.some((t) => !t.locked)
+    get().updateSelectionItems(
+      targetImages.map((im) => ({ id: im.id, patch: { locked: anyUnlocked } })),
+      targetTexts.map((t) => ({ id: t.id, patch: { locked: anyUnlocked } })),
+    )
   },
 
   selectAll: () => {
-    const { activePageId, images, frames } = get()
+    const { activePageId, images, texts, frames } = get()
     const pageImages = images.filter((im) => im.pageId === activePageId)
-    if (pageImages.length > 0) {
+    const pageTexts = texts.filter((t) => t.pageId === activePageId)
+    if (pageImages.length > 0 && pageTexts.length > 0) {
+      set({
+        selectedIds: [...pageImages.map((im) => im.id), ...pageTexts.map((t) => t.id)],
+        selectedType: 'mixed',
+      })
+    } else if (pageImages.length > 0) {
       set({
         selectedIds: pageImages.map((im) => im.id),
         selectedType: 'image',
+      })
+    } else if (pageTexts.length > 0) {
+      set({
+        selectedIds: pageTexts.map((t) => t.id),
+        selectedType: 'text',
       })
     } else {
       const pageFrames = frames.filter((f) => f.pageId === activePageId)
@@ -1299,11 +1449,25 @@ export const useCanvasStore = create<CanvasState>((set, get) => ({
 
   toggleSelected: (id, type) =>
     set((s) => {
+      if (type === 'frame' || s.selectedType === 'frame') {
+        const exists = s.selectedType === type && s.selectedIds.includes(id)
+        const nextIds = exists ? s.selectedIds.filter((i) => i !== id) : [id]
+        return {
+          selectedIds: nextIds,
+          selectedType: nextIds.length > 0 ? type : null,
+        }
+      }
       const exists = s.selectedIds.includes(id)
-      let nextIds = exists ? s.selectedIds.filter((i) => i !== id) : [...s.selectedIds, id]
+      const nextIds = exists ? s.selectedIds.filter((i) => i !== id) : [...s.selectedIds, id]
+      if (nextIds.length === 0) {
+        return { selectedIds: [], selectedType: null }
+      }
+      const hasImage = nextIds.some((selId) => s.images.some((im) => im.id === selId))
+      const hasText = nextIds.some((selId) => s.texts.some((t) => t.id === selId))
+      const nextType = hasImage && hasText ? 'mixed' : hasImage ? 'image' : hasText ? 'text' : type
       return {
         selectedIds: nextIds,
-        selectedType: nextIds.length > 0 ? type : null,
+        selectedType: nextType,
       }
     }),
 

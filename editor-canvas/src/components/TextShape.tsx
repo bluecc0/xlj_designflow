@@ -5,6 +5,7 @@ import { useCanvasStore } from '../store/canvasStore'
 import { calculateSnap, getSnapTargets } from '../utils/snapping'
 import { useSnapStore } from '../store/snapStore'
 import { useHistoryStore } from '../store/historyStore'
+import { getTextBoundingBox } from '../utils/textBounds'
 
 interface Props {
   text: CanvasText
@@ -23,6 +24,7 @@ function TextShapeInner({
 }: Props) {
   const zoom = useViewportStore((s) => s.zoom)
   const updateText = useCanvasStore((s) => s.updateText)
+  const updateSelectionItems = useCanvasStore((s) => s.updateSelectionItems)
   const deleteText = useCanvasStore((s) => s.deleteText)
 
   const [isEditing, setIsEditing] = useState(isEditingDefault)
@@ -74,14 +76,44 @@ function TextShapeInner({
       onSelect(false)
     }
 
-    // 准备拖拽
+    // 准备拖拽（支持单文本、多文本及图文混合整体拖拽）
     const startClientX = e.clientX
     const startClientY = e.clientY
-    const startX = text.x
-    const startY = text.y
-    const textWidth = Math.max(40, (text.text?.length || 2) * (text.fontSize || 16) * 0.8)
-    const textHeight = Math.max(24, (text.fontSize || 16) * (text.lineHeight || 1.3))
-    const snapTargets = getSnapTargets([text.id], text.pageId)
+    const { selectedIds, selectedType, images, texts } = useCanvasStore.getState()
+    const isMulti = isSelected && (selectedType === 'text' || selectedType === 'mixed') && selectedIds.length > 1
+    const targetTexts = isMulti
+      ? texts.filter((t) => selectedIds.includes(t.id))
+      : [text]
+    const targetImages = isMulti && selectedType === 'mixed'
+      ? images.filter((im) => selectedIds.includes(im.id))
+      : []
+    const targetTextIds = targetTexts.map((t) => t.id)
+    const targetImageIds = targetImages.map((im) => im.id)
+    const targetIds = [...targetImageIds, ...targetTextIds]
+    const initialTextPositions = targetTexts.map((t) => ({ id: t.id, x: t.x, y: t.y }))
+    const initialImagePositions = targetImages.map((im) => ({ id: im.id, x: im.x, y: im.y }))
+
+    let baseMinX = Infinity
+    let baseMinY = Infinity
+    let baseMaxX = -Infinity
+    let baseMaxY = -Infinity
+    for (const im of targetImages) {
+      baseMinX = Math.min(baseMinX, im.x)
+      baseMinY = Math.min(baseMinY, im.y)
+      baseMaxX = Math.max(baseMaxX, im.x + im.width)
+      baseMaxY = Math.max(baseMaxY, im.y + im.height)
+    }
+    for (const t of targetTexts) {
+      const b = getTextBoundingBox(t)
+      baseMinX = Math.min(baseMinX, b.x)
+      baseMinY = Math.min(baseMinY, b.y)
+      baseMaxX = Math.max(baseMaxX, b.x + b.width)
+      baseMaxY = Math.max(baseMaxY, b.y + b.height)
+    }
+    const baseBoxWidth = Math.max(1, baseMaxX - baseMinX)
+    const baseBoxHeight = Math.max(1, baseMaxY - baseMinY)
+
+    const snapTargets = getSnapTargets(targetIds, text.pageId)
     let hasMoved = false
     const snapshotBeforeDrag = useCanvasStore.getState().getDocument()
     let hasRecordedHistory = false
@@ -99,26 +131,44 @@ function TextShapeInner({
         const rawDx = (moveEvt.clientX - startClientX) / zoom
         const rawDy = (moveEvt.clientY - startClientY) / zoom
 
-        let finalX = startX + rawDx
-        let finalY = startY + rawDy
+        let effectiveDx = rawDx
+        let effectiveDy = rawDy
 
         if (!moveEvt.altKey) {
           const snap = calculateSnap(
-            { id: text.id, x: finalX, y: finalY, width: textWidth, height: textHeight },
+            {
+              id: targetIds.length === 1 ? targetIds[0] : undefined,
+              x: baseMinX + rawDx,
+              y: baseMinY + rawDy,
+              width: baseBoxWidth,
+              height: baseBoxHeight,
+            },
             snapTargets,
             zoom
           )
           useSnapStore.getState().setSnapLines(snap.lines)
-          finalX = snap.snappedX
-          finalY = snap.snappedY
+          effectiveDx = snap.snappedX - baseMinX
+          effectiveDy = snap.snappedY - baseMinY
         } else {
           useSnapStore.getState().clearSnapLines()
         }
 
-        updateText(text.id, {
-          x: Math.round(finalX),
-          y: Math.round(finalY),
-        })
+        updateSelectionItems(
+          initialImagePositions.map((pos) => ({
+            id: pos.id,
+            patch: {
+              x: Math.round(pos.x + effectiveDx),
+              y: Math.round(pos.y + effectiveDy),
+            },
+          })),
+          initialTextPositions.map((pos) => ({
+            id: pos.id,
+            patch: {
+              x: Math.round(pos.x + effectiveDx),
+              y: Math.round(pos.y + effectiveDy),
+            },
+          })),
+        )
       }
     }
 
@@ -127,7 +177,12 @@ function TextShapeInner({
       window.removeEventListener('mouseup', onMouseUp)
       useSnapStore.getState().clearSnapLines()
       if (hasMoved) {
-        useCanvasStore.getState().recalcFrameAttachment('text', [text.id])
+        if (targetImageIds.length > 0) {
+          useCanvasStore.getState().recalcFrameAttachment('image', targetImageIds)
+        }
+        if (targetTextIds.length > 0) {
+          useCanvasStore.getState().recalcFrameAttachment('text', targetTextIds)
+        }
       }
     }
 

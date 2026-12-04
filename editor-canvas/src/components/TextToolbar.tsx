@@ -2,6 +2,7 @@ import React, { useState, useRef, useEffect } from 'react'
 import { useCanvasStore } from '../store/canvasStore'
 import { useViewportStore } from '../store/viewportStore'
 import type { CanvasText } from '../types'
+import { getTextBoundingBox } from '../utils/textBounds'
 
 const FONT_SIZE_PRESETS = [12, 14, 16, 18, 20, 24, 28, 32, 36, 40, 48, 64, 72, 96]
 
@@ -79,12 +80,11 @@ export function TextToolbar() {
   let maxY = -Infinity
 
   for (const txt of selectedTexts) {
-    const w = txt.width || 120
-    const h = txt.height || (txt.fontSize || 24) * 1.5
-    minX = Math.min(minX, txt.x)
-    minY = Math.min(minY, txt.y)
-    maxX = Math.max(maxX, txt.x + w)
-    maxY = Math.max(maxY, txt.y + h)
+    const b = getTextBoundingBox(txt)
+    minX = Math.min(minX, b.x)
+    minY = Math.min(minY, b.y)
+    maxX = Math.max(maxX, b.x + b.width)
+    maxY = Math.max(maxY, b.y + b.height)
   }
 
   if (minX === Infinity) return null

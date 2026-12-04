@@ -16,6 +16,7 @@ import {
 } from './utils/pendingPlaceholders'
 import { TextShape } from './components/TextShape'
 import { SelectionOverlay } from './components/SelectionOverlay'
+import { getTextBoundingBox } from './utils/textBounds'
 import { CanvasZoomBar } from './components/CanvasZoomBar'
 import { Minimap } from './components/Minimap'
 import { TopBar } from './components/TopBar'
@@ -1311,8 +1312,25 @@ export function App() {
           })
           .map((im) => im.id)
 
-        if (hitImageIds.length > 0) {
+        const pageTexts = (texts || []).filter((t) => t.pageId === activePageId)
+        const hitTextIds = pageTexts
+          .filter((t) => {
+            const b = getTextBoundingBox(t)
+            return !(
+              b.x + b.width < topLeft.x ||
+              b.x > bottomRight.x ||
+              b.y + b.height < topLeft.y ||
+              b.y > bottomRight.y
+            )
+          })
+          .map((t) => t.id)
+
+        if (hitImageIds.length > 0 && hitTextIds.length > 0) {
+          setSelected([...hitImageIds, ...hitTextIds], 'mixed')
+        } else if (hitImageIds.length > 0) {
           setSelected(hitImageIds, 'image')
+        } else if (hitTextIds.length > 0) {
+          setSelected(hitTextIds, 'text')
         }
       }
 
@@ -1783,7 +1801,7 @@ export function App() {
   useEffect(() => {
     if (!snapshotHydratedRef.current) return
 
-    if (selectedType === 'image' && selectedIds.length > 0) {
+    if ((selectedType === 'image' || selectedType === 'mixed') && selectedIds.length > 0) {
       const selectedImages = images.filter((im) => im.pageId === activePageId && selectedIds.includes(im.id))
       if (selectedImages.length > 0) {
         const payload = selectedImages.map((im, idx) => ({
@@ -1825,10 +1843,18 @@ export function App() {
     outpaintingPlan.error = outpaintingConfigError || outpaintingSourceError
   }
 
-  // 单选中的第一张图片（用于挂载控制手柄）
+  // 选中的图片与文本（单图、多图及图文混合选区均挂载变换拉伸手柄）
+  const selectedOverlayImages =
+    selectedType === 'image' || selectedType === 'mixed'
+      ? currentImages.filter((im) => selectedIds.includes(im.id))
+      : []
+  const selectedOverlayTexts =
+    selectedType === 'mixed'
+      ? currentTexts.filter((t) => selectedIds.includes(t.id))
+      : []
   const singleSelectedImage =
-    selectedType === 'image' && selectedIds.length === 1
-      ? currentImages.find((im) => im.id === selectedIds[0])
+    selectedOverlayImages.length === 1 && selectedOverlayTexts.length === 0
+      ? selectedOverlayImages[0]
       : null
 
   // 抓手或平移交互模式（在此模式下子图元不截断点击与移动事件，支持画布全局统一抓取）
@@ -1952,7 +1978,7 @@ export function App() {
           <div key={im.id} style={{ pointerEvents: isHandOrPanMode ? 'none' : 'auto' }}>
             <ImageShape
               image={im}
-              isSelected={selectedType === 'image' && selectedIds.includes(im.id)}
+              isSelected={(selectedType === 'image' || selectedType === 'mixed') && selectedIds.includes(im.id)}
               isSingleSelected={selectedType === 'image' && selectedIds.length === 1 && selectedIds[0] === im.id}
               revealOnLoad={Boolean(freshRevealIds[im.id])}
               onRevealComplete={() => {
@@ -2060,7 +2086,7 @@ export function App() {
           <div key={txt.id} style={{ pointerEvents: isHandOrPanMode ? 'none' : 'auto' }}>
             <TextShape
               text={txt}
-              isSelected={selectedType === 'text' && selectedIds.includes(txt.id)}
+              isSelected={(selectedType === 'text' || selectedType === 'mixed') && selectedIds.includes(txt.id)}
               onSelect={(isShift) => {
                 if (outpaintingImageIdRef.current) {
                   handleCancelOutpainting()
@@ -2093,21 +2119,22 @@ export function App() {
         {/* 智能磁吸辅助线（位于世界坐标系） */}
         <SnapGuides />
 
-        {/* 单选中图片的变换拉伸手柄 Overlay */}
-        {singleSelectedImage && !outpaintingImageId && !quickEditImage && (
+        {/* 单图 / 多图 / 图文混合选区的变换拉伸手柄 Overlay */}
+        {selectedOverlayImages.length > 0 && !outpaintingImageId && !quickEditImage && (
           <div style={{ pointerEvents: isHandOrPanMode ? 'none' : 'auto' }}>
             <SelectionOverlay
-              image={singleSelectedImage}
-              onDoubleClick={() => {
+              images={selectedOverlayImages}
+              texts={selectedOverlayTexts}
+              onDoubleClick={singleSelectedImage ? () => {
                 setQuickEditImage(singleSelectedImage)
                 setQuickEditMarkers([])
-              }}
+              } : undefined}
               onContextMenu={(e) => {
                 setContextMenu({
                   visible: true,
                   x: e.clientX,
                   y: e.clientY,
-                  targetId: singleSelectedImage.id,
+                  targetId: singleSelectedImage ? singleSelectedImage.id : selectedOverlayImages[0].id,
                   targetType: 'image',
                 })
               }}
