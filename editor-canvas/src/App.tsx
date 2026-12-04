@@ -250,6 +250,7 @@ export function App() {
   const [compareImages, setCompareImages] = useState<[CanvasImage, CanvasImage] | null>(null)
   const [publishInspirationImages, setPublishInspirationImages] = useState<CanvasImage[] | null>(null)
   const [quickEditImage, setQuickEditImage] = useState<CanvasImage | null>(null)
+  const [editingTextId, setEditingTextId] = useState<string | null>(null)
   const [quickEditMarkers, setQuickEditMarkers] = useState<QuickEditMarker[]>([])
   const [quickEditToast, setQuickEditToast] = useState<string | null>(null)
   const [isQuickEditSubmitting, setIsQuickEditSubmitting] = useState(false)
@@ -1843,15 +1844,17 @@ export function App() {
     outpaintingPlan.error = outpaintingConfigError || outpaintingSourceError
   }
 
-  // 选中的图片与文本（单图、多图及图文混合选区均挂载变换拉伸手柄）
+  // 选中的图片与文本（单图、多图、纯多选文本及图文混合选区均挂载变换拉伸手柄）
   const selectedOverlayImages =
     selectedType === 'image' || selectedType === 'mixed'
       ? currentImages.filter((im) => selectedIds.includes(im.id))
       : []
   const selectedOverlayTexts =
-    selectedType === 'mixed'
+    selectedType === 'mixed' || (selectedType === 'text' && selectedIds.length > 1)
       ? currentTexts.filter((t) => selectedIds.includes(t.id))
       : []
+  const showSelectionOverlay =
+    selectedOverlayImages.length > 0 || selectedOverlayTexts.length > 1
   const singleSelectedImage =
     selectedOverlayImages.length === 1 && selectedOverlayTexts.length === 0
       ? selectedOverlayImages[0]
@@ -2087,6 +2090,8 @@ export function App() {
             <TextShape
               text={txt}
               isSelected={(selectedType === 'text' || selectedType === 'mixed') && selectedIds.includes(txt.id)}
+              forceEdit={editingTextId === txt.id}
+              onEditingEnd={() => setEditingTextId((cur) => (cur === txt.id ? null : cur))}
               onSelect={(isShift) => {
                 if (outpaintingImageIdRef.current) {
                   handleCancelOutpainting()
@@ -2119,8 +2124,8 @@ export function App() {
         {/* 智能磁吸辅助线（位于世界坐标系） */}
         <SnapGuides />
 
-        {/* 单图 / 多图 / 图文混合选区的变换拉伸手柄 Overlay */}
-        {selectedOverlayImages.length > 0 && !outpaintingImageId && !quickEditImage && (
+        {/* 单图 / 多图 / 纯多选文本 / 图文混合选区的变换拉伸手柄 Overlay */}
+        {showSelectionOverlay && !outpaintingImageId && !quickEditImage && (
           <div style={{ pointerEvents: isHandOrPanMode ? 'none' : 'auto' }}>
             <SelectionOverlay
               images={selectedOverlayImages}
@@ -2129,13 +2134,24 @@ export function App() {
                 setQuickEditImage(singleSelectedImage)
                 setQuickEditMarkers([])
               } : undefined}
+              onDoubleClickImage={(im) => {
+                setSelected([im.id], 'image')
+                setQuickEditImage(im)
+                setQuickEditMarkers([])
+              }}
+              onDoubleClickText={(txt) => {
+                setSelected([txt.id], 'text')
+                setEditingTextId(txt.id)
+              }}
               onContextMenu={(e) => {
+                const targetImage = singleSelectedImage || selectedOverlayImages[0]
+                const targetText = selectedOverlayTexts[0]
                 setContextMenu({
                   visible: true,
                   x: e.clientX,
                   y: e.clientY,
-                  targetId: singleSelectedImage ? singleSelectedImage.id : selectedOverlayImages[0].id,
-                  targetType: 'image',
+                  targetId: targetImage ? targetImage.id : (targetText?.id ?? null),
+                  targetType: targetImage ? 'image' : 'text',
                 })
               }}
             />

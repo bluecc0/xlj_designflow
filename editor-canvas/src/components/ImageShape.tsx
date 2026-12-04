@@ -50,7 +50,8 @@ function ImageShapeInner({
       onSelect(false)
     }
 
-    // 开始拖拽准备
+    // 开始拖拽准备（跳过已锁定图元）
+    if (image.locked) return
     const startClientX = e.clientX
     const startClientY = e.clientY
     let hasMoved = false
@@ -61,10 +62,10 @@ function ImageShapeInner({
     const { selectedIds, selectedType, images, texts } = useCanvasStore.getState()
     const isMulti = isSelected && (selectedType === 'image' || selectedType === 'mixed') && selectedIds.length > 1
     const targetImages = isMulti
-      ? images.filter((im) => selectedIds.includes(im.id))
+      ? images.filter((im) => selectedIds.includes(im.id) && !im.locked)
       : [image]
     const targetTexts = isMulti && selectedType === 'mixed'
-      ? texts.filter((t) => selectedIds.includes(t.id))
+      ? texts.filter((t) => selectedIds.includes(t.id) && !t.locked)
       : []
     const targetImageIds = targetImages.map((im) => im.id)
     const targetTextIds = targetTexts.map((t) => t.id)

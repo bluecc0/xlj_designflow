@@ -12,6 +12,8 @@ interface Props {
   texts?: CanvasText[]
   onContextMenu?: (e: React.MouseEvent) => void
   onDoubleClick?: () => void
+  onDoubleClickImage?: (image: CanvasImage) => void
+  onDoubleClickText?: (text: CanvasText) => void
 }
 
 const HANDLES: { pos: ResizeHandle; cursor: string; x: string; y: string }[] = [
@@ -42,7 +44,14 @@ interface InitialTextSnapshot {
   fontSize: number
 }
 
-export function SelectionOverlay({ images, texts = [], onContextMenu, onDoubleClick }: Props) {
+export function SelectionOverlay({
+  images,
+  texts = [],
+  onContextMenu,
+  onDoubleClick,
+  onDoubleClickImage,
+  onDoubleClickText,
+}: Props) {
   const zoom = useViewportStore((s) => s.zoom)
   const screenToCanvas = useViewportStore((s) => s.screenToCanvas)
   const updateImage = useCanvasStore((s) => s.updateImage)
@@ -111,6 +120,10 @@ export function SelectionOverlay({ images, texts = [], onContextMenu, onDoubleCl
   const boxW = Math.max(1, maxX - minX)
   const boxH = Math.max(1, maxY - minY)
 
+  const unlockedImages = images.filter((im) => !im.locked)
+  const unlockedTexts = texts.filter((t) => !t.locked)
+  const hasMovableItems = unlockedImages.length > 0 || unlockedTexts.length > 0
+
   const captureDragStart = (e: React.MouseEvent) => {
     dragStartRef.current = {
       clientX: e.clientX,
@@ -122,14 +135,14 @@ export function SelectionOverlay({ images, texts = [], onContextMenu, onDoubleCl
       aspect: boxW / boxH,
       pageId,
       isSingleImage,
-      initialImages: images.map((im) => ({
+      initialImages: unlockedImages.map((im) => ({
         id: im.id,
         x: im.x,
         y: im.y,
         width: im.width,
         height: im.height,
       })),
-      initialTexts: texts.map((txt) => {
+      initialTexts: unlockedTexts.map((txt) => {
         const b = getTextBoundingBox(txt)
         return {
           id: txt.id,
@@ -172,6 +185,7 @@ export function SelectionOverlay({ images, texts = [], onContextMenu, onDoubleCl
       return
     }
 
+    if (!hasMovableItems) return
     snapshotBeforeActionRef.current = useCanvasStore.getState().getDocument()
     hasRecordedActionRef.current = false
     captureDragStart(e)
@@ -182,6 +196,7 @@ export function SelectionOverlay({ images, texts = [], onContextMenu, onDoubleCl
   const handleResizeMouseDown = (handle: ResizeHandle, e: React.MouseEvent) => {
     if (e.button !== 0) return
     e.stopPropagation()
+    if (!hasMovableItems) return
     snapshotBeforeActionRef.current = useCanvasStore.getState().getDocument()
     hasRecordedActionRef.current = false
     captureDragStart(e)
@@ -353,7 +368,7 @@ export function SelectionOverlay({ images, texts = [], onContextMenu, onDoubleCl
 
     const onMouseUp = () => {
       const start = dragStartRef.current
-      if (isDragging) {
+      if (isDragging || activeHandle) {
         const imgIds = start.initialImages.map((im) => im.id)
         const txtIds = start.initialTexts.map((t) => t.id)
         if (imgIds.length > 0) {
@@ -394,9 +409,27 @@ export function SelectionOverlay({ images, texts = [], onContextMenu, onDoubleCl
       <div
         onMouseDown={handleMoveMouseDown}
         onDoubleClick={(e) => {
-          if (!isSingleImage) return
           e.stopPropagation()
-          onDoubleClick?.()
+          if (isSingleImage) {
+            onDoubleClick?.()
+            return
+          }
+          // 多选/图文混合时双击命中某个文本或图片，直接切入该图元的编辑态
+          const pt = screenToCanvas({ x: e.clientX, y: e.clientY })
+          for (let i = texts.length - 1; i >= 0; i -= 1) {
+            const b = getTextBoundingBox(texts[i])
+            if (pt.x >= b.x && pt.x <= b.x + b.width && pt.y >= b.y && pt.y <= b.y + b.height) {
+              onDoubleClickText?.(texts[i])
+              return
+            }
+          }
+          for (let i = images.length - 1; i >= 0; i -= 1) {
+            const im = images[i]
+            if (pt.x >= im.x && pt.x <= im.x + im.width && pt.y >= im.y && pt.y <= im.y + im.height) {
+              onDoubleClickImage?.(im)
+              return
+            }
+          }
         }}
         onContextMenu={(e) => {
           e.preventDefault()
@@ -436,8 +469,8 @@ export function SelectionOverlay({ images, texts = [], onContextMenu, onDoubleCl
         {Math.round(boxW)} × {Math.round(boxH)}
       </div>
 
-      {/* 8 个控制手柄（保持 8px 屏幕像素与清晰边框） */}
-      {HANDLES.map(({ pos, cursor, x, y }) => (
+      {/* 8 个控制手柄（保持 8px 屏幕像素与清晰边框；全锁定时隐藏） */}
+      {hasMovableItems && HANDLES.map(({ pos, cursor, x, y }) => (
         <div
           key={pos}
           onMouseDown={(e) => handleResizeMouseDown(pos, e)}

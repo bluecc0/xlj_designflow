@@ -851,11 +851,26 @@ export const useCanvasStore = create<CanvasState>((set, get) => ({
 
   deleteImage: (id) => {
     recordHistory(get)
-    set((s) => withMutation(s, {
-      images: s.images.filter((im) => im.id !== id),
-      selectedIds: s.selectedIds.filter((selId) => selId !== id),
-      selectedType: s.selectedIds.includes(id) && s.selectedIds.length === 1 ? null : s.selectedType,
-    }, 'user_delete'))
+    set((s) => {
+      const nextImages = s.images.filter((im) => im.id !== id)
+      const nextSelectedIds = s.selectedIds.filter((selId) => selId !== id)
+      const hasImg = nextSelectedIds.some((selId) => nextImages.some((im) => im.id === selId))
+      const hasTxt = nextSelectedIds.some((selId) => s.texts.some((t) => t.id === selId))
+      const nextType = nextSelectedIds.length === 0
+        ? null
+        : hasImg && hasTxt
+          ? 'mixed'
+          : hasImg
+            ? 'image'
+            : hasTxt
+              ? 'text'
+              : s.selectedType
+      return withMutation(s, {
+        images: nextImages,
+        selectedIds: nextSelectedIds,
+        selectedType: nextType,
+      }, 'user_delete')
+    })
   },
 
   // ─── 文本操作 ─────────────────────────────────────────────
@@ -1221,10 +1236,10 @@ export const useCanvasStore = create<CanvasState>((set, get) => ({
     const idSet = new Set(selectedIds)
     const targets: Array<{ kind: 'image' | 'text'; id: string; x: number; y: number; width: number; height: number }> = [
       ...images
-        .filter((im) => idSet.has(im.id))
+        .filter((im) => idSet.has(im.id) && !im.locked)
         .map((im) => ({ kind: 'image' as const, id: im.id, x: im.x, y: im.y, width: im.width, height: im.height })),
       ...(texts || [])
-        .filter((t) => idSet.has(t.id))
+        .filter((t) => idSet.has(t.id) && !t.locked)
         .map((t) => {
           const b = getTextBoundingBox(t)
           return { kind: 'text' as const, id: t.id, x: b.x, y: b.y, width: b.width, height: b.height }
@@ -1267,10 +1282,10 @@ export const useCanvasStore = create<CanvasState>((set, get) => ({
     const idSet = new Set(selectedIds)
     const targets: Array<{ kind: 'image' | 'text'; id: string; x: number; y: number; width: number; height: number }> = [
       ...images
-        .filter((im) => idSet.has(im.id))
+        .filter((im) => idSet.has(im.id) && !im.locked)
         .map((im) => ({ kind: 'image' as const, id: im.id, x: im.x, y: im.y, width: im.width, height: im.height })),
       ...(texts || [])
-        .filter((t) => idSet.has(t.id))
+        .filter((t) => idSet.has(t.id) && !t.locked)
         .map((t) => {
           const b = getTextBoundingBox(t)
           return { kind: 'text' as const, id: t.id, x: b.x, y: b.y, width: b.width, height: b.height }
@@ -1326,10 +1341,10 @@ export const useCanvasStore = create<CanvasState>((set, get) => ({
     const idSet = new Set(selectedIds)
     const targets: Array<{ kind: 'image' | 'text'; id: string; x: number; y: number; width: number; height: number }> = [
       ...images
-        .filter((im) => idSet.has(im.id))
+        .filter((im) => idSet.has(im.id) && !im.locked)
         .map((im) => ({ kind: 'image' as const, id: im.id, x: im.x, y: im.y, width: im.width, height: im.height })),
       ...(texts || [])
-        .filter((t) => idSet.has(t.id))
+        .filter((t) => idSet.has(t.id) && !t.locked)
         .map((t) => {
           const b = getTextBoundingBox(t)
           return { kind: 'text' as const, id: t.id, x: b.x, y: b.y, width: b.width, height: b.height }

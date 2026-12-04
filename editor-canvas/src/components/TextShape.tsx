@@ -11,6 +11,8 @@ interface Props {
   text: CanvasText
   isSelected: boolean
   isEditingDefault?: boolean
+  forceEdit?: boolean
+  onEditingEnd?: () => void
   onSelect: (isShift: boolean) => void
   onContextMenu?: (e: React.MouseEvent) => void
 }
@@ -19,6 +21,8 @@ function TextShapeInner({
   text,
   isSelected,
   isEditingDefault = false,
+  forceEdit = false,
+  onEditingEnd,
   onSelect,
   onContextMenu,
 }: Props) {
@@ -46,8 +50,15 @@ function TextShapeInner({
     }
   }, [isEditing])
 
+  useEffect(() => {
+    if (forceEdit) {
+      setIsEditing(true)
+    }
+  }, [forceEdit])
+
   const handleFinishEditing = () => {
     setIsEditing(false)
+    onEditingEnd?.()
     const trimmed = editingValue.trim()
     if (!trimmed) {
       // 如果完全清空则移除该文本
@@ -76,16 +87,17 @@ function TextShapeInner({
       onSelect(false)
     }
 
-    // 准备拖拽（支持单文本、多文本及图文混合整体拖拽）
+    // 准备拖拽（支持单文本、多文本及图文混合整体拖拽；跳过已锁定图元）
+    if (text.locked) return
     const startClientX = e.clientX
     const startClientY = e.clientY
     const { selectedIds, selectedType, images, texts } = useCanvasStore.getState()
     const isMulti = isSelected && (selectedType === 'text' || selectedType === 'mixed') && selectedIds.length > 1
     const targetTexts = isMulti
-      ? texts.filter((t) => selectedIds.includes(t.id))
+      ? texts.filter((t) => selectedIds.includes(t.id) && !t.locked)
       : [text]
     const targetImages = isMulti && selectedType === 'mixed'
-      ? images.filter((im) => selectedIds.includes(im.id))
+      ? images.filter((im) => selectedIds.includes(im.id) && !im.locked)
       : []
     const targetTextIds = targetTexts.map((t) => t.id)
     const targetImageIds = targetImages.map((im) => im.id)

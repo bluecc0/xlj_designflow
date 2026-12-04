@@ -279,12 +279,18 @@ export function calculateResizeSnap(
     }
   }
 
-  // 若需要等比约束且发生缩放
+  // 若需要等比约束且发生缩放（保持对角锚点不动，避免 nw/ne 拉伸时底边漂移）
   if (aspect && aspect > 0) {
     if (checkEast || checkWest) {
-      height = Math.round(width / aspect)
+      height = Math.max(30, Math.round(width / aspect))
+      if (checkNorth) {
+        y = bottom - height
+      }
     } else if (checkSouth || checkNorth) {
-      width = Math.round(height * aspect)
+      width = Math.max(30, Math.round(height * aspect))
+      if (checkWest) {
+        x = right - width
+      }
     }
   }
 
