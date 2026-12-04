@@ -136,6 +136,68 @@ test('actual Chat send branch reconciles a lost answer response before any secon
   assert.equal(reads, 3)
 })
 
+test('review regressions: empty SSE retries the waiting answer; completed answer clears the old target before the next message', async (t) => {
+  const start = chatSrc.indexOf("    if (agentEnabled && aiOptions.workflow !== 'ai-image') {")
+  const end = chatSrc.indexOf('    // ── 设为头像', start)
+  const apiSrc = fs.readFileSync(require.resolve('../src/api.js'), 'utf8')
+  for (const completed of [false, true]) {
+    await t.test(completed ? 'server completes before the first frame reaches the client' : 'empty successful SSE ends while server still awaits the answer', async () => {
+      const calls = [], applied = []
+      let clears = 0, followed = 0
+      const turnRef = { turnId: '', waitingTurnId: 'original_turn' }
+      const window = { location: { origin: 'http://test' }, dfError: () => {} }
+      let postCount = 0
+      const sandbox = {
+        Promise, Error, Boolean, Object, Number, FormData, TextDecoder,
+        window,
+        fetch: async (url, init) => {
+          if (init.method === 'POST') {
+            calls.push(url.replace('http://test', ''))
+            postCount++
+            if (postCount === 1) {
+              if (completed) throw new Error('lost first frame')
+              // Run the actual API stream reader: a 200 response with no events resolves.
+              return new Response('', { status: 200 })
+            }
+            const event = { seq: 12, type: completed ? 'turn.started' : 'input.answered', turn_id: completed ? 'new_turn' : 'original_turn' }
+            return new Response('data: ' + JSON.stringify(event) + '\n\n')
+          }
+          calls.push('snapshot')
+          return { ok: true, json: async () => completed ? {
+            events: [
+              { seq: 8, type: 'input.answered', turn_id: 'original_turn' },
+              { seq: 9, type: 'turn.finished', turn_id: 'original_turn' },
+            ], active_turn: null,
+          } : { events: [], active_turn: { id: 'original_turn', status: 'waiting_user' } } }
+        },
+        agentEnabled: true, aiOptions: { onDraftAccepted: () => { clears++ } },
+        agentSessionId: 's', agentLegacyReadonly: false, agentV3ConfigLoaded: true,
+        agentConfigResolverRef: { current: createAgentConfigResolver(async () => ({ enabled: true })) },
+        agentTurnRef: { current: turnRef },
+        agentStreamRef: { current: { followToken: 0, cursor: { sessionId: 's', floor: 7 } } },
+        refImages: [], text: 'yes', executionText: 'yes', activeSkill: '',
+        setIsLoading: () => {}, setMessages: () => {}, setAgentV3Available: () => {},
+        setAgentV3IsAdmin: () => {}, setAgentV3ConfigLoaded: () => {},
+        resetAgentCursor: () => {}, followAgentTurn: () => { followed++ },
+        applyAgentEvent: ev => { applied.push(ev.type); return ev.type === 'turn.finished' },
+        agent2Reduce: () => {}, prepareAgentSendTarget, reconcileAgentSubmission,
+      }
+      vm.runInNewContext(apiSrc + '\nthis.send = async function() {\n' + chatSrc.slice(start, end) + '\n};', sandbox)
+      await sandbox.send()
+      assert.deepEqual(calls, ['/agent3/turns/original_turn/answer', 'snapshot'], 'one POST followed by a read, never automatic replay')
+      assert.equal(turnRef.waitingTurnId, completed ? '' : 'original_turn')
+      assert.equal(clears, completed ? 1 : 0)
+      assert.equal(turnRef.uncertainSubmission, null)
+      if (completed) assert.deepEqual(applied, ['input.answered', 'turn.finished'])
+      await sandbox.send()
+      assert.equal(calls[2], completed ? '/agent3/sessions/s/messages' : '/agent3/turns/original_turn/answer')
+      assert.equal(clears, completed ? 2 : 1)
+      assert.equal(postCount, 2, 'only explicit user sends issue POST requests')
+      assert.ok(followed > 0)
+    })
+  }
+})
+
 test('legacy read-only send: first createAgent3Session timeout preserves legacy state and retry creates fresh v3 session instead of sending old v2 id', async () => {
   const resolver = createAgentConfigResolver(async () => ({ enabled: true, is_admin: false }))
 
