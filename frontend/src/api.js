@@ -415,18 +415,20 @@
     getAgent3Traces: function(sessionId) {
       return request('/agent3/sessions/' + encodeURIComponent(sessionId) + '/traces');
     },
-    sendAgent3Message: function(sessionId, message, refImages, onEvent, skill, characterIds, tables) {
+    sendAgent3Message: function(sessionId, message, refImages, onEvent, skill, characterIds, tables, requestId) {
       var form = new FormData();
       form.append('message', message || '');
+      if (requestId) form.append('request_id', requestId);
       if (skill) form.append('skill', skill);
       if (characterIds && characterIds.length) form.append('character_ids', JSON.stringify(characterIds));
       (refImages || []).forEach(function(item) { if (item && item.file) form.append('images', item.file); });
       (tables || []).forEach(function(file) { if (file) form.append('files', file); });
       return this.streamAgent2('/agent3/sessions/' + encodeURIComponent(sessionId) + '/messages', form, onEvent);
     },
-    answerAgent3: function(turnId, answer, onEvent, refImages, tables, choicePayload) {
+    answerAgent3: function(turnId, answer, onEvent, refImages, tables, choicePayload, requestId) {
       var form = new FormData();
       form.append('answer', answer || '');
+      if (requestId) form.append('request_id', requestId);
       if (choicePayload) form.append('choice_payload', JSON.stringify(choicePayload));
       (refImages || []).forEach(function(item) { if (item && item.file) form.append('images', item.file); });
       (tables || []).forEach(function(file) { if (file) form.append('files', file); });

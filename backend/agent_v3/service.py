@@ -392,6 +392,7 @@ def start_turn(
     skill: str = "",
     turn: dict[str, Any] | None = None,
     characters: list[dict[str, Any]] | None = None,
+    request_id: str = "",
 ) -> AsyncIterator[str]:
     turn = turn or claim_turn(user, session, text)
     session = store.get_session(session["id"], str(user["id"])) or session
@@ -401,6 +402,7 @@ def start_turn(
         "turn.started",
         {
             "text": text,
+            "request_id": request_id,
             "uploads": _upload_payload(uploads),
             **({"skill": skill} if skill else {}),
             **({"characters": characters} if characters else {}),
@@ -436,6 +438,7 @@ def resume_turn(
     choice_payload: dict[str, Any] | None = None,
     claimed: bool = False,
     uploads: list[dict[str, Any]] | None = None,
+    request_id: str = "",
 ) -> AsyncIterator[str]:
     pending = json.loads(turn.get("pending_json") or "{}")
     if not pending.get("call_id") or not (claimed or store.claim_answer(turn["id"], str(user["id"]))):
@@ -449,6 +452,7 @@ def resume_turn(
         "input.answered",
         {
             "answer": answer,
+            "request_id": request_id,
             **({"choice_payload": choice_payload} if choice_payload else {}),
             **({"uploads": _upload_payload(uploads)} if uploads else {}),
         },

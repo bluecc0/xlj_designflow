@@ -149,12 +149,14 @@ class AgentV3RuntimeAndRoutesTests(unittest.TestCase):
             patch.object(service, "model_factory", lambda sid=None, tid=None: FunctionModel(stream_function=sfn_ask)),
             patch.object(routes, "enforce_user_quota_http", lambda *a, **kw: None),
         ):
-            resp = self.client.post(f"/agent3/sessions/{sid}/messages", data={"message": "做个海报"})
+            resp = self.client.post(f"/agent3/sessions/{sid}/messages", data={"message": "做个海报", "request_id": "message_receipt_1"})
         self.assertEqual(resp.status_code, 200)
         self.assertIn("input.required", resp.text)
 
         # 4. Snapshot shows waiting_user turn
         snap = self.client.get(f"/agent3/sessions/{sid}").json()
+        started = next(ev for ev in snap["events"] if ev["type"] == "turn.started")
+        self.assertEqual(started["payload"]["request_id"], "message_receipt_1")
         self.assertEqual(snap["active_turn"]["status"], "waiting_user")
         turn_id = snap["active_turn"]["id"]
 
@@ -170,11 +172,15 @@ class AgentV3RuntimeAndRoutesTests(unittest.TestCase):
                 f"/agent3/turns/{turn_id}/answer",
                 data={
                     "answer": "跑鞋促销",
+                    "request_id": "answer_receipt_2",
                     "choice_payload": json.dumps({"choice_id": "opt_1", "label": "跑鞋促销"}, ensure_ascii=False),
                 },
             )
         self.assertEqual(ans.status_code, 200)
         self.assertIn("turn.finished", ans.text)
+        completed = self.client.get(f"/agent3/sessions/{sid}").json()
+        answered = next(ev for ev in completed["events"] if ev["type"] == "input.answered")
+        self.assertEqual(answered["payload"]["request_id"], "answer_receipt_2")
 
         # 6. Admin trace endpoint returns both channels & workspace
         traces = self.client.get(f"/agent3/sessions/{sid}/traces")

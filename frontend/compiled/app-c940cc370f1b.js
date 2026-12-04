@@ -8487,6 +8487,14 @@ const CHAT_INSPIRATION_CATEGORIES = [{
 
 const DEFAULT_COMPOSER_MODE = 'gpt-image-2.6';
 const NO_SKILLS = [];
+const createDraftAcceptance = function (draftRef, clear) {
+  var original = draftRef.current;
+  return function () {
+    if (draftRef.current !== original) return false;
+    clear();
+    return true;
+  };
+};
 const Composer = ({
   onSend,
   onStop,
@@ -8534,6 +8542,13 @@ const Composer = ({
   const [characterLimits, setCharacterLimits] = React.useState(null);
   const [characterLoading, setCharacterLoading] = React.useState(false);
   const [selectedCharacterIds, setSelectedCharacterIds] = React.useState([]);
+  const draftVersionRef = React.useRef(null);
+  const draftValues = [text, files, manualRefImages, canvasRefImages, selectedSkill, selectedMode, selectedWorkflow, selectedCharacterIds];
+  if (!draftVersionRef.current || draftValues.some(function (value, i) {
+    return value !== draftVersionRef.current[i];
+  })) {
+    draftVersionRef.current = draftValues;
+  }
   const [characterEditing, setCharacterEditing] = React.useState(null);
   const [skillMenuDismissed, setSkillMenuDismissed] = React.useState(false);
   const taRef = React.useRef(null);
@@ -9186,7 +9201,7 @@ const Composer = ({
       tables: tablesToSend.map(function (item) {
         return item.file;
       }),
-      onDraftAccepted: deferClearDraft ? clearDraft : null
+      onDraftAccepted: deferClearDraft ? createDraftAcceptance(draftVersionRef, clearDraft) : null
     });
     if (!deferClearDraft) {
       clearDraft();
@@ -11480,7 +11495,7 @@ const reconcileAgentSubmission = async function (opts) {
   var data = await opts.fetchSession(pending.sessionId, pending.afterSeq);
   var accepted = false;
   (data && data.events || []).forEach(function (ev) {
-    if (Number(ev.seq) > pending.afterSeq && (pending.mode === 'answer' ? ev.type === 'input.answered' && ev.turn_id === pending.waitingTurnId : ev.type === 'turn.started')) {
+    if (pending.requestId && ev.payload && ev.payload.request_id === pending.requestId && Number(ev.seq) > pending.afterSeq && (pending.mode === 'answer' ? ev.type === 'input.answered' && ev.turn_id === pending.waitingTurnId : ev.type === 'turn.started')) {
       accepted = true;
     }
     opts.onEvent(ev);
@@ -11492,7 +11507,7 @@ const reconcileAgentSubmission = async function (opts) {
   opts.turnRef.turnId = active && active.status === 'running' ? active.id : '';
   opts.turnRef.waitingTurnId = active && active.status === 'waiting_user' ? active.id : '';
   opts.turnRef.uncertainSubmission = null;
-  if (accepted && opts.onAccepted) opts.onAccepted();
+  if (accepted && (pending.onAccepted || opts.onAccepted)) (pending.onAccepted || opts.onAccepted)();
   return accepted;
 };
 
@@ -13453,17 +13468,19 @@ const Chat = ({
       agentTurnRef.current.turnId = '';
       var ended = false;
       var draftCleared = false;
+      var acceptSubmittedDraft = aiOptions && aiOptions.onDraftAccepted;
+      var requestId = window.crypto && window.crypto.randomUUID ? window.crypto.randomUUID() : String(Date.now()) + '-' + Math.random().toString(36).slice(2);
       var clearDraftOnce = function () {
         if (draftCleared) return;
         draftCleared = true;
-        if (aiOptions && typeof aiOptions.onDraftAccepted === 'function') {
-          aiOptions.onDraftAccepted();
+        if (typeof acceptSubmittedDraft === 'function') {
+          acceptSubmittedDraft();
         }
       };
       var onAgentEvent = function (ev) {
         // 仅在服务端明确接收并返回首个轮次事件（如 turn.started / input.answered）后再清空草稿，
         // 避免 POST 返回 503/409/400 时丢失用户待发文字、参考图或表格。
-        if (ev && (ev.type === 'turn.started' || ev.type === 'input.answered')) clearDraftOnce();
+        if (ev && ev.payload && ev.payload.request_id === requestId && (ev.type === 'turn.started' || ev.type === 'input.answered')) clearDraftOnce();
         if (applyAgentEvent(ev)) ended = true;
       };
       var streamError = null;
@@ -13534,19 +13551,25 @@ const Chat = ({
       sessionId = target.sessionId;
       if (agentStreamRef.current.cursor.sessionId !== sessionId) resetAgentCursor(sessionId);
       var submission = Object.assign({}, target, {
-        afterSeq: agentStreamRef.current.cursor.floor
+        afterSeq: agentStreamRef.current.cursor.floor,
+        requestId: requestId,
+        onAccepted: clearDraftOnce
       });
       try {
         if (target.mode === 'answer') {
           agentTurnRef.current.waitingTurnId = '';
-          await window.API.answerAgent3(target.waitingTurnId, text.trim(), onAgentEvent, refImages, aiOptions.tables, aiOptions.choicePayload || null);
+          await window.API.answerAgent3(target.waitingTurnId, text.trim(), onAgentEvent, refImages, aiOptions.tables, aiOptions.choicePayload || null, requestId);
         } else {
-          await window.API.sendAgent3Message(sessionId, executionText, refImages, onAgentEvent, activeSkill, aiOptions.characterIds, aiOptions.tables);
+          await window.API.sendAgent3Message(sessionId, executionText, refImages, onAgentEvent, activeSkill, aiOptions.characterIds, aiOptions.tables, requestId);
         }
         if (!draftCleared) throw new Error('暂时没有收到提交确认');
       } catch (e) {
         streamError = e;
-        if (!draftCleared) {
+        var rejected = e && [400, 401, 403, 404, 409, 410, 413, 422, 429].indexOf(Number(e.httpStatus || e.status)) >= 0;
+        if (!draftCleared && rejected) {
+          // A definite rejection cannot acknowledge this draft, even if another tab advanced the session.
+          if (target.mode === 'answer') agentTurnRef.current.waitingTurnId = target.waitingTurnId;
+        } else if (!draftCleared) {
           agentTurnRef.current.uncertainSubmission = submission;
           try {
             var confirmed = await reconcileAgentSubmission({

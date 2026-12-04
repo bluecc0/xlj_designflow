@@ -200,6 +200,7 @@ async def send_message(
     images: list[UploadFile] = File(default=[]),
     files: list[UploadFile] = File(default=[]),
     character_ids: str = Form(""),
+    request_id: str = Form(""),
 ):
     user, session = _session(request, session_id)
     enforce_user_quota_http(user, action="Agent 对话与生图", allow_free_route=has_free_model_route("agent_llm"))
@@ -229,6 +230,7 @@ async def send_message(
             skill=skill.strip(),
             turn=turn,
             characters=characters,
+            request_id=request_id if isinstance(request_id, str) else "",
         )
     except BaseException:
         _cleanup_uploads(uploads + created_char_refs, str(user["id"]))
@@ -243,6 +245,7 @@ async def answer(
     turn_id: str,
     answer: str = Form(""),
     choice_payload: str = Form(""),
+    request_id: str = Form(""),
     images: list[UploadFile] = File(default=[]),
     files: list[UploadFile] = File(default=[]),
 ):
@@ -282,6 +285,7 @@ async def answer(
             choice_payload=parsed_choice,
             claimed=True,
             uploads=uploads,
+            request_id=request_id if isinstance(request_id, str) else "",
         )
     except BaseException:
         _cleanup_uploads(uploads, str(user["id"]))
