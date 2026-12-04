@@ -534,6 +534,195 @@ class AgentV3RuntimeAndRoutesTests(unittest.TestCase):
         self.assertTrue(any("artifact.created" in c for c in chunks))
         self.assertEqual(len((captured.get("ret") or {}).get("images") or []), 1)
 
+    def test_compaction_persists_matching_cursor_and_preserves_pending_tool_call_resume(self):
+        import asyncio
+        from pydantic_ai.messages import ModelMessagesTypeAdapter
+        from backend.agent_v3 import context
+
+        sess = store.create_session(self.current_user["id"], title="compaction_cursor")
+        # 构造 10 轮历史消息（20 条 ModelMessage），超过 KEEP_RECENT_MESSAGES 触发压缩
+        seed_msgs = []
+        for i in range(10):
+            seed_msgs.append(ModelRequest(parts=[UserPromptPart(content=f"历史问题 {i}：" + "详情" * 30)]))
+            seed_msgs.append(ModelResponse(parts=[TextPart(content=f"历史回答 {i}：" + "方案" * 30)]))
+        store.save_session_state(
+            sess["id"],
+            messages_json=ModelMessagesTypeAdapter.dump_json(seed_msgs).decode("utf-8"),
+        )
+
+        async def fake_summary_llm(*args, **kwargs):
+            m = MagicMock()
+            m.json.return_value = {"choices": [{"message": {"content": "此前已讨论 10 轮店铺设计偏好。"}}]}
+            return m
+
+        async def sfn_ask(messages, info):
+            yield {
+                0: DeltaToolCall(
+                    name="ask_user",
+                    json_args=json.dumps({"question": "要横版还是竖版？", "options": ["横版", "竖版"]}, ensure_ascii=False),
+                    tool_call_id="call_compact_ask",
+                )
+            }
+
+        seen_after_resume = []
+
+        async def sfn_resumed(messages, info):
+            seen_after_resume.append(list(messages))
+            yield "好的，已按你选择的竖版完成处理。"
+
+        seen_next_turn = []
+
+        async def sfn_followup(messages, info):
+            seen_next_turn.append(list(messages))
+            yield "上一轮刚确认过按竖版处理，继续微调即可。"
+
+        async def _run():
+            with (
+                patch.object(context, "COMPACT_TRIGGER_TOKENS", 1),
+                patch.object(context, "KEEP_RECENT_MESSAGES", 4),
+                patch.object(context, "routed_chat_completion", fake_summary_llm),
+            ):
+                s0 = store.get_session(sess["id"], self.current_user["id"])
+                assert s0 is not None
+                with patch.object(service, "model_factory", lambda sid=None, tid=None: FunctionModel(stream_function=sfn_ask)):
+                    c1 = [c async for c in service.start_turn(self.current_user, s0, "做个新款海报", [])]
+
+                s1 = store.get_session(sess["id"], self.current_user["id"])
+                assert s1 is not None
+                upto_after_c1 = int(s1["compacted_upto"])
+                hist_after_c1 = ModelMessagesTypeAdapter.validate_json(s1["messages_json"])
+                # 实际切点必须大于 0，且完整保留了压缩前的前缀 + 新窗口（含末尾 ask_user）
+                self.assertGreater(upto_after_c1, 0)
+                self.assertEqual(s1["summary"], "此前已讨论 10 轮店铺设计偏好。")
+                self.assertGreater(len(hist_after_c1), upto_after_c1)
+                tail_parts = [p for m in hist_after_c1[upto_after_c1:] for p in m.parts]
+                self.assertTrue(any(isinstance(p, ToolCallPart) and p.tool_call_id == "call_compact_ask" for p in tail_parts))
+
+                # 恢复回答 ask_user：必须准确接上刚才的 tool call，绝不丢失或错位
+                snap = store.session_snapshot(sess["id"], 0)
+                waiting_id = snap["active_turn"]["id"]
+                turn = store.get_turn(waiting_id, self.current_user["id"])
+                assert turn is not None
+                with patch.object(service, "model_factory", lambda sid=None, tid=None: FunctionModel(stream_function=sfn_resumed)):
+                    c2 = [c async for c in service.resume_turn(self.current_user, s1, turn, "竖版")]
+
+                # 再开新一轮：必须能看到刚恢复完成的近期消息，而不是被旧/新游标错位跳过
+                s2 = store.get_session(sess["id"], self.current_user["id"])
+                assert s2 is not None
+                with (
+                    patch.object(context, "COMPACT_TRIGGER_TOKENS", 999999),
+                    patch.object(service, "model_factory", lambda sid=None, tid=None: FunctionModel(stream_function=sfn_followup)),
+                ):
+                    c3 = [c async for c in service.start_turn(self.current_user, s2, "再微调一下", [])]
+                return c1, c2, c3
+
+        c1, c2, c3 = asyncio.run(_run())
+        self.assertTrue(any("input.required" in c for c in c1))
+        self.assertTrue(any("turn.finished" in c for c in c2))
+        self.assertFalse(any("turn.failed" in c for c in c2))
+        self.assertTrue(any("turn.finished" in c for c in c3))
+        # 验证第 3 轮模型收到的近期窗口里仍包含上一轮的回复内容
+        followup_texts = [
+            str(getattr(p, "content", ""))
+            for m in seen_next_turn[0]
+            for p in m.parts
+        ]
+        self.assertTrue(any("已按你选择的竖版完成处理" in t for t in followup_texts))
+
+    def test_sse_disconnect_on_first_frame_and_answer_resume_still_completes_runner(self):
+        import asyncio
+
+        sess = store.create_session(self.current_user["id"], title="first_frame_drop")
+
+        async def sfn_ask_slow(messages, info):
+            await asyncio.sleep(0.05)
+            yield {
+                0: DeltaToolCall(
+                    name="ask_user",
+                    json_args=json.dumps({"question": "确认继续吗？", "options": ["确认"]}, ensure_ascii=False),
+                    tool_call_id="call_drop_ask",
+                )
+            }
+
+        async def sfn_finish_slow(messages, info):
+            await asyncio.sleep(0.05)
+            yield "首帧断线后后台依然顺利完成。"
+
+        async def _run():
+            # 1) start_turn：只读第 1 帧（turn.started）立刻断开 SSE
+            with patch.object(service, "model_factory", lambda sid=None, tid=None: FunctionModel(stream_function=sfn_ask_slow)):
+                gen1 = service.start_turn(self.current_user, sess, "帮我生成海报", [])
+                first_chunk = await anext(gen1)
+                self.assertIn("turn.started", first_chunk)
+                # 断开前 runner 必须已经注册在 _running 中，可随时取消
+                snap_mid = store.session_snapshot(sess["id"], 0)
+                t1_id = snap_mid["active_turn"]["id"]
+                self.assertIn(t1_id, service._running)
+                await gen1.aclose()
+                # 等待独立 runner 自行完成并进入 waiting_user
+                task1 = service._running.get(t1_id)
+                if task1:
+                    await task1
+            t1_after = store.get_turn(t1_id, self.current_user["id"])
+            assert t1_after is not None
+            self.assertEqual(t1_after["status"], "waiting_user")
+
+            # 2) resume_turn：只读第 1 帧（input.answered）立刻断开 SSE
+            reloaded = store.get_session(sess["id"], self.current_user["id"])
+            assert reloaded is not None
+            with patch.object(service, "model_factory", lambda sid=None, tid=None: FunctionModel(stream_function=sfn_finish_slow)):
+                gen2 = service.resume_turn(self.current_user, reloaded, t1_after, "确认")
+                ans_chunk = await anext(gen2)
+                self.assertIn("input.answered", ans_chunk)
+                self.assertIn(t1_id, service._running)
+                await gen2.aclose()
+                task2 = service._running.get(t1_id)
+                if task2:
+                    await task2
+            t1_done = store.get_turn(t1_id, self.current_user["id"])
+            assert t1_done is not None
+            self.assertEqual(t1_done["status"], "done")
+            # 轮次已正常结束，下一轮可以正常 claim，不会被永久锁死
+            next_turn = service.claim_turn(self.current_user, reloaded, "再来一张")
+            self.assertIsNotNone(next_turn)
+            store.update_turn(next_turn["id"], status="done")
+
+        asyncio.run(_run())
+
+        # 3) 路由层启动失败回滚：claim 后 start_turn / resume_turn 抛错不能留下卡死的 running 轮次
+        app = FastAPI()
+
+        @app.middleware("http")
+        async def _inject_user(request: Request, call_next):
+            request.state.user = self.current_user
+            return await call_next(request)
+
+        app.include_router(routes.router)
+        client = TestClient(app, raise_server_exceptions=False)
+
+        with (
+            patch.object(routes, "enforce_user_quota_http", lambda *a, **kw: None),
+            patch.object(service, "start_turn", side_effect=RuntimeError("launch boom")),
+        ):
+            resp = client.post(f"/agent3/sessions/{sess['id']}/messages", data={"message": "测试启动异常"})
+            self.assertEqual(resp.status_code, 500)
+        snap_err = store.session_snapshot(sess["id"], 0)
+        self.assertIsNone(snap_err["active_turn"])
+
+        # answer 路由启动失败时必须把 waiting_user 恢复原状
+        wt = store.claim_turn(sess["id"], self.current_user["id"], "待回答")
+        assert wt is not None
+        store.update_turn(wt["id"], status="waiting_user", pending={"call_id": "c_wait", "question": "q", "options": ["A"]})
+        with (
+            patch.object(routes, "enforce_user_quota_http", lambda *a, **kw: None),
+            patch.object(service, "resume_turn", side_effect=RuntimeError("resume boom")),
+        ):
+            resp2 = client.post(f"/agent3/turns/{wt['id']}/answer", data={"answer": "A"})
+            self.assertEqual(resp2.status_code, 500)
+        wt_after = store.get_turn(wt["id"], self.current_user["id"])
+        assert wt_after is not None
+        self.assertEqual(wt_after["status"], "waiting_user")
+
 
 if __name__ == "__main__":
     unittest.main()

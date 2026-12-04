@@ -179,6 +179,8 @@ def save_session_state(
     messages_json: str | None = None,
     workspace_json: str | None = None,
     title: str | None = None,
+    summary: str | None = None,
+    compacted_upto: int | None = None,
 ) -> None:
     sets = ["updated_at = ?"]
     params: list[Any] = [time.time()]
@@ -191,6 +193,12 @@ def save_session_state(
     if title is not None:
         sets.append("title = ?")
         params.append(title)
+    if summary is not None:
+        sets.append("summary = ?")
+        params.append(summary)
+    if compacted_upto is not None:
+        sets.append("compacted_upto = ?")
+        params.append(int(compacted_upto))
     params.append(session_id)
     with _connect() as conn:
         conn.execute(f"UPDATE agent3_sessions SET {', '.join(sets)} WHERE id = ?", params)
@@ -202,6 +210,17 @@ def save_compaction(session_id: str, summary: str, compacted_upto: int) -> None:
             "UPDATE agent3_sessions SET summary = ?, compacted_upto = ?, updated_at = ? WHERE id = ?",
             (summary, compacted_upto, time.time(), session_id),
         )
+
+
+def restore_waiting_turn(turn_id: str, user_id: str) -> bool:
+    """Roll back a claimed waiting_user turn if launching its runner fails before startup."""
+    with _connect() as conn:
+        cur = conn.execute(
+            "UPDATE agent3_turns SET status = 'waiting_user' "
+            "WHERE id = ? AND user_id = ? AND status = 'running' AND pending_json IS NOT NULL",
+            (turn_id, str(user_id)),
+        )
+        return cur.rowcount == 1
 
 
 # ── Turns ─────────────────────────────────────────────────────────────────────

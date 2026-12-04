@@ -63,28 +63,44 @@ def _render_for_summary(messages: Sequence[ModelMessage]) -> str:
     return text if len(text) <= SUMMARY_INPUT_CHARS else "…（更早记录省略）\n" + text[-SUMMARY_INPUT_CHARS:]
 
 
+def _is_clean_turn_boundary(msg: ModelMessage) -> bool:
+    if not isinstance(msg, ModelRequest):
+        return False
+    has_user_prompt = any(isinstance(p, UserPromptPart) for p in msg.parts)
+    has_tool_return = any(isinstance(p, ToolReturnPart) for p in msg.parts)
+    return has_user_prompt and not has_tool_return
+
+
 async def compact_history_if_needed(
     session: dict,
     messages: list[ModelMessage],
     *,
     force: bool = False,
-) -> tuple[list[ModelMessage], str]:
-    """Return (active_messages_window, summary_text)."""
+) -> tuple[list[ModelMessage], str, int]:
+    """Return (active_messages_window, summary_text, active_compacted_upto).
+
+    Callers persist (messages_json, summary, compacted_upto) atomically after the turn completes
+    so the stored cursor always matches the persisted message array.
+    """
     summary = str(session.get("summary") or "")
-    upto = int(session.get("compacted_upto") or 0)
+    upto = min(max(0, int(session.get("compacted_upto") or 0)), len(messages))
     window = messages[upto:]
     if not force and estimate_messages_tokens(window) <= COMPACT_TRIGGER_TOKENS:
-        return window, summary
+        return window, summary, upto
     if len(window) <= KEEP_RECENT_MESSAGES:
-        return window, summary
+        return window, summary, upto
 
-    # Find a clean split point that starts on a ModelRequest (user turn boundary)
+    # Prefer a clean user-turn boundary (UserPromptPart without ToolReturnPart) so we never split mid tool-call
     target_cut = len(messages) - KEEP_RECENT_MESSAGES
     cut = target_cut
-    while cut > upto and not isinstance(messages[cut], ModelRequest):
+    while cut > upto and not _is_clean_turn_boundary(messages[cut]):
         cut -= 1
     if cut <= upto:
-        return window, summary
+        cut = target_cut
+        while cut > upto and not isinstance(messages[cut], ModelRequest):
+            cut -= 1
+    if cut <= upto:
+        return window, summary, upto
 
     older = messages[upto:cut]
     body = (f"【此前摘要】\n{summary}\n\n" if summary else "") + f"【对话记录】\n{_render_for_summary(older)}"
@@ -106,9 +122,8 @@ async def compact_history_if_needed(
         ).strip()
     except Exception:
         logger.exception("[agent3] compaction failed for session %s", session.get("id"))
-        return window, summary
+        return window, summary, upto
 
     if new_summary:
-        store.save_compaction(session["id"], new_summary, cut)
-        return messages[cut:], new_summary
-    return window, summary
+        return messages[cut:], new_summary, cut
+    return window, summary, upto

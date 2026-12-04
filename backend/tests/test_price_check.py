@@ -1533,12 +1533,17 @@ class ColorMarkFilterTest(unittest.TestCase):
         self.assertEqual(seen_prompts[0][0], "check_llm")
         self.assertIn("[1] 7-热销TOP榜/男/跑鞋TOP榜.png", seen_prompts[0][1])
 
-        # 安全护栏：模型试图把所有图都排掉时必须拒绝，返回空集
+        # 安全护栏：所有输入都可剪枝且模型试图全部排空时，必须拒绝并返回空集
         async def skip_all(*args, **kwargs):
             return Resp('{"skip": [1, 2, 3, 4]}')
 
         with patch.object(price_check, "routed_chat_completion", skip_all):
-            self.assertEqual(asyncio.run(price_check.prune_image_paths("双12/wap", paths, targets, skipped)), set())
+            self.assertEqual(
+                asyncio.run(price_check.prune_image_paths(
+                    "双12/wap", ["7-热销TOP榜/童/羽绒服TOP榜.png", "0-导航/nav.png"], targets, skipped
+                )),
+                set(),
+            )
 
         # 模型异常或非 JSON 回答：静默降级为空集，不中断核对
         async def broken(*args, **kwargs):
@@ -1547,7 +1552,8 @@ class ColorMarkFilterTest(unittest.TestCase):
         with patch.object(price_check, "routed_chat_completion", broken):
             self.assertEqual(asyncio.run(price_check.prune_image_paths("双12/wap", paths, targets, skipped)), set())
 
-        # 分批：超过 PRUNE_PATHS_BATCH 时拆批执行并合并结果
+        # 分批：超过 PRUNE_PATHS_BATCH 时拆批执行并合并结果；
+        # 且即使模型把含糊路径「散图/1.png」放进 skip，代码层硬守卫也必须强制保留它
         batch_calls = []
 
         async def fake_batch(purpose, payload, **kwargs):
@@ -1558,7 +1564,48 @@ class ColorMarkFilterTest(unittest.TestCase):
                 patch.object(price_check, "routed_chat_completion", fake_batch):
             chunked = asyncio.run(price_check.prune_image_paths("双12/wap", paths, targets, skipped))
         self.assertEqual(len(batch_calls), 2)
-        self.assertEqual(chunked, {"7-热销TOP榜/童/羽绒服TOP榜.png", "散图/1.png"})
+        self.assertEqual(chunked, {"7-热销TOP榜/童/羽绒服TOP榜.png"})
+        self.assertNotIn("散图/1.png", chunked)
+
+        # 代码层强保留：含糊/通用路径、未知目录、同时包含目标独占词的合图，即使模型全标 skip 也绝不能删
+        mixed_paths = [
+            "1.png",
+            "散图/02.jpg",
+            "修改版/a.png",
+            "首页/KV.png",
+            "7-热销TOP榜/1.png",
+            "4-未知目录/图.png",
+            "7-热销TOP榜/跑鞋_羽绒服合图.png",
+            "7-热销TOP榜/男/跑鞋TOP榜.png",
+            "7-热销TOP榜/童/羽绒服TOP榜.png",
+            "8-新品上市/男-鞋履.png",
+            "8-新品上市/女-鞋履.png",
+            "0-导航/nav.png",
+        ]
+        targets2 = ["热销TOP榜 / 男子 / 跑鞋TOP榜", "12.2新品上市 / 男子 / 鞋履"]
+        skipped2 = [
+            "热销TOP榜 / 儿童 / 羽绒服TOP榜",
+            "12.2新品上市 / 女子 / 鞋履",
+            "越冬羽绒 / 男子 / 羽绒服",
+        ]
+
+        async def skip_most(*args, **kwargs):
+            # 试图把前 11 张（除最后 1 张外）全部排除，验证代码层只放行有明确排除依据的路径
+            return Resp(json.dumps({"skip": list(range(1, len(mixed_paths) + 1))}))
+
+        # 给 12 张再拼 1 张保留位避免触发“全部排空”护栏，专门测每条路径的代码层放行规则
+        with patch.object(price_check, "routed_chat_completion", skip_most):
+            guarded = asyncio.run(price_check.prune_image_paths("双12/wap", mixed_paths, targets2, skipped2))
+        self.assertEqual(
+            guarded,
+            {"7-热销TOP榜/童/羽绒服TOP榜.png", "8-新品上市/女-鞋履.png", "0-导航/nav.png"},
+        )
+        for must_keep in (
+            "1.png", "散图/02.jpg", "修改版/a.png", "首页/KV.png",
+            "7-热销TOP榜/1.png", "4-未知目录/图.png", "7-热销TOP榜/跑鞋_羽绒服合图.png",
+            "7-热销TOP榜/男/跑鞋TOP榜.png", "8-新品上市/男-鞋履.png",
+        ):
+            self.assertNotIn(must_keep, guarded)
 
     def test_check_prices_runs_path_level_pruning_in_agent2_and_agent3(self):
         with tempfile.TemporaryDirectory() as tmp:

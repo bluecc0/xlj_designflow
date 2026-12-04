@@ -192,13 +192,13 @@ async def send_message(
         raise HTTPException(400, "消息不能为空")
     saved = await _read_uploads(images, files)
     characters = await asyncio.to_thread(service.register_characters, user, session_id, cards)
+    uploads = [await asyncio.to_thread(service.save_upload, user, session_id, data, name) for data, name in saved]
     try:
         turn = service.claim_turn(user, session, text)
     except service.TurnBusy as exc:
         raise HTTPException(409, str(exc))
-    uploads = [await asyncio.to_thread(service.save_upload, user, session_id, data, name) for data, name in saved]
-    return _stream(
-        service.start_turn(
+    try:
+        stream = service.start_turn(
             user,
             session,
             text,
@@ -207,7 +207,10 @@ async def send_message(
             turn=turn,
             characters=characters,
         )
-    )
+    except BaseException:
+        store.update_turn(turn["id"], status="failed", error="启动本轮任务失败，请重试")
+        raise
+    return _stream(stream)
 
 
 @router.post("/turns/{turn_id}/answer")
@@ -238,11 +241,11 @@ async def answer(
     if not text and not parsed_choice and not images and not files:
         raise HTTPException(400, "回答不能为空")
     saved = await _read_uploads(images, files)
+    uploads = [await asyncio.to_thread(service.save_upload, user, session["id"], data, name) for data, name in saved]
     if not store.claim_answer(turn_id, str(user["id"])):
         raise HTTPException(409, "这一轮没有在等待回答")
-    uploads = [await asyncio.to_thread(service.save_upload, user, session["id"], data, name) for data, name in saved]
-    return _stream(
-        service.resume_turn(
+    try:
+        stream = service.resume_turn(
             user,
             session,
             turn,
@@ -251,7 +254,10 @@ async def answer(
             claimed=True,
             uploads=uploads,
         )
-    )
+    except BaseException:
+        store.restore_waiting_turn(turn_id, str(user["id"]))
+        raise
+    return _stream(stream)
 
 
 @router.post("/turns/{turn_id}/cancel")

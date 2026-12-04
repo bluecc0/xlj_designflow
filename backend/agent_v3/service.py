@@ -204,11 +204,22 @@ def _build_instructions(
     )
 
 
-async def _drive_turn(
+async def _stream_bus(initial_event: dict[str, Any], bus: EventBus) -> AsyncIterator[str]:
+    """Yield the initial SSE frame and drain live events from the already-running runner."""
+    yield format_sse(initial_event)
+    while True:
+        event = await bus.queue.get()
+        if event is None:
+            break
+        yield format_sse(event)
+
+
+def _launch_turn(
     *,
     user: dict[str, Any],
     session: dict[str, Any],
     turn_id: str,
+    initial_event: dict[str, Any],
     user_prompt: str | None,
     user_turn_text: str,
     deferred_results: DeferredToolResults | None = None,
@@ -216,6 +227,7 @@ async def _drive_turn(
     characters: list[dict[str, Any]] | None = None,
     selected_skill: str = "",
 ) -> AsyncIterator[str]:
+    """Start the independent background runner immediately, decoupled from SSE consumption."""
     session_id = session["id"]
     bus = EventBus(session_id, turn_id)
     workspace = SessionWorkspace.from_json(session.get("workspace_json"))
@@ -244,7 +256,7 @@ async def _drive_turn(
             try:
                 model = model_factory(session_id, turn_id)
                 agent = create_agent(model=model)
-                active_history, summary = await context.compact_history_if_needed(session, full_history)
+                active_history, summary, active_upto = await context.compact_history_if_needed(session, full_history)
                 if active_history:
                     active_history = repair_messages(
                         active_history,
@@ -276,7 +288,7 @@ async def _drive_turn(
                         if attempt > 0:
                             raise
                         await bus.emit_ui("context.compacting", {})
-                        active_history, summary = await context.compact_history_if_needed(
+                        active_history, summary, active_upto = await context.compact_history_if_needed(
                             session, full_history, force=True
                         )
                         if active_history:
@@ -286,9 +298,8 @@ async def _drive_turn(
                             )
 
                 assert result is not None
-                # Persist full history (prefix before compaction + new run messages)
-                upto = int(session.get("compacted_upto") or 0)
-                combined_messages = full_history[:upto] + list(result.all_messages())
+                # Persist full history (prefix before the actual compaction cut + new run messages) atomically with cursor
+                combined_messages = full_history[:active_upto] + list(result.all_messages())
                 messages_json = ModelMessagesTypeAdapter.dump_json(combined_messages).decode("utf-8")
 
                 if isinstance(result.output, DeferredToolRequests):
@@ -299,6 +310,8 @@ async def _drive_turn(
                         messages_json=messages_json,
                         workspace_json=deps.workspace.to_json(),
                         title=title,
+                        summary=summary,
+                        compacted_upto=active_upto,
                     )
                     store.update_turn(turn_id, status="waiting_user", pending=pending)
                     await bus.emit_ui("input.required", pending)
@@ -309,6 +322,8 @@ async def _drive_turn(
                         messages_json=messages_json,
                         workspace_json=deps.workspace.to_json(),
                         title=title,
+                        summary=summary,
+                        compacted_upto=active_upto,
                     )
                     if suggestions:
                         await bus.emit_ui("suggestions", {"options": suggestions})
@@ -337,11 +352,7 @@ async def _drive_turn(
 
     task = asyncio.create_task(runner())
     _running[turn_id] = task
-    while True:
-        event = await bus.queue.get()
-        if event is None:
-            break
-        yield format_sse(event)
+    return _stream_bus(initial_event, bus)
 
 
 def _friendly_error(exc: Exception) -> str:
@@ -351,7 +362,7 @@ def _friendly_error(exc: Exception) -> str:
     return "本轮处理遇到临时异常，已有结果已保留，请稍后重试。"
 
 
-async def start_turn(
+def start_turn(
     user: dict[str, Any],
     session: dict[str, Any],
     text: str,
@@ -375,7 +386,6 @@ async def start_turn(
         },
         channel="ui",
     )
-    yield format_sse(first)
 
     prompt_parts = [text or "（用户上传了素材，未附文字）"]
     recovered = store.take_unannounced_recovered(session["id"])
@@ -383,20 +393,20 @@ async def start_turn(
         rec_desc = "、".join(r["id"] + (f"（{r['label']}）" if r.get("label") else "") for r in recovered)
         prompt_parts.append(f"[后台补回图片：{rec_desc}]")
 
-    async for chunk in _drive_turn(
+    return _launch_turn(
         user=user,
         session=session,
         turn_id=turn["id"],
+        initial_event=first,
         user_prompt="\n\n".join(prompt_parts),
         user_turn_text=text,
         uploads=uploads,
         characters=characters,
         selected_skill=skill,
-    ):
-        yield chunk
+    )
 
 
-async def resume_turn(
+def resume_turn(
     user: dict[str, Any],
     session: dict[str, Any],
     turn: dict[str, Any],
@@ -423,7 +433,6 @@ async def resume_turn(
         },
         channel="ui",
     )
-    yield format_sse(ans_event)
 
     # Resolve structured choice payload automatically if user clicked an option
     resolved_payload = dict(choice_payload or {})
@@ -444,18 +453,18 @@ async def resume_turn(
         calls_map[extra_id] = {"note": "已合并到主问题一并回答"}
 
     combined_text = (str(turn.get("user_input") or "") + "\n" + answer).strip()
-    async for chunk in _drive_turn(
+    return _launch_turn(
         user=user,
         session=session,
         turn_id=turn["id"],
+        initial_event=ans_event,
         user_prompt=None,
         user_turn_text=combined_text,
         deferred_results=DeferredToolResults(calls=calls_map),
         uploads=uploads,
         characters=store.turn_characters(turn["id"]),
         selected_skill=store.turn_skill(turn["id"]),
-    ):
-        yield chunk
+    )
 
 
 def cancel_turn(turn_id: str) -> bool:
