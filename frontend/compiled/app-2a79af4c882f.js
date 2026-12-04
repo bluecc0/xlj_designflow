@@ -9147,7 +9147,20 @@ const Composer = ({
     }
     const imagesToSend = [...refImages];
     const normalizedBatchCount = normalizeBatchCount(aiBatchCount);
-    // 先发消息再清空输入，避免 isLoading=true 时消息丢失
+    const deferClearDraft = Boolean(agentEnabled && selectedWorkflowMode !== 'ai-image');
+    const clearDraft = function () {
+      if (tablesToSend.length) setFiles(function (prev) {
+        return prev.filter(function (item) {
+          return item.kind !== 'agent-table';
+        });
+      });
+      setAiBatchCount(String(normalizedBatchCount));
+      setText('');
+      setSelectedSkill('');
+      setSpecialRouteMode('auto');
+      clearRefImages();
+    };
+    // Agent 模式下等配置确认与目标会话准备成功后再清空草稿（含文字、参考图与表格），准备失败时完整保留附件便于直接重试
     onSend(sendMessage, imagesToSend, {
       size: aiImageSize,
       resolution: aiQuality,
@@ -9172,18 +9185,12 @@ const Composer = ({
       }) : [],
       tables: tablesToSend.map(function (item) {
         return item.file;
-      })
+      }),
+      onDraftAccepted: deferClearDraft ? clearDraft : null
     });
-    if (tablesToSend.length) setFiles(function (prev) {
-      return prev.filter(function (item) {
-        return item.kind !== 'agent-table';
-      });
-    });
-    setAiBatchCount(String(normalizedBatchCount));
-    setText('');
-    setSelectedSkill('');
-    setSpecialRouteMode('auto');
-    clearRefImages();
+    if (!deferClearDraft) {
+      clearDraft();
+    }
   };
   const overlayRef = React.useRef(null);
   const hasRefTag = React.useMemo(() => /([@＃#](?:图片|图)?\d+|(?:图|图片)\d+)/.test(text), [text]);
@@ -13474,17 +13481,13 @@ const Chat = ({
           }
         });
       } catch (prepErr) {
-        // 配置确认失败或创建新会话失败：完整保留旧会话/当前状态，并把刚输入的文案放回输入框便于直接重试
-        if (text && text.trim()) {
-          setLocalSeed({
-            text: String(text),
-            skill: activeSkill || '',
-            characterIds: aiOptions.characterIds || []
-          });
-        }
+        // 配置确认失败或创建新会话失败：完整保留旧会话及输入框中的文字、参考图、表格与技能草稿，用户可直接重试
         window.dfError(prepErr, '暂时无法发起新对话，请稍后重试。');
         setIsLoading(false);
         return;
+      }
+      if (aiOptions && typeof aiOptions.onDraftAccepted === 'function') {
+        aiOptions.onDraftAccepted();
       }
       sessionId = target.sessionId;
       try {

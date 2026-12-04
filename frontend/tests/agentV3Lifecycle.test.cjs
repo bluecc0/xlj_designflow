@@ -146,3 +146,84 @@ test('config gate awaits in-flight config, never assumes v3 on transient failure
   assert.equal(target.useV3, false)
   assert.equal(target.sessionId, 'v2_new_1')
 })
+
+test('deferred draft clearing preserves table-only and image+text drafts across config failure and session creation timeout', async () => {
+  // Verify Chat.jsx wires Composer deferClearDraft -> onDraftAccepted after prepareAgentSendTarget succeeds
+  assert.match(chatSrc, /const deferClearDraft = Boolean\(agentEnabled && selectedWorkflowMode !== 'ai-image'\);/)
+  assert.match(chatSrc, /onDraftAccepted: deferClearDraft \? clearDraft : null/)
+  assert.match(chatSrc, /if \(!deferClearDraft\) \{\s*clearDraft\(\);\s*\}/)
+  assert.match(chatSrc, /if \(aiOptions && typeof aiOptions\.onDraftAccepted === 'function'\) \{\s*aiOptions\.onDraftAccepted\(\);\s*\}/)
+
+  // Case A: table-only (empty text) + transient config failure -> table stays in composer until retry succeeds
+  let cfgCalls = 0
+  const resolverA = createAgentConfigResolver(() => {
+    cfgCalls += 1
+    if (cfgCalls === 1) return Promise.reject(new Error('config 503'))
+    return Promise.resolve({ enabled: true, is_admin: false })
+  })
+  let draftA = { text: '', tables: [{ name: '双12铺品.xlsx' }], refImages: [] }
+  const clearDraftA = () => { draftA = { text: '', tables: [], refImages: [] } }
+  const submitDraftA = async () => {
+    const target = await prepareAgentSendTarget({
+      configResolver: resolverA,
+      currentSessionId: '',
+      isLegacyReadonly: false,
+      waitingTurnId: '',
+      createV3Session: async () => ({ id: 'v3_tbl_1' }),
+      createV2Session: async () => ({ id: 'v2_unused' }),
+    })
+    clearDraftA()
+    return target
+  }
+
+  await assert.rejects(() => submitDraftA(), /config 503/)
+  assert.equal(draftA.tables.length, 1, 'table-only attachment must remain intact after config failure')
+  assert.equal(draftA.tables[0].name, '双12铺品.xlsx')
+
+  const okA = await submitDraftA()
+  assert.equal(okA.sessionId, 'v3_tbl_1')
+  assert.equal(draftA.tables.length, 0, 'table draft clears once prepare succeeds')
+
+  // Case B: image + text + table in legacy read-only chat + createAgent3Session timeout -> all attachments preserved for retry
+  const resolverB = createAgentConfigResolver(async () => ({ enabled: true, is_admin: false }))
+  let draftB = { text: '帮我核对并出图', tables: [{ name: '价表.xlsx' }], refImages: [{ name: '鞋.png' }] }
+  const clearDraftB = () => { draftB = { text: '', tables: [], refImages: [] } }
+  let createCalls = 0
+  let legacyReadonly = true
+  let sessionId = 'v2_legacy_88'
+  const submitDraftB = async () => {
+    const target = await prepareAgentSendTarget({
+      configResolver: resolverB,
+      currentSessionId: sessionId,
+      isLegacyReadonly: legacyReadonly,
+      waitingTurnId: '',
+      createV3Session: async () => {
+        createCalls += 1
+        if (createCalls === 1) throw new Error('create timeout')
+        return { id: 'v3_media_2' }
+      },
+      createV2Session: async () => ({ id: 'v2_unused' }),
+      onPromoteFromLegacy: (newId) => {
+        legacyReadonly = false
+        sessionId = newId
+      },
+    })
+    clearDraftB()
+    return target
+  }
+
+  await assert.rejects(() => submitDraftB(), /create timeout/)
+  assert.equal(legacyReadonly, true)
+  assert.equal(sessionId, 'v2_legacy_88')
+  assert.equal(draftB.text, '帮我核对并出图')
+  assert.equal(draftB.tables.length, 1)
+  assert.equal(draftB.refImages.length, 1)
+
+  const okB = await submitDraftB()
+  assert.equal(okB.sessionId, 'v3_media_2')
+  assert.equal(legacyReadonly, false)
+  assert.equal(draftB.text, '')
+  assert.equal(draftB.tables.length, 0)
+  assert.equal(draftB.refImages.length, 0)
+})
+
