@@ -50,12 +50,14 @@ def _user(request: Request) -> dict[str, Any]:
 
 
 def is_v3_enabled_for_user(user: dict[str, Any]) -> bool:
-    """Admins always have access; additional users can be enabled via AGENT_V3_ALLOW_USERS env var (or '*')."""
+    """Enabled for all users by default; set AGENT_V3_ALLOW_USERS=off or a comma-separated allowlist to restrict."""
+    raw = os.getenv("AGENT_V3_ALLOW_USERS", "*").strip()
+    if raw.lower() in {"off", "none", "false", "0"}:
+        return user.get("role") == "admin"
+    if not raw or raw == "*":
+        return True
     if user.get("role") == "admin":
         return True
-    raw = os.getenv("AGENT_V3_ALLOW_USERS", "").strip()
-    if not raw:
-        return False
     allowed = {tok.strip().lower() for tok in raw.split(",") if tok.strip()}
     if "*" in allowed:
         return True
@@ -212,8 +214,11 @@ async def send_message(
         raise HTTPException(409, "上一轮还在进行中，请等它完成或先停止")
     turn, fresh_session = claimed
     uploads: list[dict[str, Any]] = []
+    created_char_refs: list[dict[str, Any]] = []
     try:
-        characters = await asyncio.to_thread(service.register_characters, user, session_id, cards)
+        characters = await asyncio.to_thread(
+            service.register_characters, user, session_id, cards, created_out=created_char_refs
+        )
         for data, name in saved:
             uploads.append(await asyncio.to_thread(service.save_upload, user, session_id, data, name))
         stream = service.start_turn(
@@ -226,7 +231,7 @@ async def send_message(
             characters=characters,
         )
     except BaseException:
-        _cleanup_uploads(uploads, str(user["id"]))
+        _cleanup_uploads(uploads + created_char_refs, str(user["id"]))
         store.update_turn(turn["id"], status="failed", error="启动本轮任务失败，请重试")
         raise
     return _stream(stream)

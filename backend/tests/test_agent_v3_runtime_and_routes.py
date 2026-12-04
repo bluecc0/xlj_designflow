@@ -120,9 +120,11 @@ class AgentV3RuntimeAndRoutesTests(unittest.TestCase):
         self.assertEqual(cfg.status_code, 200)
         self.assertTrue(cfg.json()["enabled"])
 
-        # 2. Non-admin blocked by grayscale gate
+        # 2. Full rollout by default; emergency AGENT_V3_ALLOW_USERS=off restricts non-admins
         self.current_user = {"id": "u_guest", "username": "guest", "role": "user"}
         with patch.dict(os.environ, {"AGENT_V3_ALLOW_USERS": ""}, clear=False):
+            self.assertTrue(self.client.get("/agent3/config").json()["enabled"])
+        with patch.dict(os.environ, {"AGENT_V3_ALLOW_USERS": "off"}, clear=False):
             self.assertFalse(self.client.get("/agent3/config").json()["enabled"])
             self.assertEqual(self.client.post("/agent3/sessions").status_code, 403)
         self.current_user = {"id": "u_admin", "username": "admin", "role": "admin"}
@@ -826,6 +828,43 @@ class AgentV3RuntimeAndRoutesTests(unittest.TestCase):
         self.assertEqual(r_fail.status_code, 500)
         self.assertEqual(len(store.list_artifacts(sess["id"])), before_arts)
         self.assertEqual(len(list(upload_dir.glob("*"))) if upload_dir.exists() else 0, before_files)
+
+        # P2 补充 1：save_upload 写盘后若 create_artifact 抛错，必须自动删除未入库文件
+        with patch.object(store, "create_artifact", side_effect=RuntimeError("db fail")):
+            with self.assertRaises(RuntimeError):
+                service.save_upload(self.current_user, sess["id"], _png_bytes((11, 22, 33)), "uncommitted.png")
+        self.assertEqual(len(list(upload_dir.glob("*"))) if upload_dir.exists() else 0, before_files)
+
+        # P2 补充 2：启动失败时清理本次新建的角色参考图，但绝不删除已存在的复用角色参考图
+        char_dir = settings.output_path / "ai-images" / self.current_user["id"] / "character-refs"
+        existing_card = {"id": "card_old", "name": "旧角色", "gender": "女", "description": "desc", "images": [{"id": "ci_old"}]}
+        new_card = {"id": "card_new", "name": "新角色", "gender": "男", "description": "desc2", "images": [{"id": "ci_new"}]}
+
+        def fake_load_card_refs(cards_list):
+            return [(_png_bytes((77, 88, 99)), f"{c['id']}.png") for c in cards_list]
+
+        with patch.object(service, "load_card_refs", fake_load_card_refs):
+            service.register_characters(self.current_user, sess["id"], [existing_card])
+        old_char_arts = len(store.list_artifacts(sess["id"]))
+        old_char_files = len(list(char_dir.glob("*"))) if char_dir.exists() else 0
+        self.assertEqual(old_char_files, 1)
+
+        with (
+            patch.object(routes, "enforce_user_quota_http", lambda *a, **kw: None),
+            patch.object(routes, "resolve_cards", lambda u, ids: [existing_card, new_card]),
+            patch.object(service, "load_card_refs", fake_load_card_refs),
+            patch.object(service, "start_turn", side_effect=RuntimeError("launch fail with chars")),
+        ):
+            r_char_fail = client.post(
+                f"/agent3/sessions/{sess['id']}/messages",
+                data={"message": "带角色卡启动失败", "character_ids": "card_old,card_new"},
+            )
+        self.assertEqual(r_char_fail.status_code, 500)
+        # 新建的 card_new 角色参考已清理，而复用的 card_old 完好保留
+        self.assertEqual(len(store.list_artifacts(sess["id"])), old_char_arts)
+        self.assertEqual(len(list(char_dir.glob("*"))) if char_dir.exists() else 0, old_char_files)
+        self.assertIn("ci_old", store.character_artifact_ids(sess["id"]))
+        self.assertNotIn("ci_new", store.character_artifact_ids(sess["id"]))
 
 
 if __name__ == "__main__":

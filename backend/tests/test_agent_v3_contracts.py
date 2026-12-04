@@ -665,8 +665,11 @@ class AgentV3ContractTests(unittest.IsolatedAsyncioTestCase):
                 turn_characters=[],
             )
 
-        # Grayscale access: admin always enabled; regular user disabled unless in AGENT_V3_ALLOW_USERS
+        # Full rollout by default; emergency AGENT_V3_ALLOW_USERS=off / allowlist still restricts non-admins
         with patch.dict(os.environ, {"AGENT_V3_ALLOW_USERS": ""}, clear=False):
+            self.assertTrue(routes.is_v3_enabled_for_user(self.user))
+            self.assertTrue(routes.is_v3_enabled_for_user(self.other_user))
+        with patch.dict(os.environ, {"AGENT_V3_ALLOW_USERS": "off"}, clear=False):
             self.assertTrue(routes.is_v3_enabled_for_user(self.user))
             self.assertFalse(routes.is_v3_enabled_for_user(self.other_user))
         with patch.dict(os.environ, {"AGENT_V3_ALLOW_USERS": "other"}, clear=False):

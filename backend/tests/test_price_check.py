@@ -1586,7 +1586,8 @@ class ColorMarkFilterTest(unittest.TestCase):
             "8-新品上市/男-鞋履.png",
             "8-新品上市/女-鞋履.png",
             "0-导航/nav.png",
-            "圣诞色卡/01.png",
+            "色卡/01.png",
+            "散图/领券后价.png",
         ]
         targets2 = ["热销TOP榜 / 男子 / 跑鞋TOP榜", "12.2新品上市 / 男子 / 鞋履"]
         skipped2 = [
@@ -1602,7 +1603,7 @@ class ColorMarkFilterTest(unittest.TestCase):
             guarded = asyncio.run(price_check.prune_image_paths("双12/wap", mixed_paths, targets2, skipped2))
         self.assertEqual(
             guarded,
-            {"7-热销TOP榜/童/羽绒服TOP榜.png", "8-新品上市/女-鞋履.png", "0-导航/nav.png", "圣诞色卡/01.png"},
+            {"7-热销TOP榜/童/羽绒服TOP榜.png", "8-新品上市/女-鞋履.png", "0-导航/nav.png", "色卡/01.png"},
         )
         for must_keep in (
             "1.png", "散图/02.jpg", "修改版/a.png", "首页/KV.png",
@@ -1613,8 +1614,31 @@ class ColorMarkFilterTest(unittest.TestCase):
             "7-热销TOP榜/男/跑鞋TOP榜-规则.png",
             "8-新品上市/男-鞋履-背景.png",
             "8-新品上市/男-鞋履.png",
+            "散图/领券后价.png",
         ):
             self.assertNotIn(must_keep, guarded)
+
+        # 复审反例回归：
+        # 1) 散图/领券后价.png（促销价格图含“领券”子串）绝不能按纯装饰剪掉；
+        # 2) 核对「首页 / 男子 / 跑鞋」、排除「首页 / 女子 / 跑鞋」与「热销榜 / 男子 / 跑鞋」时，
+        #    首页/男/跑鞋-热销榜.png 命中目标分组，绝不能凭跨工作表词「热销榜」被跳过！
+        cross_paths = [
+            "散图/1.png",
+            "散图/领券后价.png",
+            "首页/男/跑鞋-热销榜.png",
+            "首页/女/跑鞋.png",
+        ]
+        cross_targets = ["首页 / 男子 / 跑鞋"]
+        cross_skipped = ["首页 / 女子 / 跑鞋", "热销榜 / 男子 / 跑鞋"]
+
+        async def skip_cross(*args, **kwargs):
+            return Resp('{"skip": [2, 3, 4]}')
+
+        with patch.object(price_check, "routed_chat_completion", skip_cross):
+            cross_out = asyncio.run(price_check.prune_image_paths("活动", cross_paths, cross_targets, cross_skipped))
+        self.assertNotIn("散图/领券后价.png", cross_out)
+        self.assertNotIn("首页/男/跑鞋-热销榜.png", cross_out)
+        self.assertEqual(cross_out, {"首页/女/跑鞋.png"})
 
     def test_check_prices_runs_path_level_pruning_in_agent2_and_agent3(self):
         with tempfile.TemporaryDirectory() as tmp:

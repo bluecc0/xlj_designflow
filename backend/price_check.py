@@ -1288,9 +1288,6 @@ _NON_PRODUCT_DECOR_EXACT = {
     "页头", "页尾", "页脚", "底部", "顶部", "利益点", "一级tab", "二级tab",
     "tab", "nav", "icon", "bg", "mask", "btn", "button",
 }
-_NON_PRODUCT_DECOR_SUBSTRINGS = (
-    "导航", "色卡", "浮标", "弹窗", "领券", "优惠券", "页头", "页尾", "页脚", "利益点", "一级tab", "二级tab",
-)
 _GENDER_SYNONYMS = {
     "男子": "男", "男款": "男", "男装": "男", "男鞋": "男", "男": "男",
     "女子": "女", "女款": "女", "女装": "女", "女鞋": "女", "女": "女",
@@ -1302,8 +1299,8 @@ _TRAILING_NUM_RE = re.compile(r"(?:\d+|[vV]\d+)$")
 _CATEGORY_SUFFIX_RE = re.compile(r"(?:top榜|榜单|热榜|榜|专区|模块|系列|品类)$", re.I)
 
 
-def _extract_semantic_tokens(raw_text: str) -> set[str]:
-    """从路径片段或表格分组名里提取规范化语义词（含性别归一化与常见榜单词干），过滤纯编号和通用词。"""
+def _extract_semantic_tokens(raw_text: str, *, keep_generic: bool = False) -> set[str]:
+    """从路径片段或表格分组名里提取规范化语义词（含性别归一化与常见榜单词干），默认过滤纯编号和通用词。"""
     tokens: set[str] = set()
     for piece in _SEG_SPLIT_RE.split(raw_text or ""):
         low = piece.strip().lower()
@@ -1313,7 +1310,7 @@ def _extract_semantic_tokens(raw_text: str) -> set[str]:
         for cand in (low, cleaned):
             if not cand or cand.isdigit() or re.fullmatch(r"[a-z]\d*|\d+[a-z]?|v\d+", cand):
                 continue
-            if cand in _GENERIC_PATH_TOKENS:
+            if not keep_generic and cand in _GENERIC_PATH_TOKENS:
                 continue
             tokens.add(cand)
             if cand in _GENDER_SYNONYMS:
@@ -1323,34 +1320,38 @@ def _extract_semantic_tokens(raw_text: str) -> set[str]:
                     if len(gword) >= 2 and gword in cand:
                         tokens.add(gnorm)
             stem = _CATEGORY_SUFFIX_RE.sub("", cand).strip()
-            if len(stem) >= 2 and stem not in _GENERIC_PATH_TOKENS:
+            if len(stem) >= 2 and (keep_generic or stem not in _GENERIC_PATH_TOKENS):
                 tokens.add(stem)
     return tokens
 
 
-def _path_semantic_tokens(rel_path: str) -> set[str]:
+def _path_semantic_tokens(rel_path: str, *, keep_generic: bool = False) -> set[str]:
     parts = [p for p in re.split(r"[/\\]", rel_path or "") if p]
     if not parts:
         return set()
     parts[-1] = re.sub(r"\.[A-Za-z0-9]{1,5}$", "", parts[-1])
     tokens: set[str] = set()
     for part in parts:
-        tokens.update(_extract_semantic_tokens(part))
+        tokens.update(_extract_semantic_tokens(part, keep_generic=keep_generic))
     return tokens
 
 
 def _build_prune_guard_context(target_groups: list[str], skipped_groups: list[str]) -> dict:
-    """构建确定性代码层剪枝证据上下文：全局独占排除词 + 按工作表/模块粒度的独占排除词。"""
+    """构建确定性代码层剪枝证据上下文：目标分组签名、全局独占排除词与按工作表粒度的独占排除词。"""
     target_all: set[str] = set()
     skipped_all: set[str] = set()
+    target_sheets: set[str] = set()
+    skipped_sheets: set[str] = set()
     target_by_sheet: dict[str, set[str]] = {}
     skipped_by_sheet: dict[str, set[str]] = {}
     sheet_keys: dict[str, set[str]] = {}
+    target_group_sigs: list[tuple[set[str], set[str]]] = []
 
     def _split_group(g: str) -> tuple[str, set[str], set[str]]:
         segs = [s.strip() for s in g.split("/") if s.strip()]
         sheet = segs[0] if segs else ""
-        s_toks = _extract_semantic_tokens(sheet)
+        # 工作表名本身可能是“首页”等通用词，匹配工作表归属时必须保留
+        s_toks = _extract_semantic_tokens(sheet, keep_generic=True)
         sub_toks: set[str] = set()
         for seg in segs[1:]:
             sub_toks.update(_extract_semantic_tokens(seg))
@@ -1358,20 +1359,24 @@ def _build_prune_guard_context(target_groups: list[str], skipped_groups: list[st
 
     for g in target_groups:
         sheet, s_toks, sub_toks = _split_group(g)
-        target_all.update(s_toks | sub_toks)
+        target_all.update(_extract_semantic_tokens(sheet) | sub_toks)
+        target_sheets.update(s_toks)
+        target_group_sigs.append((s_toks, sub_toks))
         if sheet:
             sheet_keys.setdefault(sheet, set()).update(s_toks)
             target_by_sheet.setdefault(sheet, set()).update(sub_toks)
 
     for g in skipped_groups:
         sheet, s_toks, sub_toks = _split_group(g)
-        skipped_all.update(s_toks | sub_toks)
+        skipped_all.update(_extract_semantic_tokens(sheet) | sub_toks)
+        skipped_sheets.update(s_toks)
         if sheet:
             sheet_keys.setdefault(sheet, set()).update(s_toks)
             skipped_by_sheet.setdefault(sheet, set()).update(sub_toks)
 
     global_exclusive = {t for t in (skipped_all - target_all) if len(t) >= 2 or t in {"男", "女", "童"}}
     global_target_only = {t for t in (target_all - skipped_all) if len(t) >= 2 or t in {"男", "女", "童"}}
+    skipped_only_sheets = {t for t in (skipped_sheets - target_sheets) if len(t) >= 2}
     per_sheet_exclusive: list[tuple[set[str], set[str], set[str]]] = []
     for sheet, s_toks in sheet_keys.items():
         if not s_toks:
@@ -1385,14 +1390,15 @@ def _build_prune_guard_context(target_groups: list[str], skipped_groups: list[st
 
     target_raw_lower = " ".join(target_groups).lower()
     allowed_decor_exact = {d for d in _NON_PRODUCT_DECOR_EXACT if d not in target_raw_lower}
-    allowed_decor_sub = tuple(d for d in _NON_PRODUCT_DECOR_SUBSTRINGS if d not in target_raw_lower)
     return {
         "target_all": target_all,
+        "target_sheets": target_sheets,
+        "target_group_sigs": target_group_sigs,
+        "skipped_only_sheets": skipped_only_sheets,
         "global_exclusive": global_exclusive,
         "global_target_only": global_target_only,
         "per_sheet_exclusive": per_sheet_exclusive,
         "allowed_decor_exact": allowed_decor_exact,
-        "allowed_decor_sub": allowed_decor_sub,
     }
 
 
@@ -1405,7 +1411,7 @@ def _token_matches_cue(path_tokens: set[str], cue: str) -> bool:
 
 
 def _is_pure_decor_path(rel_path: str, path_tokens: set[str], guard_ctx: dict) -> bool:
-    """仅当路径本身不命中任何目标词，且所有非通用语义词都属于明确纯装饰素材时，才按纯装饰放行排除。"""
+    """仅当路径本身不命中任何目标词，且所有非通用语义词都精确匹配纯装饰词表时，才按纯装饰放行排除（绝不做子串误伤“领券后价”等促销图）。"""
     if any(_token_matches_cue(path_tokens, t) for t in guard_ctx["target_all"]):
         return False
     parts = [p for p in re.split(r"[/\\]", rel_path or "") if p]
@@ -1416,42 +1422,60 @@ def _is_pure_decor_path(rel_path: str, path_tokens: set[str], guard_ctx: dict) -
     for part in parts:
         part_tokens = _extract_semantic_tokens(part)
         for tok in part_tokens:
-            if tok in guard_ctx["allowed_decor_exact"] or any(sub in tok for sub in guard_ctx["allowed_decor_sub"]):
+            if tok in guard_ctx["allowed_decor_exact"]:
                 matched_decor = True
             else:
-                # 只要路径里出现非装饰业务词（例如商品/品类/活动名），就不再按纯装饰剪枝
                 return False
     return matched_decor
 
 
 def _can_safely_prune_path(rel_path: str, guard_ctx: dict) -> bool:
-    """代码层强制防误删守卫：先让明确的目标命中否决剪枝，再仅放行纯装饰或具备明确排除依据的跳过分组路径。"""
+    """代码层强制防误删守卫：先让明确的目标命中否决剪枝，再仅放行纯装饰或唯一归属被排除分组的路径。"""
     path_tokens = _path_semantic_tokens(rel_path)
     if not path_tokens:
         return False
+    path_all_tokens = _path_semantic_tokens(rel_path, keep_generic=True)
+    top_dir = rel_path.split("/", 1)[0] if "/" in rel_path else ""
+    top_dir_tokens = _extract_semantic_tokens(top_dir, keep_generic=True) if top_dir else set()
 
-    # 1. 目标否决（最高优先级）：命中全局目标独占词，或命中同工作表内目标独占子分组词，一律禁止剪枝
+    # 1. 目标否决（最高优先级）
+    # 1a. 命中全局目标独占词，禁止剪枝
     if any(_token_matches_cue(path_tokens, to) for to in guard_ctx["global_target_only"]):
         return False
+    # 1b. 完整命中任一目标分组（工作表 + 子分组，或在非跳过-only 顶级目录下命中全部子分组词），禁止被跨表词误伤
+    in_skipped_only_top_dir = bool(
+        top_dir_tokens
+        and any(_token_matches_cue(top_dir_tokens, ss) for ss in guard_ctx["skipped_only_sheets"])
+        and not any(_token_matches_cue(top_dir_tokens, ts) for ts in guard_ctx["target_sheets"])
+    )
+    for t_sheet_toks, t_sub_toks in guard_ctx["target_group_sigs"]:
+        sheet_matched = bool(t_sheet_toks and any(_token_matches_cue(path_all_tokens, st) for st in t_sheet_toks))
+        sub_matched = bool(t_sub_toks and all(_token_matches_cue(path_tokens, sub) for sub in t_sub_toks))
+        if sub_matched and (sheet_matched or not in_skipped_only_top_dir):
+            return False
+    # 1c. 命中同工作表内的目标独占子分组词，禁止剪枝
     for sheet_toks, _sheet_excl, sheet_target_only in guard_ctx["per_sheet_exclusive"]:
-        if any(_token_matches_cue(path_tokens, st) for st in sheet_toks):
+        if any(_token_matches_cue(path_all_tokens, st) for st in sheet_toks):
             if any(_token_matches_cue(path_tokens, to) for to in sheet_target_only):
                 return False
 
-    # 2. 明确纯装饰素材（不含任何目标词，也不含非装饰业务词，例如 0-导航/nav.png、圣诞色卡/01.png）
+    # 2. 明确纯装饰素材（严格整词匹配，不含任何目标词或促销组合词）
     if _is_pure_decor_path(rel_path, path_tokens, guard_ctx):
         return True
 
-    # 3. 命中本次不核对分组的全局独占词（例如目标只有男/女跑鞋，路径明确是儿童/羽绒服/外套/限时闪购等）
-    for cue in guard_ctx["global_exclusive"]:
-        if _token_matches_cue(path_tokens, cue):
-            return True
-
-    # 4. 命中同一工作表/模块下的独占不核对子分组词（例如新品上市仅标黄男鞋，路径明确为新品上市/女-鞋履）
+    # 3. 命中同一工作表/模块下的独占不核对子分组词（例如 首页/女/跑鞋 或 新品上市/女-鞋履）
+    matched_any_target_sheet = any(_token_matches_cue(path_all_tokens, ts) for ts in guard_ctx["target_sheets"])
     for sheet_toks, sheet_excl, _sheet_target_only in guard_ctx["per_sheet_exclusive"]:
-        if any(_token_matches_cue(path_tokens, st) for st in sheet_toks):
+        if any(_token_matches_cue(path_all_tokens, st) for st in sheet_toks):
             if any(_token_matches_cue(path_tokens, ex) for ex in sheet_excl):
                 return True
+
+    # 4. 命中本次不核对分组的全局独占词；若路径已归属某个目标工作表，不允许仅凭其他工作表名跨表跳过
+    for cue in guard_ctx["global_exclusive"]:
+        if matched_any_target_sheet and cue in guard_ctx["skipped_only_sheets"]:
+            continue
+        if _token_matches_cue(path_tokens, cue):
+            return True
 
     # 其余缺乏明确排除依据的路径（含通用/模糊路径、未知目录名）一律交回识图，绝不静默漏检
     return False

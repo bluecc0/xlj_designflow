@@ -5309,19 +5309,16 @@ const Chat = ({ template, onComposeComplete, user, onRequestSpecialTemplate, see
   const [agentEnabled, setAgentEnabled] = React.useState(function() {
     try { return localStorage.getItem(AGENT_MODE_KEY) === '1'; } catch (e) { return false; }
   });
-  const [agentV3Available, setAgentV3Available] = React.useState(false);
+  const [agentV3Available, setAgentV3Available] = React.useState(true);
   const [agentV3ConfigLoaded, setAgentV3ConfigLoaded] = React.useState(false);
   const [agentV3IsAdmin, setAgentV3IsAdmin] = React.useState(false);
-  const [agentV3Pref, setAgentV3Pref] = React.useState(function() {
-    try { return localStorage.getItem(AGENT3_MODE_KEY) === '1'; } catch (e) { return false; }
-  });
-  const agentV3Active = Boolean(agentV3Available && agentV3Pref);
-  const agentV3Ready = !agentV3Pref || agentV3ConfigLoaded;
+  const [agentLegacyReadonly, setAgentLegacyReadonly] = React.useState(false);
+  const agentV3Active = Boolean(agentV3Available);
+  const agentV3Ready = agentV3ConfigLoaded;
   const [traceModal, setTraceModal] = React.useState(null);
   const [agentSessionId, setAgentSessionId] = React.useState(function() {
     try {
-      var useV3 = localStorage.getItem(AGENT3_MODE_KEY) === '1';
-      return localStorage.getItem(useV3 ? AGENT3_SESSION_KEY : AGENT2_SESSION_KEY) || '';
+      return localStorage.getItem(AGENT3_SESSION_KEY) || '';
     } catch (e) { return ''; }
   });
   // turnId：当前轮次；waitingTurnId：Agent 正在等用户回答的轮次
@@ -5402,24 +5399,20 @@ const Chat = ({ template, onComposeComplete, user, onRequestSpecialTemplate, see
       setAgentV3ConfigLoaded(true);
     }).catch(function() {
       if (cancelled) return;
-      setAgentV3Available(false);
+      setAgentV3Available(true);
       setAgentV3ConfigLoaded(true);
     });
     return function() { cancelled = true; };
   }, [user]);
 
   React.useEffect(function() {
-    try { localStorage.setItem(AGENT3_MODE_KEY, agentV3Pref ? '1' : '0'); } catch (e) {}
-  }, [agentV3Pref]);
-
-  React.useEffect(function() {
-    if (!agentV3Ready) return;
+    if (!agentV3Ready || agentLegacyReadonly) return;
     try {
       var key = agentV3Active ? AGENT3_SESSION_KEY : AGENT2_SESSION_KEY;
       if (agentSessionId) localStorage.setItem(key, agentSessionId);
       else localStorage.removeItem(key);
     } catch (e) {}
-  }, [agentSessionId, agentV3Active, agentV3Ready]);
+  }, [agentSessionId, agentV3Active, agentV3Ready, agentLegacyReadonly]);
 
   const pushAgentImagesToCanvas = React.useCallback(function(result) {
     var items = (result && Array.isArray(result.images)) ? result.images : [];
@@ -5508,14 +5501,15 @@ const Chat = ({ template, onComposeComplete, user, onRequestSpecialTemplate, see
     });
   }, [agentV3Active]);
 
-  const loadAgentSession = React.useCallback(async function(sessionId) {
+  const loadAgentSession = React.useCallback(async function(sessionId, isLegacy) {
     resetAgentCursor(sessionId);
     const cursor = agentStreamRef.current.cursor;
-    const data = agentV3Active
+    const useLegacy = Boolean(isLegacy);
+    const data = (!useLegacy && agentV3Active)
       ? await window.API.getAgent3Session(sessionId)
       : await window.API.getAgent2Session(sessionId);
     const events = ((data && data.events) || []).filter(function(ev) { return window.Agent2Cursor.accept(cursor, ev); });
-    const active = data && data.active_turn;
+    const active = useLegacy ? null : (data && data.active_turn);
     const running = !!(active && active.status === 'running');
     // 回放时去掉残留的"思考中"占位；这一轮仍在运行时保留，随后续接事件
     const replayed = events.reduce(agent2Reduce, []);
@@ -5530,36 +5524,25 @@ const Chat = ({ template, onComposeComplete, user, onRequestSpecialTemplate, see
       turnId: running ? active.id : '',
       waitingTurnId: active && active.status === 'waiting_user' ? active.id : '',
     };
+    setAgentLegacyReadonly(useLegacy);
     setAgentSessionId(sessionId);
     setMessages(mapped);
-    if (running || (data && data.pending_jobs)) followAgentTurn(sessionId, running);
+    if (!useLegacy && (running || (data && data.pending_jobs))) followAgentTurn(sessionId, running);
     return mapped;
   }, [followAgentTurn, resetAgentCursor, agentV3Active]);
 
   const ensureAgentSession = React.useCallback(async function() {
-    if (agentSessionId) return agentSessionId;
+    if (agentSessionId && !agentLegacyReadonly) return agentSessionId;
     const created = agentV3Active
       ? await window.API.createAgent3Session()
       : await window.API.createAgent2Session();
+    setAgentLegacyReadonly(false);
     setAgentSessionId(created.id);
     return created.id;
-  }, [agentSessionId, agentV3Active]);
-
-  const toggleAgentV3Version = React.useCallback(function() {
-    if (isLoading || !agentV3Available) return;
-    var nextV3 = !agentV3Pref;
-    setAgentV3Pref(nextV3);
-    setHistoryOpen(false);
-    agentTurnRef.current = { turnId: '', waitingTurnId: '' };
-    var savedId = '';
-    try { savedId = localStorage.getItem(nextV3 ? AGENT3_SESSION_KEY : AGENT2_SESSION_KEY) || ''; } catch (e) {}
-    resetAgentCursor(savedId);
-    setAgentSessionId(savedId);
-    setMessages([]);
-  }, [isLoading, agentV3Available, agentV3Pref, resetAgentCursor]);
+  }, [agentSessionId, agentLegacyReadonly, agentV3Active]);
 
   const openAgent3Traces = React.useCallback(async function() {
-    if (!agentV3Active || !agentV3IsAdmin || !agentSessionId) return;
+    if (!agentV3Active || agentLegacyReadonly || !agentV3IsAdmin || !agentSessionId) return;
     setTraceModal({ loading: true, data: null, error: '' });
     try {
       const data = await window.API.getAgent3Traces(agentSessionId);
@@ -5567,7 +5550,7 @@ const Chat = ({ template, onComposeComplete, user, onRequestSpecialTemplate, see
     } catch (e) {
       setTraceModal({ loading: false, data: null, error: (e && e.message) || '加载轨迹失败' });
     }
-  }, [agentV3Active, agentV3IsAdmin, agentSessionId]);
+  }, [agentV3Active, agentLegacyReadonly, agentV3IsAdmin, agentSessionId]);
 
   React.useEffect(() => {
     if (!user) return;
@@ -5610,7 +5593,35 @@ const Chat = ({ template, onComposeComplete, user, onRequestSpecialTemplate, see
   const loadAgentSessionHistory = React.useCallback(async () => {
     setHistoryLoading(true);
     try {
-      setHistorySessions(agentV3Active ? await window.API.listAgent3Sessions() : await window.API.listAgent2Sessions());
+      if (agentV3Active) {
+        const results = await Promise.allSettled([
+          window.API.listAgent3Sessions(),
+          window.API.listAgent2Sessions(),
+        ]);
+        const v3List = (results[0].status === 'fulfilled' && Array.isArray(results[0].value)) ? results[0].value : [];
+        const v2List = (results[1].status === 'fulfilled' && Array.isArray(results[1].value)) ? results[1].value : [];
+        if (results[0].status === 'rejected' && results[1].status === 'rejected') {
+          throw results[0].reason;
+        }
+        const seen = {};
+        const merged = [];
+        v3List.forEach(function(item) {
+          if (!item || !item.id || seen[item.id]) return;
+          seen[item.id] = true;
+          merged.push(Object.assign({}, item, { legacy: false }));
+        });
+        v2List.forEach(function(item) {
+          if (!item || !item.id || seen[item.id]) return;
+          seen[item.id] = true;
+          merged.push(Object.assign({}, item, { legacy: true }));
+        });
+        merged.sort(function(a, b) {
+          return Number(b.updated_at || b.created_at || 0) - Number(a.updated_at || a.created_at || 0);
+        });
+        setHistorySessions(merged);
+      } else {
+        setHistorySessions(await window.API.listAgent2Sessions());
+      }
     } catch (e) {
       console.error('load agent session history failed:', e);
       window.dfError(e, '对话记录暂时无法加载，请稍后重新打开。');
@@ -5645,9 +5656,9 @@ const Chat = ({ template, onComposeComplete, user, onRequestSpecialTemplate, see
     }
   }, []);
 
-  const restoreAgentSession = React.useCallback(async (sessionId) => {
+  const restoreAgentSession = React.useCallback(async (sessionId, isLegacy) => {
     try {
-      const mapped = await loadAgentSession(sessionId);
+      const mapped = await loadAgentSession(sessionId, !!isLegacy);
       setHistoryOpen(false);
       // 和旧版一致：恢复时把最近一次的生成结果放回画布
       const lastCard = mapped.slice().reverse().find(function(m) { return m.type === 'agent2-tool' && (m.images || []).length > 0; });
@@ -5676,15 +5687,16 @@ const Chat = ({ template, onComposeComplete, user, onRequestSpecialTemplate, see
     }
   }, [currentAiChatId]);
 
-  const deleteAgentSession = React.useCallback(async (sessionId) => {
+  const deleteAgentSession = React.useCallback(async (sessionId, isLegacy) => {
     if (!sessionId) return;
     try {
-      if (agentV3Active) await window.API.deleteAgent3Session(sessionId);
+      if (!isLegacy && agentV3Active) await window.API.deleteAgent3Session(sessionId);
       else await window.API.deleteAgent2Session(sessionId);
       setHistorySessions(function(prev) {
         return prev.filter(function(session) { return session.id !== sessionId; });
       });
       if (agentSessionId === sessionId) {
+        setAgentLegacyReadonly(false);
         setAgentSessionId('');
         agentTurnRef.current = { turnId: '', waitingTurnId: '' };
         resetAgentCursor('');
@@ -5695,12 +5707,13 @@ const Chat = ({ template, onComposeComplete, user, onRequestSpecialTemplate, see
       console.error('delete agent session failed:', e);
       window.dfToast((e && e.message) ? e.message : '删除失败，请稍后重试', { tone: 'danger' });
     }
-  }, [agentSessionId]);
+  }, [agentSessionId, agentV3Active, resetAgentCursor]);
 
   const startNewAiChat = React.useCallback(() => {
     if (isLoading) return;
     if (agentEnabled) {
       // 新会话在发送第一条消息时才创建，避免产生空会话
+      setAgentLegacyReadonly(false);
       setAgentSessionId('');
       agentTurnRef.current = { turnId: '', waitingTurnId: '' };
       resetAgentCursor('');
@@ -6639,9 +6652,17 @@ const Chat = ({ template, onComposeComplete, user, onRequestSpecialTemplate, see
       var ended = false;
       var onAgentEvent = function(ev) { if (applyAgentEvent(ev)) ended = true; };
       var streamError = null;
-      var sessionId = agentSessionId;
+      var fromLegacyReadonly = Boolean(agentLegacyReadonly);
+      var sessionId = fromLegacyReadonly ? '' : agentSessionId;
       try {
-        var waitingTurnId = agentTurnRef.current.waitingTurnId;
+        if (fromLegacyReadonly) {
+          // 旧版只读会话内发消息或点建议：不报错、不丢内容，自动开启一条新版对话继续执行
+          setAgentLegacyReadonly(false);
+          agentTurnRef.current = { turnId: '', waitingTurnId: '' };
+          setMessages([]);
+          window.dfToast('旧对话为只读，已在新对话中继续');
+        }
+        var waitingTurnId = fromLegacyReadonly ? '' : agentTurnRef.current.waitingTurnId;
         if (waitingTurnId) {
           agentTurnRef.current.waitingTurnId = '';
           if (agentV3Active) {
@@ -6650,7 +6671,15 @@ const Chat = ({ template, onComposeComplete, user, onRequestSpecialTemplate, see
             await window.API.answerAgent2(waitingTurnId, text.trim(), onAgentEvent, refImages, aiOptions.tables);
           }
         } else {
-          sessionId = await ensureAgentSession();
+          if (fromLegacyReadonly) {
+            var fresh = agentV3Active
+              ? await window.API.createAgent3Session()
+              : await window.API.createAgent2Session();
+            sessionId = fresh.id;
+            setAgentSessionId(sessionId);
+          } else {
+            sessionId = await ensureAgentSession();
+          }
           if (agentStreamRef.current.cursor.sessionId !== sessionId) resetAgentCursor(sessionId);
           if (agentV3Active) {
             await window.API.sendAgent3Message(sessionId, executionText, refImages, onAgentEvent, activeSkill, aiOptions.characterIds, aiOptions.tables);
@@ -7399,7 +7428,7 @@ const Chat = ({ template, onComposeComplete, user, onRequestSpecialTemplate, see
               >
                 <button
                   onClick={() => {
-                    if (agentEnabled) restoreAgentSession(session.id);
+                    if (agentEnabled) restoreAgentSession(session.id, !!session.legacy);
                     else restoreAiChatSession(session.id);
                   }}
                   style={{
@@ -7416,7 +7445,21 @@ const Chat = ({ template, onComposeComplete, user, onRequestSpecialTemplate, see
                   }}
                   title={title}
                 >
-                  <div style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{title}</div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                    <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: 1, minWidth: 0 }}>{title}</span>
+                    {session.legacy && (
+                      <span style={{
+                        flexShrink: 0,
+                        fontSize: 10,
+                        lineHeight: '16px',
+                        padding: '0 5px',
+                        borderRadius: 999,
+                        border: '1px solid var(--line-2)',
+                        color: 'var(--ink-3)',
+                        background: 'var(--panel-2)',
+                      }}>旧版</span>
+                    )}
+                  </div>
                   {metaLine && (
                     <div className="mono" style={{ fontSize: 11, color: 'var(--ink-3)', marginTop: 3 }}>
                       {metaLine}
@@ -7430,7 +7473,7 @@ const Chat = ({ template, onComposeComplete, user, onRequestSpecialTemplate, see
                       e.stopPropagation();
                       if (confirmDeleteId !== session.id) { setConfirmDeleteId(session.id); return; }
                       setConfirmDeleteId('');
-                      if (agentEnabled) deleteAgentSession(session.id);
+                      if (agentEnabled) deleteAgentSession(session.id, !!session.legacy);
                       else deleteAiChatHistory(session.id);
                     }}
                     title={confirmDeleteId === session.id ? '再点一次删除' : '删除'}
@@ -7562,44 +7605,23 @@ const Chat = ({ template, onComposeComplete, user, onRequestSpecialTemplate, see
             </div>
           )}
         </div>
-        {agentEnabled && agentV3Available && (
-          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4, marginLeft: 4 }}>
-            <button
-              type="button"
-              disabled={isLoading}
-              onClick={toggleAgentV3Version}
-              title={agentV3Active ? '当前使用重构版 Agent v3，点击切回 v2' : '点击灰度体验重构版 Agent v3'}
-              style={{
-                height: 20,
-                padding: '0 7px',
-                borderRadius: 999,
-                border: '1px solid ' + (agentV3Active ? 'var(--ink)' : 'var(--line-2)'),
-                background: agentV3Active ? 'var(--ink)' : 'var(--panel-2)',
-                color: agentV3Active ? 'white' : 'var(--ink-3)',
-                fontSize: 10,
-                fontWeight: 600,
-                cursor: isLoading ? 'not-allowed' : 'pointer',
-                opacity: isLoading ? 0.5 : 1,
-              }}
-            >{agentV3Active ? 'v3' : 'v2'}</button>
-            {agentV3Active && agentV3IsAdmin && agentSessionId && (
-              <button
-                type="button"
-                onClick={openAgent3Traces}
-                title="查看本会话 Agent v3 执行轨迹与参考图编译详情"
-                style={{
-                  height: 20,
-                  padding: '0 6px',
-                  borderRadius: 6,
-                  border: '1px solid var(--line-2)',
-                  background: 'transparent',
-                  color: 'var(--ink-3)',
-                  fontSize: 10,
-                  cursor: 'pointer',
-                }}
-              >轨迹</button>
-            )}
-          </div>
+        {agentEnabled && agentV3Active && !agentLegacyReadonly && agentV3IsAdmin && agentSessionId && (
+          <button
+            type="button"
+            onClick={openAgent3Traces}
+            title="查看本会话 Agent 执行轨迹与参考图编译详情"
+            style={{
+              height: 20,
+              padding: '0 6px',
+              marginLeft: 4,
+              borderRadius: 6,
+              border: '1px solid var(--line-2)',
+              background: 'transparent',
+              color: 'var(--ink-3)',
+              fontSize: 10,
+              cursor: 'pointer',
+            }}
+          >轨迹</button>
         )}
         <div style={{ flex: 1 }}/>
         {historyControl}
@@ -7756,6 +7778,39 @@ const Chat = ({ template, onComposeComplete, user, onRequestSpecialTemplate, see
       )}
 
       <ChatReturned messages={messages} template={template} onCompose={handleCompose} isGenerating={isLoading} user={user} greetingKey={greetingResetKey} onQuickReply={handleQuickReply} agentEnabled={agentEnabled} onPublishInspiration={handlePublishInspiration} onUnpublishInspiration={handleUnpublishInspiration} onRetry={handleRetryAiImage} onEditResend={handleEditResend} agentSkills={agentSkills} onPickSkill={handlePickSkill} onUploadSkill={handleUploadSkill} onDeleteSkill={handleDeleteSkill} skillUploading={skillUploading}/>
+
+      {agentEnabled && agentLegacyReadonly && (
+        <div style={{
+          margin: '0 12px 6px',
+          padding: '7px 10px',
+          borderRadius: 9,
+          border: '1px solid var(--line-2)',
+          background: 'var(--panel-2)',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: 8,
+          fontSize: 11,
+          color: 'var(--ink-3)',
+        }}>
+          <span>历史旧版对话（只读），直接发消息将自动开启新对话</span>
+          <button
+            type="button"
+            onClick={startNewAiChat}
+            style={{
+              flexShrink: 0,
+              height: 22,
+              padding: '0 8px',
+              borderRadius: 6,
+              border: '1px solid var(--line-2)',
+              background: 'var(--panel)',
+              color: 'var(--ink-2)',
+              fontSize: 11,
+              cursor: 'pointer',
+            }}
+          >开启新对话</button>
+        </div>
+      )}
 
       <Composer
         onSend={handleSend}

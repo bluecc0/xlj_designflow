@@ -81,17 +81,27 @@ def save_upload(user: dict[str, Any], session_id: str, data: bytes, filename: st
     path = folder / f"{uuid.uuid4().hex}{suffix}"
     path.write_bytes(data)
     url = "/output/" + path.relative_to(settings.output_path).as_posix()
-    return store.create_artifact(
-        session_id=session_id,
-        user_id=str(user["id"]),
-        kind=kind,
-        url=url,
-        path=str(path),
-        label=filename or "",
-    )
+    try:
+        return store.create_artifact(
+            session_id=session_id,
+            user_id=str(user["id"]),
+            kind=kind,
+            url=url,
+            path=str(path),
+            label=filename or "",
+        )
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
 
 
-def register_characters(user: dict[str, Any], session_id: str, cards: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def register_characters(
+    user: dict[str, Any],
+    session_id: str,
+    cards: list[dict[str, Any]],
+    *,
+    created_out: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
     registered = store.character_artifact_ids(session_id)
     people = []
     for card in cards:
@@ -109,15 +119,23 @@ def register_characters(user: dict[str, Any], session_id: str, cards: list[dict[
                 out = settings.output_path / "ai-images" / _safe_user_id(user["id"]) / "character-refs" / file_name
                 out.parent.mkdir(parents=True, exist_ok=True)
                 out.write_bytes(data)
-                art_id = store.create_artifact(
-                    session_id=session_id,
-                    user_id=str(user["id"]),
-                    kind="character_ref",
-                    url=f"/ai-images/{_safe_user_id(user['id'])}/character-refs/{file_name}",
-                    path=str(out),
-                    label=card["name"],
-                    meta={"operation": "character_ref", "card_id": card["id"], "image_id": image["id"], "person": person},
-                )["id"]
+                try:
+                    art = store.create_artifact(
+                        session_id=session_id,
+                        user_id=str(user["id"]),
+                        kind="character_ref",
+                        url=f"/ai-images/{_safe_user_id(user['id'])}/character-refs/{file_name}",
+                        path=str(out),
+                        label=card["name"],
+                        meta={"operation": "character_ref", "card_id": card["id"], "image_id": image["id"], "person": person},
+                    )
+                except BaseException:
+                    out.unlink(missing_ok=True)
+                    raise
+                art_id = art["id"]
+                registered[image["id"]] = art_id
+                if created_out is not None:
+                    created_out.append(art)
             ids.append(art_id)
         people.append({**person, "artifact_ids": ids})
     return people
