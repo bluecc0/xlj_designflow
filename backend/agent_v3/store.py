@@ -225,8 +225,12 @@ def restore_waiting_turn(turn_id: str, user_id: str) -> bool:
 
 # ── Turns ─────────────────────────────────────────────────────────────────────
 
-def claim_turn(session_id: str, user_id: str, user_input: str) -> dict[str, Any] | None:
-    """Atomically occupy the session; replaces any waiting_user turn with the new message."""
+def claim_turn_with_session(
+    session_id: str,
+    user_id: str,
+    user_input: str,
+) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    """Atomically occupy the session and return (turn, latest_session_snapshot) from the same transaction."""
     turn = {
         "id": uuid.uuid4().hex,
         "session_id": session_id,
@@ -237,6 +241,12 @@ def claim_turn(session_id: str, user_id: str, user_input: str) -> dict[str, Any]
     }
     with _connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
+        session_row = conn.execute(
+            "SELECT * FROM agent3_sessions WHERE id = ? AND user_id = ?",
+            (session_id, str(user_id)),
+        ).fetchone()
+        if not session_row:
+            return None
         if conn.execute(
             "SELECT 1 FROM agent3_turns WHERE session_id = ? AND status = 'running'",
             (session_id,),
@@ -252,17 +262,44 @@ def claim_turn(session_id: str, user_id: str, user_input: str) -> dict[str, Any]
             "VALUES (?, ?, ?, ?, ?, ?)",
             (turn["id"], session_id, turn["user_id"], "running", user_input, turn["started_at"]),
         )
-    return turn
+        fresh_session = dict(session_row)
+    return turn, fresh_session
 
 
-def claim_answer(turn_id: str, user_id: str) -> bool:
+def claim_turn(session_id: str, user_id: str, user_input: str) -> dict[str, Any] | None:
+    """Atomically occupy the session; replaces any waiting_user turn with the new message."""
+    res = claim_turn_with_session(session_id, user_id, user_input)
+    return res[0] if res else None
+
+
+def claim_answer_with_state(turn_id: str, user_id: str) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    """Atomically transition waiting_user -> running and return (latest_turn, latest_session_snapshot)."""
     with _connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         cur = conn.execute(
             "UPDATE agent3_turns SET status = 'running' "
             "WHERE id = ? AND user_id = ? AND status = 'waiting_user'",
             (turn_id, str(user_id)),
         )
-        return cur.rowcount == 1
+        if cur.rowcount != 1:
+            return None
+        turn_row = conn.execute(
+            "SELECT * FROM agent3_turns WHERE id = ? AND user_id = ?",
+            (turn_id, str(user_id)),
+        ).fetchone()
+        if not turn_row:
+            return None
+        session_row = conn.execute(
+            "SELECT * FROM agent3_sessions WHERE id = ? AND user_id = ?",
+            (turn_row["session_id"], str(user_id)),
+        ).fetchone()
+        if not session_row:
+            return None
+        return dict(turn_row), dict(session_row)
+
+
+def claim_answer(turn_id: str, user_id: str) -> bool:
+    return claim_answer_with_state(turn_id, user_id) is not None
 
 
 def get_turn(turn_id: str, user_id: str) -> dict[str, Any] | None:
@@ -441,6 +478,15 @@ def create_artifact(
     with _connect() as conn:
         _insert_artifact(conn, artifact)
     return artifact
+
+
+def delete_artifact(artifact_id: str, user_id: str) -> bool:
+    with _connect() as conn:
+        cur = conn.execute(
+            "DELETE FROM agent3_artifacts WHERE id = ? AND user_id = ?",
+            (artifact_id, str(user_id)),
+        )
+        return cur.rowcount == 1
 
 
 def _insert_artifact(conn, a: dict[str, Any]) -> None:

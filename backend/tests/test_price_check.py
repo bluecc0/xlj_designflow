@@ -1567,7 +1567,8 @@ class ColorMarkFilterTest(unittest.TestCase):
         self.assertEqual(chunked, {"7-热销TOP榜/童/羽绒服TOP榜.png"})
         self.assertNotIn("散图/1.png", chunked)
 
-        # 代码层强保留：含糊/通用路径、未知目录、同时包含目标独占词的合图，即使模型全标 skip 也绝不能删
+        # 代码层强保留：目标路径 + 装饰词（banner/bg/规则/背景）、含糊/通用路径、未知目录、含目标独占词合图，
+        # 即使模型全标 skip 且另有保留图，也绝不能被剪掉
         mixed_paths = [
             "1.png",
             "散图/02.jpg",
@@ -1577,10 +1578,15 @@ class ColorMarkFilterTest(unittest.TestCase):
             "4-未知目录/图.png",
             "7-热销TOP榜/跑鞋_羽绒服合图.png",
             "7-热销TOP榜/男/跑鞋TOP榜.png",
+            "7-热销TOP榜/男/跑鞋TOP榜-banner.png",
+            "7-热销TOP榜/男/跑鞋TOP榜-bg.png",
+            "7-热销TOP榜/男/跑鞋TOP榜-规则.png",
+            "8-新品上市/男-鞋履-背景.png",
             "7-热销TOP榜/童/羽绒服TOP榜.png",
             "8-新品上市/男-鞋履.png",
             "8-新品上市/女-鞋履.png",
             "0-导航/nav.png",
+            "圣诞色卡/01.png",
         ]
         targets2 = ["热销TOP榜 / 男子 / 跑鞋TOP榜", "12.2新品上市 / 男子 / 鞋履"]
         skipped2 = [
@@ -1590,20 +1596,23 @@ class ColorMarkFilterTest(unittest.TestCase):
         ]
 
         async def skip_most(*args, **kwargs):
-            # 试图把前 11 张（除最后 1 张外）全部排除，验证代码层只放行有明确排除依据的路径
             return Resp(json.dumps({"skip": list(range(1, len(mixed_paths) + 1))}))
 
-        # 给 12 张再拼 1 张保留位避免触发“全部排空”护栏，专门测每条路径的代码层放行规则
         with patch.object(price_check, "routed_chat_completion", skip_most):
             guarded = asyncio.run(price_check.prune_image_paths("双12/wap", mixed_paths, targets2, skipped2))
         self.assertEqual(
             guarded,
-            {"7-热销TOP榜/童/羽绒服TOP榜.png", "8-新品上市/女-鞋履.png", "0-导航/nav.png"},
+            {"7-热销TOP榜/童/羽绒服TOP榜.png", "8-新品上市/女-鞋履.png", "0-导航/nav.png", "圣诞色卡/01.png"},
         )
         for must_keep in (
             "1.png", "散图/02.jpg", "修改版/a.png", "首页/KV.png",
             "7-热销TOP榜/1.png", "4-未知目录/图.png", "7-热销TOP榜/跑鞋_羽绒服合图.png",
-            "7-热销TOP榜/男/跑鞋TOP榜.png", "8-新品上市/男-鞋履.png",
+            "7-热销TOP榜/男/跑鞋TOP榜.png",
+            "7-热销TOP榜/男/跑鞋TOP榜-banner.png",
+            "7-热销TOP榜/男/跑鞋TOP榜-bg.png",
+            "7-热销TOP榜/男/跑鞋TOP榜-规则.png",
+            "8-新品上市/男-鞋履-背景.png",
+            "8-新品上市/男-鞋履.png",
         ):
             self.assertNotIn(must_keep, guarded)
 

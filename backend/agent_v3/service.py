@@ -229,6 +229,9 @@ def _launch_turn(
 ) -> AsyncIterator[str]:
     """Start the independent background runner immediately, decoupled from SSE consumption."""
     session_id = session["id"]
+    # Always reload the latest persisted session snapshot after claim so a stale pre-upload
+    # snapshot can never overwrite messages or workspace saved by a just-finished prior turn.
+    session = store.get_session(session_id, str(user["id"])) or session
     bus = EventBus(session_id, turn_id)
     workspace = SessionWorkspace.from_json(session.get("workspace_json"))
     pic_uploads = [u["id"] for u in (uploads or []) if u.get("kind") != "table"]

@@ -723,6 +723,110 @@ class AgentV3RuntimeAndRoutesTests(unittest.TestCase):
         assert wt_after is not None
         self.assertEqual(wt_after["status"], "waiting_user")
 
+    def test_upload_race_while_prior_turn_finishes_and_409_leaves_no_orphan_uploads(self):
+        from pydantic_ai.messages import ModelMessagesTypeAdapter
+
+        app = FastAPI()
+
+        @app.middleware("http")
+        async def _inject_user(request: Request, call_next):
+            request.state.user = self.current_user
+            return await call_next(request)
+
+        app.include_router(routes.router)
+        client = TestClient(app, raise_server_exceptions=False)
+
+        sess = store.create_session(self.current_user["id"], title="concurrent_upload_race")
+        # 模拟 A 轮先占用会话并在 B 读完初始 session、等待附件解析期间完成写回
+        turn_a = store.claim_turn(sess["id"], self.current_user["id"], "上一轮需求")
+        assert turn_a is not None
+
+        orig_read_uploads = routes._read_uploads
+
+        async def slow_read_uploads_while_a_finishes(images, files):
+            res = await orig_read_uploads(images, files)
+            # 此时 B 已走完 _session() 拿到了旧快照，尚未 claim；A 在此刻完成并写入历史与 workspace
+            msgs_a = [
+                ModelRequest(parts=[UserPromptPart(content="上一轮需求：品牌主色橙色")]),
+                ModelResponse(parts=[TextPart(content="上一轮已保存橙色方案。")]),
+            ]
+            ws_a = SessionWorkspace(loaded_skills={"demo-skill": {"scripts": []}})
+            store.save_session_state(
+                sess["id"],
+                messages_json=ModelMessagesTypeAdapter.dump_json(msgs_a).decode("utf-8"),
+                workspace_json=ws_a.to_json(),
+            )
+            store.update_turn(turn_a["id"], status="done")
+            return res
+
+        seen_in_b = []
+
+        async def sfn_b(messages, info):
+            seen_in_b.append(list(messages))
+            yield "收到新上传图，已接着上一轮的橙色方案继续。"
+
+        with (
+            patch.object(routes, "enforce_user_quota_http", lambda *a, **kw: None),
+            patch.object(routes, "_read_uploads", slow_read_uploads_while_a_finishes),
+            patch.object(service, "model_factory", lambda sid=None, tid=None: FunctionModel(stream_function=sfn_b)),
+        ):
+            resp = client.post(
+                f"/agent3/sessions/{sess['id']}/messages",
+                data={"message": "接着改一下"},
+                files=[("images", ("ref.png", _png_bytes(), "image/png"))],
+            )
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn("turn.finished", resp.text)
+        # B 必须看到 A 刚写入的历史，且落盘后 A 的历史与 workspace 完整保留不被旧快照覆盖
+        seen_texts = [str(getattr(p, "content", "")) for m in seen_in_b[0] for p in m.parts]
+        self.assertTrue(any("上一轮已保存橙色方案" in t for t in seen_texts))
+        after_s = store.get_session(sess["id"], self.current_user["id"])
+        assert after_s is not None
+        final_msgs = ModelMessagesTypeAdapter.validate_json(after_s["messages_json"])
+        final_texts = [str(getattr(p, "content", "")) for m in final_msgs for p in m.parts]
+        self.assertTrue(any("上一轮已保存橙色方案" in t for t in final_texts))
+        self.assertTrue(any("已接着上一轮的橙色方案继续" in t for t in final_texts))
+        ws_after = SessionWorkspace.from_json(after_s["workspace_json"])
+        self.assertIn("demo-skill", ws_after.loaded_skills)
+
+        # P2：409（会话忙碌 / 重复提交回答）绝不能落盘或写入会话素材表
+        upload_dir = settings.output_path / "agent3-uploads" / self.current_user["id"] / sess["id"]
+        before_arts = len(store.list_artifacts(sess["id"]))
+        before_files = len(list(upload_dir.glob("*"))) if upload_dir.exists() else 0
+
+        busy_turn = store.claim_turn(sess["id"], self.current_user["id"], "运行中")
+        assert busy_turn is not None
+        with patch.object(routes, "enforce_user_quota_http", lambda *a, **kw: None):
+            r_busy = client.post(
+                f"/agent3/sessions/{sess['id']}/messages",
+                data={"message": "忙碌时误点发送"},
+                files=[("images", ("dup.png", _png_bytes((20, 40, 60)), "image/png"))],
+            )
+            r_dup_ans = client.post(
+                f"/agent3/turns/{busy_turn['id']}/answer",
+                data={"answer": "重复回答"},
+                files=[("images", ("dup2.png", _png_bytes((60, 40, 20)), "image/png"))],
+            )
+        self.assertEqual(r_busy.status_code, 409)
+        self.assertEqual(r_dup_ans.status_code, 409)
+        self.assertEqual(len(store.list_artifacts(sess["id"])), before_arts)
+        self.assertEqual(len(list(upload_dir.glob("*"))) if upload_dir.exists() else 0, before_files)
+        store.update_turn(busy_turn["id"], status="done")
+
+        # claim 后启动失败时，本次刚写入的附件文件和素材记录也必须一并清理
+        with (
+            patch.object(routes, "enforce_user_quota_http", lambda *a, **kw: None),
+            patch.object(service, "start_turn", side_effect=RuntimeError("launch fail")),
+        ):
+            r_fail = client.post(
+                f"/agent3/sessions/{sess['id']}/messages",
+                data={"message": "启动失败清理附件"},
+                files=[("images", ("orphan.png", _png_bytes((90, 90, 90)), "image/png"))],
+            )
+        self.assertEqual(r_fail.status_code, 500)
+        self.assertEqual(len(store.list_artifacts(sess["id"])), before_arts)
+        self.assertEqual(len(list(upload_dir.glob("*"))) if upload_dir.exists() else 0, before_files)
+
 
 if __name__ == "__main__":
     unittest.main()

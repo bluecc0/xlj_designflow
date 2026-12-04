@@ -174,6 +174,21 @@ def get_session_traces(request: Request, session_id: str, after_seq: int = 0):
     }
 
 
+def _cleanup_uploads(uploads: list[dict[str, Any]], user_id: str) -> None:
+    """Remove artifacts & local files created during a failed turn startup."""
+    for art in uploads:
+        try:
+            store.delete_artifact(art["id"], user_id)
+        except Exception:
+            pass
+        try:
+            p = Path(str(art.get("path") or ""))
+            if p.is_file():
+                p.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+
 @router.post("/sessions/{session_id}/messages")
 async def send_message(
     request: Request,
@@ -190,17 +205,20 @@ async def send_message(
     cards = resolve_cards(user, character_ids)
     if not text and not images and not files:
         raise HTTPException(400, "消息不能为空")
+    # Stage & validate attachments in memory BEFORE claiming, so 409 busy leaves zero side effects.
     saved = await _read_uploads(images, files)
-    characters = await asyncio.to_thread(service.register_characters, user, session_id, cards)
-    uploads = [await asyncio.to_thread(service.save_upload, user, session_id, data, name) for data, name in saved]
+    claimed = store.claim_turn_with_session(session_id, str(user["id"]), text)
+    if not claimed:
+        raise HTTPException(409, "上一轮还在进行中，请等它完成或先停止")
+    turn, fresh_session = claimed
+    uploads: list[dict[str, Any]] = []
     try:
-        turn = service.claim_turn(user, session, text)
-    except service.TurnBusy as exc:
-        raise HTTPException(409, str(exc))
-    try:
+        characters = await asyncio.to_thread(service.register_characters, user, session_id, cards)
+        for data, name in saved:
+            uploads.append(await asyncio.to_thread(service.save_upload, user, session_id, data, name))
         stream = service.start_turn(
             user,
-            session,
+            fresh_session,
             text,
             uploads,
             skill=skill.strip(),
@@ -208,6 +226,7 @@ async def send_message(
             characters=characters,
         )
     except BaseException:
+        _cleanup_uploads(uploads, str(user["id"]))
         store.update_turn(turn["id"], status="failed", error="启动本轮任务失败，请重试")
         raise
     return _stream(stream)
@@ -240,21 +259,27 @@ async def answer(
             parsed_choice = None
     if not text and not parsed_choice and not images and not files:
         raise HTTPException(400, "回答不能为空")
+    # Stage & validate attachments in memory BEFORE claiming answer, so 409 leaves zero side effects.
     saved = await _read_uploads(images, files)
-    uploads = [await asyncio.to_thread(service.save_upload, user, session["id"], data, name) for data, name in saved]
-    if not store.claim_answer(turn_id, str(user["id"])):
+    claimed = store.claim_answer_with_state(turn_id, str(user["id"]))
+    if not claimed:
         raise HTTPException(409, "这一轮没有在等待回答")
+    fresh_turn, fresh_session = claimed
+    uploads: list[dict[str, Any]] = []
     try:
+        for data, name in saved:
+            uploads.append(await asyncio.to_thread(service.save_upload, user, fresh_session["id"], data, name))
         stream = service.resume_turn(
             user,
-            session,
-            turn,
+            fresh_session,
+            fresh_turn,
             text,
             choice_payload=parsed_choice,
             claimed=True,
             uploads=uploads,
         )
     except BaseException:
+        _cleanup_uploads(uploads, str(user["id"]))
         store.restore_waiting_turn(turn_id, str(user["id"]))
         raise
     return _stream(stream)
