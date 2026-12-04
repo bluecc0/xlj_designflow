@@ -169,8 +169,10 @@ async def answer(request: Request, turn_id: str, answer: str = Form(""),
         raise HTTPException(404, "轮次不存在")
     _user_, session = _session(request, turn["session_id"])
     started = float(turn.get("started_at") or 0)
-    if not _v2_new_work_allowed() and started and time.time() - started > V2_ANSWER_GRACE_SECONDS:
-        raise HTTPException(410, V2_RETIRED_MESSAGE)
+    if not _v2_new_work_allowed():
+        retired_at = store.retirement_time()
+        if not (0 < started < retired_at and time.time() < retired_at + V2_ANSWER_GRACE_SECONDS):
+            raise HTTPException(410, V2_RETIRED_MESSAGE)
     enforce_user_quota_http(user, action="Agent 继续执行", allow_free_route=has_free_model_route("agent_llm"))
     text = answer.strip()
     if not text and not images and not files:

@@ -15,68 +15,125 @@ const prepareMatch = chatSrc.match(
 )
 assert.ok(prepareMatch, 'Chat.jsx should define prepareAgentSendTarget')
 
-const restoreMatch = chatSrc.match(
-  /const restoreUnacceptedAnswerWaiting = function\(turnRef, target, accepted\) \{[\s\S]*?\n\};/
+const reconcileMatch = chatSrc.match(
+  /const reconcileAgentSubmission = async function\(opts\) \{[\s\S]*?\n\};/
 )
-assert.ok(restoreMatch, 'Chat.jsx should define restoreUnacceptedAnswerWaiting')
-
-const ctx = {
-  Promise,
-  Error,
-  Boolean,
-  Object,
-}
+assert.ok(reconcileMatch)
+const ctx = { Promise, Error, Boolean, Object, Number }
 vm.runInNewContext(
-  resolverMatch[0] + '\n' + prepareMatch[0] + '\n' + restoreMatch[0] +
-    '\nthis._exports = { createAgentConfigResolver, prepareAgentSendTarget, restoreUnacceptedAnswerWaiting };',
-  ctx
+  resolverMatch[0] + '\n' + prepareMatch[0] + '\n' + reconcileMatch[0] +
+    '\nthis._exports = { createAgentConfigResolver, prepareAgentSendTarget, reconcileAgentSubmission };', ctx
 )
-const { createAgentConfigResolver, prepareAgentSendTarget, restoreUnacceptedAnswerWaiting } = ctx._exports
+const { createAgentConfigResolver, prepareAgentSendTarget, reconcileAgentSubmission } = ctx._exports
 
-test('answer POST failing before first server event restores waiting turn so retry answers the original turn, not a new message', async () => {
-  assert.match(chatSrc, /restoreUnacceptedAnswerWaiting\(agentTurnRef\.current, target, draftCleared\)/)
-
-  const resolver = createAgentConfigResolver(async () => ({ enabled: true, is_admin: false }))
-  const turnRef = { turnId: '', waitingTurnId: 'turn_waiting_7' }
-  const calls = []
-  let attempt = 0
-
-  const runSend = async () => {
-    const target = await prepareAgentSendTarget({
-      configResolver: resolver,
-      currentSessionId: 'v3_sess',
-      isLegacyReadonly: false,
-      waitingTurnId: turnRef.waitingTurnId,
-      createV3Session: async () => ({ id: 'must_not_create' }),
-    })
-    let accepted = false
-    try {
-      if (target.mode === 'answer') {
-        turnRef.waitingTurnId = ''
-        calls.push('answerAgent3:' + target.waitingTurnId)
-        attempt += 1
-        if (attempt === 1) throw new Error('HTTP 503')
-        accepted = true // first server event received
-      } else {
-        calls.push('sendAgent3Message:' + target.sessionId)
-        accepted = true
-      }
-    } catch (e) {
-      restoreUnacceptedAnswerWaiting(turnRef, target, accepted)
-      throw e
-    }
+test('lost answer confirmation consults persisted events and never resubmits an accepted answer', async () => {
+  const turnRef = { waitingTurnId: '', uncertainSubmission: { sessionId: 's', mode: 'answer', waitingTurnId: 't', afterSeq: 8 } }
+  let clears = 0
+  const applied = []
+  const opts = {
+    turnRef,
+    onEvent: ev => applied.push(ev.type),
+    onAccepted: () => { clears++ },
+    fetchSession: async () => ({ events: [
+      { seq: 8, type: 'input.answered', turn_id: 't' }, // previous answer, before this POST
+    ], active_turn: { id: 't', status: 'waiting_user' } }),
   }
+  assert.equal(await reconcileAgentSubmission(opts), false)
+  assert.equal(turnRef.waitingTurnId, 't')
+  assert.equal(clears, 0)
 
-  await assert.rejects(() => runSend(), /503/)
-  assert.equal(turnRef.waitingTurnId, 'turn_waiting_7', 'waiting turn id restored after unaccepted answer')
-  await runSend()
-  assert.deepEqual(calls, ['answerAgent3:turn_waiting_7', 'answerAgent3:turn_waiting_7'])
-  assert.equal(turnRef.waitingTurnId, '', 'accepted answer consumes the waiting id')
+  turnRef.uncertainSubmission = { sessionId: 's', mode: 'answer', waitingTurnId: 't', afterSeq: 8 }
+  opts.fetchSession = async () => ({ events: [
+    { seq: 9, type: 'input.answered', turn_id: 't' },
+    { seq: 10, type: 'turn.finished', turn_id: 't' },
+  ], active_turn: null })
+  assert.equal(await reconcileAgentSubmission(opts), true)
+  assert.equal(turnRef.waitingTurnId, '')
+  assert.equal(turnRef.uncertainSubmission, null)
+  assert.equal(clears, 1)
+})
 
-  // After the server has accepted (first event seen) a later failure must NOT restore the id
-  const ref2 = { turnId: 't', waitingTurnId: '' }
-  assert.equal(restoreUnacceptedAnswerWaiting(ref2, { mode: 'answer', waitingTurnId: 'turn_x' }, true), false)
-  assert.equal(ref2.waitingTurnId, '')
+test('unavailable status or claim without confirmation keeps submission uncertain and blocks another POST', async () => {
+  const turnRef = { uncertainSubmission: { sessionId: 's', mode: 'message', afterSeq: 4 } }
+  const pending = turnRef.uncertainSubmission
+  const opts = { turnRef, onEvent: () => {}, fetchSession: async () => { throw new Error('offline') } }
+  await assert.rejects(() => reconcileAgentSubmission(opts), /offline/)
+  assert.equal(turnRef.uncertainSubmission, pending)
+  opts.fetchSession = async () => ({ events: [], active_turn: { id: 't', status: 'running' } })
+  await assert.rejects(() => reconcileAgentSubmission(opts), /\u65e0\u6cd5\u786e\u8ba4/)
+  assert.equal(turnRef.uncertainSubmission, pending)
+  opts.fetchSession = async () => ({ events: [{ seq: 5, type: 'turn.started', turn_id: 't' }], active_turn: { id: 't', status: 'running' } })
+  assert.equal(await reconcileAgentSubmission(opts), true)
+  assert.equal(turnRef.turnId, 't')
+})
+
+test('real config API failure stays retryable instead of caching a disabled response', async () => {
+  const apiSrc = fs.readFileSync(require.resolve('../src/api.js'), 'utf8')
+  let calls = 0
+  const window = { location: { origin: 'http://test' } }
+  vm.runInNewContext(apiSrc, {
+    window,
+    fetch: async () => {
+      calls++
+      if (calls === 1) throw new Error('offline')
+      return { ok: true, json: async () => ({ enabled: true, is_admin: false }) }
+    },
+  })
+  const resolver = createAgentConfigResolver(() => window.API.getAgent3Config())
+  await assert.rejects(() => resolver.resolve(), /offline/)
+  assert.equal(resolver.getState().status, 'failed')
+  assert.equal((await resolver.resolve()).enabled, true)
+  assert.equal(calls, 2)
+})
+
+test('actual Chat send branch reconciles a lost answer response before any second POST', async () => {
+  const start = chatSrc.indexOf("    if (agentEnabled && aiOptions.workflow !== 'ai-image') {")
+  const end = chatSrc.indexOf('    // ── 设为头像', start)
+  assert.ok(start > 0 && end > start)
+  let posts = 0, reads = 0, clears = 0
+  let online = false
+  const turnRef = { turnId: '', waitingTurnId: 't' }
+  const floor = 7
+  const sandbox = {
+    Promise, Error, Boolean, Object, Number,
+    agentEnabled: true, aiOptions: { onDraftAccepted: () => { clears++ } },
+    agentSessionId: 's', agentLegacyReadonly: false, agentV3ConfigLoaded: true,
+    agentConfigResolverRef: { current: createAgentConfigResolver(async () => ({ enabled: true })) },
+    agentTurnRef: { current: turnRef },
+    agentStreamRef: { current: { followToken: 0, cursor: { sessionId: 's', floor } } },
+    refImages: [], text: 'yes', executionText: 'yes', activeSkill: '',
+    setIsLoading: () => {}, setMessages: () => {}, setAgentV3Available: () => {},
+    setAgentV3IsAdmin: () => {}, setAgentV3ConfigLoaded: () => {},
+    resetAgentCursor: () => {}, applyAgentEvent: () => false, followAgentTurn: () => {},
+    agent2Reduce: () => {},
+    prepareAgentSendTarget, reconcileAgentSubmission,
+    window: {
+      dfError: () => {},
+      API: {
+        answerAgent3: async () => { posts++; throw new Error('lost response') },
+        sendAgent3Message: async () => { posts++; throw new Error('must not start another turn') },
+        getAgent3Session: async () => {
+          reads++
+          if (!online) throw new Error('offline')
+          return { events: [{ seq: 8, type: 'input.answered', turn_id: 't' }], active_turn: { id: 't', status: 'running' } }
+        },
+      },
+    },
+  }
+  vm.runInNewContext('this.send = async function() {\n' + chatSrc.slice(start, end) + '\n};', sandbox)
+  await sandbox.send()
+  assert.equal(posts, 1)
+  assert.equal(clears, 0, 'draft remains until acceptance is proven')
+  assert.ok(turnRef.uncertainSubmission)
+  await sandbox.send()
+  assert.equal(posts, 1, 'offline lookup blocks another POST')
+  online = true
+  await sandbox.send()
+  assert.equal(posts, 1, 'recovered acceptance follows the original turn without replaying')
+  assert.equal(clears, 1)
+  assert.equal(turnRef.waitingTurnId, '')
+  assert.equal(turnRef.turnId, 't')
+  assert.equal(reads, 3)
 })
 
 test('legacy read-only send: first createAgent3Session timeout preserves legacy state and retry creates fresh v3 session instead of sending old v2 id', async () => {

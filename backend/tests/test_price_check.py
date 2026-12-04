@@ -1130,7 +1130,8 @@ class AnswerWithAttachmentsTest(unittest.TestCase):
         from backend.agent2 import service, store
         self.tmp = tempfile.TemporaryDirectory()
         self.patches = [patch.object(job_store, "_DB_PATH", Path(self.tmp.name) / "a2.db"),
-                        patch.object(service.settings, "output_path", Path(self.tmp.name) / "out")]
+                        patch.object(service.settings, "output_path", Path(self.tmp.name) / "out"),
+                        patch.dict(os.environ, {"AGENT2_ALLOW_NEW_WORK": "1"}, clear=False)]
         for p in self.patches:
             p.start()
         job_store.init_db()

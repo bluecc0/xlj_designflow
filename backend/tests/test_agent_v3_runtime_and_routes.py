@@ -867,7 +867,6 @@ class AgentV3RuntimeAndRoutesTests(unittest.TestCase):
         self.assertNotIn("ci_new", store.character_artifact_ids(sess["id"]))
     def test_agent2_retired_for_new_work_but_history_and_inflight_answers_remain(self):
         from backend.agent2 import routes as a2_routes, store as a2_store
-        import time as _time
 
         a2_store.init_tables()
         app = FastAPI()
@@ -892,19 +891,34 @@ class AgentV3RuntimeAndRoutesTests(unittest.TestCase):
             self.assertEqual(client.get(f"/agent2/sessions/{session['id']}").status_code, 200)
 
             # 切换前仍在等待回答的轮次允许收尾；超过 24 小时宽限期的拒绝
-            old_turn = a2_store.claim_turn(session["id"], self.current_user["id"], "旧问题")
+            retired_at = a2_store.retirement_time()
+            with patch.object(a2_store.time, "time", lambda: retired_at - 60):
+                old_turn = a2_store.claim_turn(session["id"], self.current_user["id"], "旧问题")
             assert old_turn is not None
             a2_store.update_turn(old_turn["id"], status="waiting_user", engine_state={"pending": {"call_id": "c1"}})
             with patch.object(a2_routes, "enforce_user_quota_http", lambda *a, **kw: None):
-                with patch.object(a2_routes.time, "time", lambda: old_turn["started_at"] + 25 * 3600):
+                with patch.object(a2_routes.time, "time", lambda: retired_at + 25 * 3600):
+                    a2_store.init_tables()  # A restart/reload does not reopen the grace window.
+                    self.assertEqual(a2_store.retirement_time(), retired_at)
                     self.assertEqual(client.post(f"/agent2/turns/{old_turn['id']}/answer", data={"answer": "好"}).status_code, 410)
-                self.assertNotEqual(
-                    client.post(f"/agent2/turns/{old_turn['id']}/answer", data={"answer": "好"}).status_code, 410
-                )
+                with patch.object(a2_routes.service, "resume_turn", return_value=self._empty_stream()):
+                    self.assertEqual(client.post(f"/agent2/turns/{old_turn['id']}/answer", data={"answer": "好"}).status_code, 200)
+
+            # A post-cutover turn (e.g. created while the emergency override was on)
+            # cannot use the legacy answer endpoint after that override is off.
+            post_session = a2_store.create_session(self.current_user["id"])
+            post_turn = a2_store.claim_turn(post_session["id"], self.current_user["id"], "新问题")
+            a2_store.update_turn(post_turn["id"], status="waiting_user")
+            self.assertEqual(client.post(f"/agent2/turns/{post_turn['id']}/answer", data={"answer": "好"}).status_code, 410)
 
         # 应急开关可重新开放
         with patch.dict(os.environ, {"AGENT2_ALLOW_NEW_WORK": "1"}, clear=False):
             self.assertEqual(client.post("/agent2/sessions").status_code, 200)
+
+    @staticmethod
+    async def _empty_stream():
+        if False:
+            yield ""
 
 
 if __name__ == "__main__":

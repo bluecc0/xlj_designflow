@@ -11472,12 +11472,28 @@ const createAgentConfigResolver = function (fetchConfig) {
   };
 };
 
-// 回答某个等待中的轮次时，请求若在服务端确认接收（收到首个轮次事件）前失败，必须把等待 ID 还给原轮次，
-// 否则用户重试会被当成新消息发送，原来的结构化回答/附件不会接回原轮次；已确认接收后不恢复（结果交给续接轮询判定）。
-const restoreUnacceptedAnswerWaiting = function (turnRef, target, accepted) {
-  if (!turnRef || !target || target.mode !== 'answer' || accepted || !target.waitingTurnId) return false;
-  turnRef.waitingTurnId = target.waitingTurnId;
-  return true;
+// A lost response does not prove rejection. Read persisted events before allowing
+// another submission; never replay an uncertain POST automatically.
+const reconcileAgentSubmission = async function (opts) {
+  var pending = opts.turnRef.uncertainSubmission;
+  if (!pending) return false;
+  var data = await opts.fetchSession(pending.sessionId, pending.afterSeq);
+  var accepted = false;
+  (data && data.events || []).forEach(function (ev) {
+    if (Number(ev.seq) > pending.afterSeq && (pending.mode === 'answer' ? ev.type === 'input.answered' && ev.turn_id === pending.waitingTurnId : ev.type === 'turn.started')) {
+      accepted = true;
+    }
+    opts.onEvent(ev);
+  });
+  var active = data && data.active_turn;
+  if (active && active.status === 'running' && !accepted) {
+    throw new Error('暂时无法确认任务是否已提交，请稍后查看对话记录。');
+  }
+  opts.turnRef.turnId = active && active.status === 'running' ? active.id : '';
+  opts.turnRef.waitingTurnId = active && active.status === 'waiting_user' ? active.id : '';
+  opts.turnRef.uncertainSubmission = null;
+  if (accepted && opts.onAccepted) opts.onAccepted();
+  return accepted;
 };
 
 // 发送前原子准备目标会话（仅面向 Agent v3，v2 仅作历史只读查看）：
@@ -12080,6 +12096,7 @@ const Chat = ({
     if (!window.Agent2Cursor.accept(cursor, ev)) return false;
     if (ev.turn_id && !AGENT2_TERMINAL[ev.type] && ev.type !== 'artifact.created') agentTurnRef.current.turnId = ev.turn_id;
     if (ev.type === 'input.required') agentTurnRef.current.waitingTurnId = ev.turn_id;
+    if (ev.type === 'input.answered' || AGENT2_TERMINAL[ev.type] && ev.type !== 'input.required') agentTurnRef.current.waitingTurnId = '';
     setMessages(function (msgs) {
       return agent2Reduce(msgs, ev);
     });
@@ -12141,6 +12158,8 @@ const Chat = ({
           if (applyAgentEvent(ev)) ended = true;
         });
         var running = !!(data && data.active_turn && data.active_turn.status === 'running');
+        agentTurnRef.current.turnId = running ? data.active_turn.id : '';
+        agentTurnRef.current.waitingTurnId = data && data.active_turn && data.active_turn.status === 'waiting_user' ? data.active_turn.id : '';
         if (ended || !running) release();
         if (!running && !(data && data.pending_jobs)) break;
       }
@@ -13444,13 +13463,28 @@ const Chat = ({
       var onAgentEvent = function (ev) {
         // 仅在服务端明确接收并返回首个轮次事件（如 turn.started / input.answered）后再清空草稿，
         // 避免 POST 返回 503/409/400 时丢失用户待发文字、参考图或表格。
-        clearDraftOnce();
+        if (ev && (ev.type === 'turn.started' || ev.type === 'input.answered')) clearDraftOnce();
         if (applyAgentEvent(ev)) ended = true;
       };
       var streamError = null;
       var target = null;
       var sessionId = '';
       try {
+        if (agentTurnRef.current.uncertainSubmission) {
+          var recovered = await reconcileAgentSubmission({
+            turnRef: agentTurnRef.current,
+            fetchSession: function (id, seq) {
+              return window.API.getAgent3Session(id, seq);
+            },
+            onEvent: applyAgentEvent,
+            onAccepted: clearDraftOnce
+          });
+          if (recovered) {
+            followAgentTurn(agentSessionId, Boolean(agentTurnRef.current.turnId));
+            setIsLoading(Boolean(agentTurnRef.current.turnId));
+            return;
+          }
+        }
         target = await prepareAgentSendTarget({
           configResolver: agentConfigResolverRef.current,
           currentSessionId: agentSessionId,
@@ -13498,18 +13532,39 @@ const Chat = ({
         return;
       }
       sessionId = target.sessionId;
+      if (agentStreamRef.current.cursor.sessionId !== sessionId) resetAgentCursor(sessionId);
+      var submission = Object.assign({}, target, {
+        afterSeq: agentStreamRef.current.cursor.floor
+      });
       try {
         if (target.mode === 'answer') {
           agentTurnRef.current.waitingTurnId = '';
           await window.API.answerAgent3(target.waitingTurnId, text.trim(), onAgentEvent, refImages, aiOptions.tables, aiOptions.choicePayload || null);
         } else {
-          if (agentStreamRef.current.cursor.sessionId !== sessionId) resetAgentCursor(sessionId);
           await window.API.sendAgent3Message(sessionId, executionText, refImages, onAgentEvent, activeSkill, aiOptions.characterIds, aiOptions.tables);
         }
+        if (!draftCleared) throw new Error('暂时没有收到提交确认');
       } catch (e) {
         streamError = e;
-        // 回答请求在服务端确认接收（首个事件）之前失败：原轮次仍在等待用户，恢复等待 ID，重试仍作为回答接回原轮次（不自动重放）
-        restoreUnacceptedAnswerWaiting(agentTurnRef.current, target, draftCleared);
+        if (!draftCleared) {
+          agentTurnRef.current.uncertainSubmission = submission;
+          try {
+            var confirmed = await reconcileAgentSubmission({
+              turnRef: agentTurnRef.current,
+              fetchSession: function (id, seq) {
+                return window.API.getAgent3Session(id, seq);
+              },
+              onEvent: function (ev) {
+                if (applyAgentEvent(ev)) ended = true;
+              },
+              onAccepted: clearDraftOnce
+            });
+            if (confirmed) streamError = null;
+          } catch (lookupError) {
+            // Keep the uncertainty marker: the next explicit send must reconcile first.
+            streamError = lookupError;
+          }
+        }
       }
       if (!ended && sessionId && agentTurnRef.current.turnId) {
         // 连接中断但这一轮已在服务端运行：改为按 seq 续接，不当作失败
