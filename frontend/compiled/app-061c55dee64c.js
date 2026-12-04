@@ -11403,7 +11403,115 @@ const Composer = ({
 const AGENT_MODE_KEY = 'designflow_agent_mode_enabled';
 const AGENT2_SESSION_KEY = 'designflow_agent2_session_id';
 const AGENT3_SESSION_KEY = 'designflow_agent3_session_id';
-const AGENT3_MODE_KEY = 'designflow_agent_v3_enabled';
+
+// Agent 版本配置解析器：必须等后端明确确认 enabled 后才可发送；配置失败时不假定 v3 可用，下次发送自动重试。
+const createAgentConfigResolver = function (fetchConfig) {
+  var state = {
+    status: 'idle',
+    enabled: false,
+    isAdmin: false,
+    promise: null
+  };
+  var resolve = function () {
+    if (state.status === 'ready') {
+      return Promise.resolve({
+        enabled: state.enabled,
+        isAdmin: state.isAdmin
+      });
+    }
+    if (state.promise) return state.promise;
+    state.status = 'loading';
+    state.promise = Promise.resolve().then(function () {
+      return fetchConfig();
+    }).then(function (cfg) {
+      if (!cfg || typeof cfg.enabled !== 'boolean') {
+        throw new Error('无法确认 Agent 配置状态');
+      }
+      state.status = 'ready';
+      state.enabled = Boolean(cfg.enabled);
+      state.isAdmin = Boolean(cfg.is_admin);
+      state.promise = null;
+      return {
+        enabled: state.enabled,
+        isAdmin: state.isAdmin
+      };
+    }).catch(function (err) {
+      state.status = 'failed';
+      state.enabled = false;
+      state.promise = null;
+      throw err;
+    });
+    return state.promise;
+  };
+  var reset = function () {
+    state = {
+      status: 'idle',
+      enabled: false,
+      isAdmin: false,
+      promise: null
+    };
+  };
+  var getState = function () {
+    return {
+      status: state.status,
+      enabled: state.enabled,
+      isAdmin: state.isAdmin
+    };
+  };
+  return {
+    resolve: resolve,
+    reset: reset,
+    getState: getState
+  };
+};
+
+// 发送前原子准备目标会话：
+// 1. 先等待后端确认版本配置（enabled=false 时降级走 v2，配置失败直接中止不盲发 v3）；
+// 2. 在旧版只读会话中发送时，必须先成功创建新会话 ID，再原子切换只读态/会话 ID/界面，失败保留旧对话且绝不复用旧 v2 ID。
+const prepareAgentSendTarget = async function (opts) {
+  var cfg = await opts.configResolver.resolve();
+  var useV3 = Boolean(cfg && cfg.enabled);
+  var isLegacy = Boolean(opts.isLegacyReadonly);
+  if (opts.onConfigResolved) opts.onConfigResolved(cfg);
+  if (!isLegacy && opts.waitingTurnId) {
+    return {
+      mode: 'answer',
+      useV3: useV3,
+      waitingTurnId: opts.waitingTurnId,
+      sessionId: opts.currentSessionId || '',
+      promotedFromLegacy: false
+    };
+  }
+  if (isLegacy) {
+    var fresh = useV3 ? await opts.createV3Session() : await opts.createV2Session();
+    if (!fresh || !fresh.id) throw new Error('创建新对话失败，请稍后重试');
+    if (opts.onPromoteFromLegacy) opts.onPromoteFromLegacy(fresh.id, useV3);
+    return {
+      mode: 'message',
+      useV3: useV3,
+      sessionId: fresh.id,
+      promotedFromLegacy: true
+    };
+  }
+  var activeId = (opts.getActiveSessionId ? opts.getActiveSessionId(useV3) : opts.currentSessionId) || '';
+  if (activeId) {
+    return {
+      mode: 'message',
+      useV3: useV3,
+      sessionId: activeId,
+      promotedFromLegacy: false
+    };
+  }
+  var created = useV3 ? await opts.createV3Session() : await opts.createV2Session();
+  if (!created || !created.id) throw new Error('创建新对话失败，请稍后重试');
+  if (opts.onNewSessionCreated) opts.onNewSessionCreated(created.id, useV3);
+  return {
+    mode: 'message',
+    useV3: useV3,
+    sessionId: created.id,
+    promotedFromLegacy: false
+  };
+};
 const AGENT2_TOOL_LABELS = {
   generate_image: '生成图片',
   analyze_image: '看图',
@@ -11798,12 +11906,24 @@ const Chat = ({
       return false;
     }
   });
-  const [agentV3Available, setAgentV3Available] = React.useState(true);
+  const [agentV3Available, setAgentV3Available] = React.useState(false);
   const [agentV3ConfigLoaded, setAgentV3ConfigLoaded] = React.useState(false);
   const [agentV3IsAdmin, setAgentV3IsAdmin] = React.useState(false);
   const [agentLegacyReadonly, setAgentLegacyReadonly] = React.useState(false);
-  const agentV3Active = Boolean(agentV3Available);
+  const agentV3Active = Boolean(agentV3ConfigLoaded && agentV3Available);
   const agentV3Ready = agentV3ConfigLoaded;
+  const agentConfigResolverRef = React.useRef(null);
+  if (!agentConfigResolverRef.current) {
+    agentConfigResolverRef.current = createAgentConfigResolver(function () {
+      if (!window.API || !window.API.getAgent3Config) {
+        return Promise.resolve({
+          enabled: false,
+          is_admin: false
+        });
+      }
+      return window.API.getAgent3Config();
+    });
+  }
   const [traceModal, setTraceModal] = React.useState(null);
   const [agentSessionId, setAgentSessionId] = React.useState(function () {
     try {
@@ -11881,17 +12001,15 @@ const Chat = ({
   }, [agentEnabled]);
   React.useEffect(function () {
     if (!user) return;
-    if (!window.API || !window.API.getAgent3Config) {
-      setAgentV3ConfigLoaded(true);
-      return;
-    }
     var cancelled = false;
-    window.API.getAgent3Config().then(function (cfg) {
+    var resolver = agentConfigResolverRef.current;
+    resolver.reset();
+    setAgentV3ConfigLoaded(false);
+    resolver.resolve().then(function (cfg) {
       if (cancelled) return;
-      var enabled = Boolean(cfg && cfg.enabled);
-      setAgentV3Available(enabled);
-      setAgentV3IsAdmin(Boolean(cfg && cfg.is_admin));
-      if (!enabled) {
+      setAgentV3Available(Boolean(cfg.enabled));
+      setAgentV3IsAdmin(Boolean(cfg.isAdmin));
+      if (!cfg.enabled) {
         try {
           setAgentSessionId(localStorage.getItem(AGENT2_SESSION_KEY) || '');
         } catch (e) {}
@@ -11899,8 +12017,9 @@ const Chat = ({
       setAgentV3ConfigLoaded(true);
     }).catch(function () {
       if (cancelled) return;
-      setAgentV3Available(true);
-      setAgentV3ConfigLoaded(true);
+      // 配置获取失败时不假定 v3 已启用；保持未就绪态，发送时会自动重查配置
+      setAgentV3Available(false);
+      setAgentV3ConfigLoaded(false);
     });
     return function () {
       cancelled = true;
@@ -11994,7 +12113,8 @@ const Chat = ({
         if (st.followToken !== token) return;
         var data;
         try {
-          data = agentV3Active ? await window.API.getAgent3Session(sessionId, st.cursor.floor) : await window.API.getAgent2Session(sessionId, st.cursor.floor);
+          var pollV3 = Boolean(agentConfigResolverRef.current && agentConfigResolverRef.current.getState().enabled);
+          data = pollV3 ? await window.API.getAgent3Session(sessionId, st.cursor.floor) : await window.API.getAgent2Session(sessionId, st.cursor.floor);
         } catch (e) {
           continue;
         }
@@ -12014,13 +12134,14 @@ const Chat = ({
   const stopAgentTurn = React.useCallback(function () {
     var turnId = agentTurnRef.current.turnId;
     if (!turnId) return;
-    var cancelFn = agentV3Active ? window.API.cancelAgent3Turn : window.API.cancelAgent2Turn;
+    var cancelV3 = Boolean(agentConfigResolverRef.current && agentConfigResolverRef.current.getState().enabled);
+    var cancelFn = cancelV3 ? window.API.cancelAgent3Turn : window.API.cancelAgent2Turn;
     cancelFn.call(window.API, turnId).catch(function (e) {
       window.dfToast(e && e.message ? e.message : '停止失败', {
         tone: 'danger'
       });
     });
-  }, [agentV3Active]);
+  }, []);
   const loadAgentSession = React.useCallback(async function (sessionId, isLegacy) {
     resetAgentCursor(sessionId);
     const cursor = agentStreamRef.current.cursor;
@@ -13301,37 +13422,82 @@ const Chat = ({
         if (applyAgentEvent(ev)) ended = true;
       };
       var streamError = null;
-      var fromLegacyReadonly = Boolean(agentLegacyReadonly);
-      var sessionId = fromLegacyReadonly ? '' : agentSessionId;
+      var target = null;
+      var sessionId = '';
       try {
-        if (fromLegacyReadonly) {
-          // 旧版只读会话内发消息或点建议：不报错、不丢内容，自动开启一条新版对话继续执行
-          setAgentLegacyReadonly(false);
-          agentTurnRef.current = {
-            turnId: '',
-            waitingTurnId: ''
-          };
-          setMessages([]);
-          window.dfToast('旧对话为只读，已在新对话中继续');
+        target = await prepareAgentSendTarget({
+          configResolver: agentConfigResolverRef.current,
+          currentSessionId: agentSessionId,
+          isLegacyReadonly: agentLegacyReadonly,
+          waitingTurnId: agentTurnRef.current.waitingTurnId,
+          createV3Session: function () {
+            return window.API.createAgent3Session();
+          },
+          createV2Session: function () {
+            return window.API.createAgent2Session();
+          },
+          getActiveSessionId: function (useV3) {
+            if (!agentV3ConfigLoaded || useV3 !== agentV3Active) {
+              try {
+                return localStorage.getItem(useV3 ? AGENT3_SESSION_KEY : AGENT2_SESSION_KEY) || '';
+              } catch (e) {
+                return '';
+              }
+            }
+            return agentSessionId || '';
+          },
+          onConfigResolved: function (cfg) {
+            setAgentV3Available(Boolean(cfg.enabled));
+            setAgentV3IsAdmin(Boolean(cfg.isAdmin));
+            if (!agentV3ConfigLoaded && !cfg.enabled) {
+              try {
+                setAgentSessionId(localStorage.getItem(AGENT2_SESSION_KEY) || '');
+              } catch (e) {}
+            }
+            setAgentV3ConfigLoaded(true);
+          },
+          onPromoteFromLegacy: function (newId) {
+            setAgentLegacyReadonly(false);
+            agentTurnRef.current = {
+              turnId: '',
+              waitingTurnId: ''
+            };
+            setAgentSessionId(newId);
+            resetAgentCursor(newId);
+            setMessages([]);
+            window.dfToast('旧对话为只读，已在新对话中继续');
+          },
+          onNewSessionCreated: function (newId) {
+            setAgentLegacyReadonly(false);
+            setAgentSessionId(newId);
+            resetAgentCursor(newId);
+          }
+        });
+      } catch (prepErr) {
+        // 配置确认失败或创建新会话失败：完整保留旧会话/当前状态，并把刚输入的文案放回输入框便于直接重试
+        if (text && text.trim()) {
+          setLocalSeed({
+            text: String(text),
+            skill: activeSkill || '',
+            characterIds: aiOptions.characterIds || []
+          });
         }
-        var waitingTurnId = fromLegacyReadonly ? '' : agentTurnRef.current.waitingTurnId;
-        if (waitingTurnId) {
+        window.dfError(prepErr, '暂时无法发起新对话，请稍后重试。');
+        setIsLoading(false);
+        return;
+      }
+      sessionId = target.sessionId;
+      try {
+        if (target.mode === 'answer') {
           agentTurnRef.current.waitingTurnId = '';
-          if (agentV3Active) {
-            await window.API.answerAgent3(waitingTurnId, text.trim(), onAgentEvent, refImages, aiOptions.tables, aiOptions.choicePayload || null);
+          if (target.useV3) {
+            await window.API.answerAgent3(target.waitingTurnId, text.trim(), onAgentEvent, refImages, aiOptions.tables, aiOptions.choicePayload || null);
           } else {
-            await window.API.answerAgent2(waitingTurnId, text.trim(), onAgentEvent, refImages, aiOptions.tables);
+            await window.API.answerAgent2(target.waitingTurnId, text.trim(), onAgentEvent, refImages, aiOptions.tables);
           }
         } else {
-          if (fromLegacyReadonly) {
-            var fresh = agentV3Active ? await window.API.createAgent3Session() : await window.API.createAgent2Session();
-            sessionId = fresh.id;
-            setAgentSessionId(sessionId);
-          } else {
-            sessionId = await ensureAgentSession();
-          }
           if (agentStreamRef.current.cursor.sessionId !== sessionId) resetAgentCursor(sessionId);
-          if (agentV3Active) {
+          if (target.useV3) {
             await window.API.sendAgent3Message(sessionId, executionText, refImages, onAgentEvent, activeSkill, aiOptions.characterIds, aiOptions.tables);
           } else {
             await window.API.sendAgent2Message(sessionId, executionText, refImages, onAgentEvent, activeSkill, aiOptions.characterIds, aiOptions.tables);
