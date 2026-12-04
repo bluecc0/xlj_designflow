@@ -5130,6 +5130,14 @@ const createAgentConfigResolver = function(fetchConfig) {
   return { resolve: resolve, reset: reset, getState: getState };
 };
 
+// 回答某个等待中的轮次时，请求若在服务端确认接收（收到首个轮次事件）前失败，必须把等待 ID 还给原轮次，
+// 否则用户重试会被当成新消息发送，原来的结构化回答/附件不会接回原轮次；已确认接收后不恢复（结果交给续接轮询判定）。
+const restoreUnacceptedAnswerWaiting = function(turnRef, target, accepted) {
+  if (!turnRef || !target || target.mode !== 'answer' || accepted || !target.waitingTurnId) return false;
+  turnRef.waitingTurnId = target.waitingTurnId;
+  return true;
+};
+
 // 发送前原子准备目标会话（仅面向 Agent v3，v2 仅作历史只读查看）：
 // 1. 先等待后端确认 v3 可用（若后端明确返回不可用，报错暂停并保留草稿，绝不回退写入 v2）；
 // 2. 在旧版只读会话中发送时，必须先成功创建新 v3 会话 ID，再原子切换只读态/会话 ID/界面，失败保留旧对话且绝不复用旧 v2 ID。
@@ -6821,6 +6829,8 @@ const Chat = ({ template, onComposeComplete, user, onRequestSpecialTemplate, see
         }
       } catch (e) {
         streamError = e;
+        // 回答请求在服务端确认接收（首个事件）之前失败：原轮次仍在等待用户，恢复等待 ID，重试仍作为回答接回原轮次（不自动重放）
+        restoreUnacceptedAnswerWaiting(agentTurnRef.current, target, draftCleared);
       }
       if (!ended && sessionId && agentTurnRef.current.turnId) {
         // 连接中断但这一轮已在服务端运行：改为按 seq 续接，不当作失败

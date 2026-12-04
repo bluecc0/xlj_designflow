@@ -1113,7 +1113,8 @@ class TableUploadRouteTest(unittest.TestCase):
                     pass
                 return ticks
 
-            with patch.object(service, "slim_table", slow_slim), patch.object(service, "start_turn", fake_start_turn):
+            with patch.dict(os.environ, {"AGENT2_ALLOW_NEW_WORK": "1"}, clear=False), \
+                    patch.object(service, "slim_table", slow_slim), patch.object(service, "start_turn", fake_start_turn):
                 ticks = asyncio.run(scenario())
             self.assertEqual(threads, [False])           # 表格处理不在主线程（事件循环）里
             self.assertEqual(ticks, 5)                   # 处理期间其他协程照常运行

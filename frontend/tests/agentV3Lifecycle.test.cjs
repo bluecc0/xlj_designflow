@@ -15,6 +15,11 @@ const prepareMatch = chatSrc.match(
 )
 assert.ok(prepareMatch, 'Chat.jsx should define prepareAgentSendTarget')
 
+const restoreMatch = chatSrc.match(
+  /const restoreUnacceptedAnswerWaiting = function\(turnRef, target, accepted\) \{[\s\S]*?\n\};/
+)
+assert.ok(restoreMatch, 'Chat.jsx should define restoreUnacceptedAnswerWaiting')
+
 const ctx = {
   Promise,
   Error,
@@ -22,10 +27,57 @@ const ctx = {
   Object,
 }
 vm.runInNewContext(
-  resolverMatch[0] + '\n' + prepareMatch[0] + '\nthis._exports = { createAgentConfigResolver, prepareAgentSendTarget };',
+  resolverMatch[0] + '\n' + prepareMatch[0] + '\n' + restoreMatch[0] +
+    '\nthis._exports = { createAgentConfigResolver, prepareAgentSendTarget, restoreUnacceptedAnswerWaiting };',
   ctx
 )
-const { createAgentConfigResolver, prepareAgentSendTarget } = ctx._exports
+const { createAgentConfigResolver, prepareAgentSendTarget, restoreUnacceptedAnswerWaiting } = ctx._exports
+
+test('answer POST failing before first server event restores waiting turn so retry answers the original turn, not a new message', async () => {
+  assert.match(chatSrc, /restoreUnacceptedAnswerWaiting\(agentTurnRef\.current, target, draftCleared\)/)
+
+  const resolver = createAgentConfigResolver(async () => ({ enabled: true, is_admin: false }))
+  const turnRef = { turnId: '', waitingTurnId: 'turn_waiting_7' }
+  const calls = []
+  let attempt = 0
+
+  const runSend = async () => {
+    const target = await prepareAgentSendTarget({
+      configResolver: resolver,
+      currentSessionId: 'v3_sess',
+      isLegacyReadonly: false,
+      waitingTurnId: turnRef.waitingTurnId,
+      createV3Session: async () => ({ id: 'must_not_create' }),
+    })
+    let accepted = false
+    try {
+      if (target.mode === 'answer') {
+        turnRef.waitingTurnId = ''
+        calls.push('answerAgent3:' + target.waitingTurnId)
+        attempt += 1
+        if (attempt === 1) throw new Error('HTTP 503')
+        accepted = true // first server event received
+      } else {
+        calls.push('sendAgent3Message:' + target.sessionId)
+        accepted = true
+      }
+    } catch (e) {
+      restoreUnacceptedAnswerWaiting(turnRef, target, accepted)
+      throw e
+    }
+  }
+
+  await assert.rejects(() => runSend(), /503/)
+  assert.equal(turnRef.waitingTurnId, 'turn_waiting_7', 'waiting turn id restored after unaccepted answer')
+  await runSend()
+  assert.deepEqual(calls, ['answerAgent3:turn_waiting_7', 'answerAgent3:turn_waiting_7'])
+  assert.equal(turnRef.waitingTurnId, '', 'accepted answer consumes the waiting id')
+
+  // After the server has accepted (first event seen) a later failure must NOT restore the id
+  const ref2 = { turnId: 't', waitingTurnId: '' }
+  assert.equal(restoreUnacceptedAnswerWaiting(ref2, { mode: 'answer', waitingTurnId: 'turn_x' }, true), false)
+  assert.equal(ref2.waitingTurnId, '')
+})
 
 test('legacy read-only send: first createAgent3Session timeout preserves legacy state and retry creates fresh v3 session instead of sending old v2 id', async () => {
   const resolver = createAgentConfigResolver(async () => ({ enabled: true, is_admin: false }))

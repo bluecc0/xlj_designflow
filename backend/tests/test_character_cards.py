@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import os
 import re
 import tempfile
 import unittest
@@ -431,6 +432,7 @@ class CharacterCardApiTest(unittest.IsolatedAsyncioTestCase):
 
         session = store.create_session(OWNER["id"])
         with patch.object(service, "model_factory", lambda: model), patch.object(service, "_user_skill_dir", lambda user: None), \
+                patch.dict(os.environ, {"AGENT2_ALLOW_NEW_WORK": "1"}, clear=False), \
                 patch.object(a2tools, "execute_image_job", fake_execute), patch.object(a2tools, "JOB_POLL_SECONDS", 0.01):
             async with self._client(OWNER) as client:
                 resp = await client.post(f"/agent2/sessions/{session['id']}/messages", data={

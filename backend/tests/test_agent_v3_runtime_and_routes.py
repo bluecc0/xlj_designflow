@@ -865,6 +865,46 @@ class AgentV3RuntimeAndRoutesTests(unittest.TestCase):
         self.assertEqual(len(list(char_dir.glob("*"))) if char_dir.exists() else 0, old_char_files)
         self.assertIn("ci_old", store.character_artifact_ids(sess["id"]))
         self.assertNotIn("ci_new", store.character_artifact_ids(sess["id"]))
+    def test_agent2_retired_for_new_work_but_history_and_inflight_answers_remain(self):
+        from backend.agent2 import routes as a2_routes, store as a2_store
+        import time as _time
+
+        a2_store.init_tables()
+        app = FastAPI()
+
+        @app.middleware("http")
+        async def _inject_user(request: Request, call_next):
+            request.state.user = self.current_user
+            return await call_next(request)
+
+        app.include_router(a2_routes.router)
+        client = TestClient(app, raise_server_exceptions=False)
+
+        session = a2_store.create_session(self.current_user["id"])
+        with patch.dict(os.environ, {"AGENT2_ALLOW_NEW_WORK": ""}, clear=False):
+            # 新建会话与发新消息：拒绝（410）
+            self.assertEqual(client.post("/agent2/sessions").status_code, 410)
+            self.assertEqual(
+                client.post(f"/agent2/sessions/{session['id']}/messages", data={"message": "新需求"}).status_code, 410
+            )
+            # 历史读取、列表、删除保持可用
+            self.assertEqual(client.get("/agent2/sessions").status_code, 200)
+            self.assertEqual(client.get(f"/agent2/sessions/{session['id']}").status_code, 200)
+
+            # 切换前仍在等待回答的轮次允许收尾；超过 24 小时宽限期的拒绝
+            old_turn = a2_store.claim_turn(session["id"], self.current_user["id"], "旧问题")
+            assert old_turn is not None
+            a2_store.update_turn(old_turn["id"], status="waiting_user", engine_state={"pending": {"call_id": "c1"}})
+            with patch.object(a2_routes, "enforce_user_quota_http", lambda *a, **kw: None):
+                with patch.object(a2_routes.time, "time", lambda: old_turn["started_at"] + 25 * 3600):
+                    self.assertEqual(client.post(f"/agent2/turns/{old_turn['id']}/answer", data={"answer": "好"}).status_code, 410)
+                self.assertNotEqual(
+                    client.post(f"/agent2/turns/{old_turn['id']}/answer", data={"answer": "好"}).status_code, 410
+                )
+
+        # 应急开关可重新开放
+        with patch.dict(os.environ, {"AGENT2_ALLOW_NEW_WORK": "1"}, clear=False):
+            self.assertEqual(client.post("/agent2/sessions").status_code, 200)
 
 
 if __name__ == "__main__":

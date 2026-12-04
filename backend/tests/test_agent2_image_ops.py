@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -349,8 +350,9 @@ class Agent2UploadValidationTest(unittest.TestCase):
         return upload
 
     def _send(self, uploads):
-        return asyncio.run(routes.send_message(self.request, self.session["id"], message="做主图", skill="",
-                                               images=uploads))
+        with patch.dict(os.environ, {"AGENT2_ALLOW_NEW_WORK": "1"}, clear=False):
+            return asyncio.run(routes.send_message(self.request, self.session["id"], message="做主图", skill="",
+                                                   images=uploads))
 
     def test_more_than_max_images_is_rejected_instead_of_dropped(self):
         with self.assertRaises(HTTPException) as raised:
