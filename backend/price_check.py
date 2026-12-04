@@ -1217,6 +1217,32 @@ def target_and_skipped_groups(all_sheets: list[Sheet], wanted: set[str]) -> tupl
     return targets, skipped
 
 
+PRUNE_PATHS_BATCH = 150
+
+PRUNE_PATHS_PROMPT = """你在帮电商运营做局部价格核对，现在只需要核对表格中「本次要核对的目标分组」，希望在读图之前先排除掉明显不需要核对的图片路径，节省看图时间。
+
+可以明确排除的情况（必须同时不与「本次要核对的目标分组」冲突）：
+1. 路径中的目录名或文件名明确属于「本次不核对的表格分组」中的其他工作表/模块、其他性别（男/女/童）或其他品类（例如目标只有「热销TOP榜 / 男子 / 跑鞋TOP榜」，则路径明确写着「儿童」「羽绒服」「外套」「卫衣」「裤装」「服饰」等可以排除）。
+2. 路径明确属于其他独立活动模块目录，且不在「本次要核对的目标分组」中（例如目标只有热销TOP榜、新品上市、畅快开跑，而路径明确是「限时闪购」「品类推荐」「多件多折」「越冬羽绒」等其他模块）。
+3. 路径明确是与商品铺品核对无关的页面装饰或辅助素材（例如「导航」「色卡」「背景」「底图」「浮标」「弹窗」「领券」「会员」「规则」「页头」「页尾」「利益点」等）。
+
+必须保留（绝对不要排除）的情况：
+- 路径与「本次要核对的目标分组」的任何一层（工作表/模块/性别/品类/KV）可能对应，包含简称、编号前缀或近似写法（如 7-热销TOP榜、男-鞋、KV、主图、头图）。
+- 路径或文件名含糊、通用、看不出属于哪个模块/性别/品类（如 1.png、02.jpg、首页.jpg、修改版/1.png、待确认/a.png、散图/3.png）。
+- 只要拿不准，一律保留（宁可多留几张，绝不漏检目标分组的任何一张图）。
+
+本次要核对的目标分组：
+{targets}
+
+本次不核对的表格分组：
+{skipped}
+
+根目录（{base}）下待筛查的图片相对路径列表：
+{paths}
+
+只输出 JSON：{{"skip": [明确可以排除的图片编号...]}}；如果没有明确可排除的，输出 {{"skip": []}}。"""
+
+
 async def prune_folders(base: str, folder_names: list[str], target_groups: list[str],
                         skipped_groups: list[str]) -> set[str]:
     """第二层剪枝：根据工作表/分组命中情况，用轻量文本模型排除明确无关的子文件夹，返回应跳过的文件夹名集合。"""
@@ -1232,7 +1258,10 @@ async def prune_folders(base: str, folder_names: list[str], target_groups: list[
         resp = await routed_chat_completion("check_llm", {"messages": [{"role": "user", "content": prompt}],
                                                           "temperature": 0}, timeout=60)
         content = resp.json()["choices"][0]["message"]["content"] or ""
-        parsed = json.loads(re.search(r"\{.*\}", content, re.S).group(0))
+        match = re.search(r"\{.*\}", content, re.S)
+        if not match:
+            return set()
+        parsed = json.loads(match.group(0))
         skip_ids = parsed.get("skip") if isinstance(parsed, dict) else []
         if not isinstance(skip_ids, list):
             return set()
@@ -1245,6 +1274,55 @@ async def prune_folders(base: str, folder_names: list[str], target_groups: list[
         return out if len(out) < len(folder_names) else set()
     except Exception:
         return set()
+
+
+async def prune_image_paths(base: str, rel_paths: list[str], target_groups: list[str],
+                            skipped_groups: list[str]) -> set[str]:
+    """第三层剪枝（文件相对路径级）：按目录+文件名进一步排除明确属于无关分组/性别/品类或纯装饰素材的图片，返回应跳过的相对路径集合。"""
+    unique_paths = list(dict.fromkeys(rel_paths))
+    if len(unique_paths) < 2 or not target_groups or not skipped_groups:
+        return set()
+
+    targets_text = "\n".join(f"- {g}" for g in target_groups[:80])
+    skipped_text = "\n".join(f"- {g}" for g in skipped_groups[:120])
+
+    async def _prune_chunk(chunk: list[str]) -> set[str]:
+        prompt = PRUNE_PATHS_PROMPT.format(
+            base=base or "当前文件夹",
+            targets=targets_text,
+            skipped=skipped_text,
+            paths="\n".join(f"[{i + 1}] {rel}" for i, rel in enumerate(chunk)),
+        )
+        try:
+            resp = await routed_chat_completion(
+                "check_llm",
+                {"messages": [{"role": "user", "content": prompt}], "temperature": 0},
+                timeout=60,
+            )
+            content = resp.json()["choices"][0]["message"]["content"] or ""
+            match = re.search(r"\{.*\}", content, re.S)
+            if not match:
+                return set()
+            parsed = json.loads(match.group(0))
+            skip_ids = parsed.get("skip") if isinstance(parsed, dict) else []
+            if not isinstance(skip_ids, list):
+                return set()
+            skipped: set[str] = set()
+            for raw in skip_ids:
+                idx = _answer_int(raw)
+                if idx is not None and 1 <= idx <= len(chunk):
+                    skipped.add(chunk[idx - 1])
+            return skipped
+        except Exception:
+            return set()
+
+    chunks = [unique_paths[i:i + PRUNE_PATHS_BATCH] for i in range(0, len(unique_paths), PRUNE_PATHS_BATCH)]
+    chunk_results = await asyncio.gather(*(_prune_chunk(c) for c in chunks))
+    out: set[str] = set()
+    for part in chunk_results:
+        out.update(part)
+    # 安全护栏：不能把所有图片全排掉
+    return out if len(out) < len(unique_paths) else set()
 
 
 async def run_check(images: list[tuple[str, object]], sheets: list[Sheet], notify=None, base: str = "",

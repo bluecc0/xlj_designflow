@@ -1504,3 +1504,124 @@ class ColorMarkFilterTest(unittest.TestCase):
         self.assertEqual(price_check.normalize_colors(["all"]), set())
         self.assertEqual(price_check.normalize_colors(["全部标记"]), {"any"})
 
+    def test_prune_image_paths_filters_unrelated_and_guards_safety(self):
+        paths = [
+            "7-热销TOP榜/男/跑鞋TOP榜.png",
+            "7-热销TOP榜/童/羽绒服TOP榜.png",
+            "0-导航/nav.png",
+            "散图/1.png",
+        ]
+        targets = ["热销TOP榜 / 男子 / 跑鞋TOP榜"]
+        skipped = ["热销TOP榜 / 儿童 / 羽绒服TOP榜", "越冬羽绒 / 男子 / 羽绒服"]
+
+        class Resp:
+            def __init__(self, text):
+                self._text = text
+
+            def json(self):
+                return {"choices": [{"message": {"content": self._text}}]}
+
+        seen_prompts = []
+
+        async def fake_llm(purpose, payload, **kwargs):
+            seen_prompts.append((purpose, payload["messages"][0]["content"]))
+            return Resp('{"skip": [2, 3, 99, "bad"]}')
+
+        with patch.object(price_check, "routed_chat_completion", fake_llm):
+            out = asyncio.run(price_check.prune_image_paths("双12/wap", paths, targets, skipped))
+        self.assertEqual(out, {"7-热销TOP榜/童/羽绒服TOP榜.png", "0-导航/nav.png"})
+        self.assertEqual(seen_prompts[0][0], "check_llm")
+        self.assertIn("[1] 7-热销TOP榜/男/跑鞋TOP榜.png", seen_prompts[0][1])
+
+        # 安全护栏：模型试图把所有图都排掉时必须拒绝，返回空集
+        async def skip_all(*args, **kwargs):
+            return Resp('{"skip": [1, 2, 3, 4]}')
+
+        with patch.object(price_check, "routed_chat_completion", skip_all):
+            self.assertEqual(asyncio.run(price_check.prune_image_paths("双12/wap", paths, targets, skipped)), set())
+
+        # 模型异常或非 JSON 回答：静默降级为空集，不中断核对
+        async def broken(*args, **kwargs):
+            raise RuntimeError("timeout")
+
+        with patch.object(price_check, "routed_chat_completion", broken):
+            self.assertEqual(asyncio.run(price_check.prune_image_paths("双12/wap", paths, targets, skipped)), set())
+
+        # 分批：超过 PRUNE_PATHS_BATCH 时拆批执行并合并结果
+        batch_calls = []
+
+        async def fake_batch(purpose, payload, **kwargs):
+            batch_calls.append(payload["messages"][0]["content"])
+            return Resp('{"skip": [2]}')
+
+        with patch.object(price_check, "PRUNE_PATHS_BATCH", 2), \
+                patch.object(price_check, "routed_chat_completion", fake_batch):
+            chunked = asyncio.run(price_check.prune_image_paths("双12/wap", paths, targets, skipped))
+        self.assertEqual(len(batch_calls), 2)
+        self.assertEqual(chunked, {"7-热销TOP榜/童/羽绒服TOP榜.png", "散图/1.png"})
+
+    def test_check_prices_runs_path_level_pruning_in_agent2_and_agent3(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "share"
+            (root / "模块A").mkdir(parents=True)
+            (root / "模块B").mkdir(parents=True)
+            (root / "0-导航").mkdir(parents=True)
+            Image.new("RGB", (300, 300), "white").save(root / "模块A" / "羽绒服.jpg")
+            Image.new("RGB", (300, 300), "gray").save(root / "模块A" / "卫衣.jpg")
+            Image.new("RGB", (300, 300), "blue").save(root / "0-导航" / "nav.jpg")
+            Image.new("RGB", (300, 300), "red").save(root / "模块B" / "跑鞋.jpg")
+            (root / "活动表.xlsx").write_bytes(self._marked_xlsx())
+
+            config = Path(tmp) / "shared_folders.json"
+            config.write_text(json.dumps(
+                [{"name": "共享盘", "path": str(root), "aliases": ["Z:\\"]}]), encoding="utf-8")
+
+            from backend import job_store
+            from backend.agent2 import service as a2_service, shared_tools as a2_shared, store as a2_store
+            from backend.agent2.engine import ToolContext
+
+            async def fake_prune_folders(_base, folders, _targets, _skipped):
+                return {"模块B"}
+
+            async def fake_prune_paths(_base, rel_paths, _targets, _skipped):
+                self.assertNotIn("模块B/跑鞋.jpg", rel_paths)
+                return {"模块A/卫衣.jpg", "0-导航/nav.jpg"}
+
+            ocr_seen = []
+
+            async def spy_ocr(data):
+                ocr_seen.append(len(data))
+                return [
+                    {"name": "轻薄羽绒服", "texts": ["防风保暖"], "tag_price": "999", "price": "599"},
+                    {"name": "长款羽绒服", "texts": ["极寒锁温"], "tag_price": "1299", "price": "799"},
+                    {"name": "三合一冲锋衣", "texts": ["暴雨级防水"], "tag_price": "1099", "price": "699"},
+                ]
+
+            with patch.object(job_store, "_DB_PATH", Path(tmp) / "jobs.db"), \
+                    patch.object(a2_service.settings, "output_path", Path(tmp) / "out"), \
+                    patch.object(shared_folders.settings, "shared_folders_path", config), \
+                    patch.object(price_check, "ocr_image", spy_ocr), \
+                    patch.object(price_check, "prune_folders", fake_prune_folders), \
+                    patch.object(price_check, "prune_image_paths", fake_prune_paths), \
+                    _assign(default="模块A / 羽绒服"):
+                job_store.init_db()
+                a2_store.init_tables()
+                user = {"id": "u1", "username": "u1", "role": "user"}
+                session = a2_store.create_session("u1")
+                events = []
+
+                async def emit(kind, data):
+                    events.append((kind, data))
+
+                ctx = ToolContext(user=user, session_id=session["id"], turn_id="t1", call_id="c1", emit=emit, state={})
+                res = asyncio.run(a2_shared.check_prices(
+                    ctx, {"folder": "Z:\\", "request": "只看标黄区域", "colors": ["黄色"]}))
+                self.assertEqual(len(ocr_seen), 1)  # 4 张图剪枝后只识别 1 张
+                self.assertEqual(res["概况"]["文件夹总图片数"], 4)
+                self.assertEqual(res["概况"]["剪枝跳过图片数"], 3)
+                self.assertEqual(res["概况"]["文件夹里的图片数"], 1)
+                self.assertTrue(any("按相对路径进一步排除了 2 张无关分组/辅助图" in n for n in res["说明"]))
+                progress_msgs = [d.get("message", "") for k, d in events if k == "tool.progress"]
+                self.assertTrue(any("共 4 张图，已排除无关目录/文件 3 张，准备识别 1 张" in m for m in progress_msgs))
+
+

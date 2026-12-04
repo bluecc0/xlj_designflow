@@ -262,17 +262,20 @@ async def _run_price_check(ctx: ToolContext, args: dict, folder: str, image_ids:
     shown, truncated = "对话里上传的图片", False
     images: list[tuple[str, object]] = []
     dates: dict[str, str] | None = None
+    total_found_files = 0
     pruned_folders: set[str] = set()
     pruned_image_count = 0
+    pruned_path_count = 0
     if folder:
         shown, files, truncated = await asyncio.to_thread(
             shared_folders.find_files, ctx.user, folder, shared_folders.IMAGE_SUFFIXES, MAX_PRICE_IMAGES)
+        total_found_files = len(files)
         if wanted_colors and files:
-            top_folders = list(dict.fromkeys(rel.split("/", 1)[0] for rel, _p in files if "/" in rel))
-            if len(top_folders) >= 2:
-                target_groups, skipped_groups = price_check.target_and_skipped_groups(all_sheets, wanted_colors)
-                if skipped_groups:
-                    await notify(f"已按标记颜色筛选出 {len(sheets)} 个工作表，正在排除无关文件夹")
+            target_groups, skipped_groups = price_check.target_and_skipped_groups(all_sheets, wanted_colors)
+            if skipped_groups:
+                top_folders = list(dict.fromkeys(rel.split("/", 1)[0] for rel, _p in files if "/" in rel))
+                if len(top_folders) >= 2:
+                    await notify(f"已按标记颜色筛选出 {len(sheets)} 个工作表，正在排除无关文件夹（共 {total_found_files} 张图）")
                     pruned_folders = await price_check.prune_folders(shown, top_folders, target_groups, skipped_groups)
                     if pruned_folders:
                         kept_files = [(rel, p) for rel, p in files
@@ -280,6 +283,19 @@ async def _run_price_check(ctx: ToolContext, args: dict, folder: str, image_ids:
                         if kept_files:
                             pruned_image_count = len(files) - len(kept_files)
                             files = kept_files
+                if len(files) >= 2:
+                    await notify(f"正在按相对路径精筛目标分组图片（当前剩余 {len(files)} 张）")
+                    pruned_paths = await price_check.prune_image_paths(
+                        shown, [rel for rel, _p in files], target_groups, skipped_groups
+                    )
+                    if pruned_paths:
+                        kept_files = [(rel, p) for rel, p in files if rel not in pruned_paths]
+                        if kept_files:
+                            pruned_path_count = len(files) - len(kept_files)
+                            files = kept_files
+                pruned_total = pruned_image_count + pruned_path_count
+                if pruned_total > 0:
+                    await notify(f"已完成标色剪枝：共 {total_found_files} 张图，已排除无关目录/文件 {pruned_total} 张，准备识别 {len(files)} 张")
         images = [(rel, path.read_bytes) for rel, path in files]
         dates = await asyncio.to_thread(_modified_dates, files)
     for number, image_id in enumerate(i for i in image_ids if i != table_id):  # 表格截图本身不算要核对的图
@@ -312,6 +328,7 @@ async def _run_price_check(ctx: ToolContext, args: dict, folder: str, image_ids:
                            for d in r["diffs"]]} for r in items],
     } for rel, items in by_image.items()]
 
+    pruned_total = pruned_image_count + pruned_path_count
     notes = [card_note] if card_note else []
     if wanted_colors:
         color_desc = "所有标记色" if "any" in wanted_colors else f"{price_check.format_color_names(wanted_colors)}标记"
@@ -320,6 +337,8 @@ async def _run_price_check(ctx: ToolContext, args: dict, folder: str, image_ids:
             skip_parts.append(f"跳过了 {len(skipped_sheet_names)} 个无标记工作表（{'、'.join(skipped_sheet_names[:5])}{'等' if len(skipped_sheet_names) > 5 else ''}）")
         if pruned_folders:
             skip_parts.append(f"排除了 {len(pruned_folders)} 个无关子文件夹（共跳过 {pruned_image_count} 张图）")
+        if pruned_path_count:
+            skip_parts.append(f"按相对路径进一步排除了 {pruned_path_count} 张无关分组/辅助图")
         notes.append(f"本次仅核对表格中的{color_desc}区域（单格标色只核对标色字段）" + (f"；{'，'.join(skip_parts)}" if skip_parts else ""))
     if truncated:
         notes.append(f"图片超过 {MAX_PRICE_IMAGES} 张，只核对了前 {MAX_PRICE_IMAGES} 张，其余请缩小到子文件夹再核对")
@@ -339,19 +358,23 @@ async def _run_price_check(ctx: ToolContext, args: dict, folder: str, image_ids:
     scope_desc = ("全部" if not wanted_colors
                   else ("仅标记区域（任意颜色）" if "any" in wanted_colors
                         else f"仅{price_check.format_color_names(wanted_colors)}标记区域"))
+    overview_data = {
+        "文件夹": shown, "表格": name, "核对的工作表": [s.name for s in sheets],
+        "核对范围": scope_desc,
+        "文件夹里的图片数": result["image_count"],
+        "其中没有商品的图片数（标题、背景、按钮等，不用核对）": len(result["no_product_images"]) + result["skipped_small"],
+        "识别失败的图片数": len(result["failed"]),
+        "判断对应分组失败、没有核对的图片数": len(unassigned),
+        "对应到表格并完成核对的商品数": len(records),
+        "核对结果": {"一致": sum(r["status"] == "一致" for r in records), "价格不一致": sum(r["status"] == "不一致" for r in records),
+                     "文案待确认": sum(r["status"] == "文案待确认" for r in records),
+                     "图上数字没读出来": sum(r["status"] == "未识别" for r in records)},
+    }
+    if folder and pruned_total > 0:
+        overview_data["文件夹总图片数"] = total_found_files
+        overview_data["剪枝跳过图片数"] = pruned_total
     return {
-        "概况": {
-            "文件夹": shown, "表格": name, "核对的工作表": [s.name for s in sheets],
-            "核对范围": scope_desc,
-            "文件夹里的图片数": result["image_count"],
-            "其中没有商品的图片数（标题、背景、按钮等，不用核对）": len(result["no_product_images"]) + result["skipped_small"],
-            "识别失败的图片数": len(result["failed"]),
-            "判断对应分组失败、没有核对的图片数": len(unassigned),
-            "对应到表格并完成核对的商品数": len(records),
-            "核对结果": {"一致": sum(r["status"] == "一致" for r in records), "价格不一致": sum(r["status"] == "不一致" for r in records),
-                         "文案待确认": sum(r["status"] == "文案待确认" for r in records),
-                         "图上数字没读出来": sum(r["status"] == "未识别" for r in records)},
-        },
+        "概况": overview_data,
         # checked / counts 给前端卡片摘要用
         "checked": len(records), "counts": {s: sum(r["status"] == s for r in records) for s in price_check.STATUSES},
         # 以表格为准，按分组交代：哪些核对无误、哪些有问题、哪些没核对（附原因）。回复要按这个说清楚每一组查没查

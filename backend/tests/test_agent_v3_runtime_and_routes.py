@@ -1,0 +1,539 @@
+"""Unit & HTTP integration tests for Agent v3 RoutedModel, vision inspection, and FastAPI routes."""
+from __future__ import annotations
+
+import io
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock, patch
+
+from fastapi import FastAPI, Request
+from fastapi.testclient import TestClient
+from PIL import Image
+from pydantic_ai.messages import (
+    ModelRequest,
+    ModelResponse,
+    RetryPromptPart,
+    TextPart,
+    ToolCallPart,
+    ToolReturnPart,
+    UserPromptPart,
+)
+from pydantic_ai.models.function import DeltaToolCall, FunctionModel
+
+from backend import job_store
+from backend.agent_v3 import routes, runtime, service, store
+from backend.agent_v3.state import ArtifactVersionRecord, SessionWorkspace
+from backend.config import settings
+
+
+def _png_bytes(color=(100, 140, 200)) -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGB", (64, 64), color).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+class AgentV3RuntimeAndRoutesTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmpdir.name)
+        self._orig_db = job_store._DB_PATH
+        self._orig_out = settings.output_path
+        self._orig_mem = settings.user_memory_path
+
+        job_store._DB_PATH = self.root / "test_routes.db"
+        settings.output_path = self.root / "output"
+        settings.user_memory_path = self.root / "memories"
+        settings.output_path.mkdir(parents=True, exist_ok=True)
+        settings.user_memory_path.mkdir(parents=True, exist_ok=True)
+
+        self._skill_patch = patch.object(service, "_user_skill_dir", lambda user: None)
+        self._skill_patch.start()
+
+        job_store.init_db()
+        store.init_tables()
+
+        self.current_user = {"id": "u_admin", "username": "admin", "role": "admin"}
+        self.app = FastAPI()
+
+        @self.app.middleware("http")
+        async def _inject_user(request: Request, call_next):
+            request.state.user = self.current_user
+            return await call_next(request)
+
+        self.app.include_router(routes.router)
+        self.client = TestClient(self.app)
+
+    def tearDown(self) -> None:
+        self._skill_patch.stop()
+        job_store._DB_PATH = self._orig_db
+        settings.output_path = self._orig_out
+        settings.user_memory_path = self._orig_mem
+        self.tmpdir.cleanup()
+
+    def test_messages_to_openai_handles_tool_calls_returns_and_retries(self):
+        msgs = [
+            ModelRequest(parts=[UserPromptPart(content="做一张海报")]),
+            ModelResponse(parts=[
+                TextPart(content="好的"),
+                ToolCallPart(tool_name="generate_image", args={"images": []}, tool_call_id="c1"),
+            ]),
+            ModelRequest(parts=[
+                RetryPromptPart(content="images 不能为空", tool_name="generate_image", tool_call_id="c1"),
+            ]),
+            ModelResponse(parts=[
+                ToolCallPart(tool_name="generate_image", args={"images": [{"prompt": "海报"}]}, tool_call_id="c2"),
+            ]),
+            ModelRequest(parts=[
+                ToolReturnPart(tool_name="generate_image", content={"images": [{"id": "img_1"}]}, tool_call_id="c2"),
+            ]),
+        ]
+        out = runtime._messages_to_openai(msgs, instructions="SYS")
+        self.assertEqual(out[0], {"role": "system", "content": "SYS"})
+        self.assertEqual(out[1], {"role": "user", "content": "做一张海报"})
+        self.assertEqual(out[2]["role"], "assistant")
+        self.assertEqual(out[2]["tool_calls"][0]["id"], "c1")
+        self.assertEqual(out[3]["role"], "tool")
+        self.assertEqual(out[3]["tool_call_id"], "c1")
+        self.assertEqual(out[5]["role"], "tool")
+        self.assertEqual(out[5]["tool_call_id"], "c2")
+
+    def test_routed_model_build_body_includes_instruction_parts(self):
+        from types import SimpleNamespace
+        from pydantic_ai.messages import InstructionPart
+        from pydantic_ai.models import ModelRequestParameters
+
+        model = runtime.RoutedModel()
+        route = SimpleNamespace(provider="sub2api", model="gpt-6.1-sol", base_url="http://x/v1", api_key="k", extra_body={})
+        params = ModelRequestParameters(instruction_parts=[InstructionPart(content="SYS_V3")])
+        msgs = [ModelRequest(parts=[UserPromptPart(content="你好")])]
+        openai_msgs, body = model._build_body(route, msgs, None, params, stream=True)
+        self.assertEqual(openai_msgs[0], {"role": "system", "content": "SYS_V3"})
+        self.assertEqual(openai_msgs[1], {"role": "user", "content": "你好"})
+        self.assertTrue(body.get("stream"))
+
+    def test_http_routes_config_sessions_stream_answer_and_admin_traces(self):
+        # 1. Config endpoint
+        cfg = self.client.get("/agent3/config")
+        self.assertEqual(cfg.status_code, 200)
+        self.assertTrue(cfg.json()["enabled"])
+
+        # 2. Non-admin blocked by grayscale gate
+        self.current_user = {"id": "u_guest", "username": "guest", "role": "user"}
+        with patch.dict(os.environ, {"AGENT_V3_ALLOW_USERS": ""}, clear=False):
+            self.assertFalse(self.client.get("/agent3/config").json()["enabled"])
+            self.assertEqual(self.client.post("/agent3/sessions").status_code, 403)
+        self.current_user = {"id": "u_admin", "username": "admin", "role": "admin"}
+
+        # 3. Create session & send message triggering ask_user
+        sess = self.client.post("/agent3/sessions").json()
+        sid = sess["id"]
+
+        async def sfn_ask(messages, info):
+            yield {
+                0: DeltaToolCall(
+                    name="ask_user",
+                    json_args=json.dumps({
+                        "question": "需要什么主题？",
+                        "options": ["跑鞋促销", "夏季新品"],
+                    }, ensure_ascii=False),
+                    tool_call_id="call_q1",
+                )
+            }
+
+        with (
+            patch.object(service, "model_factory", lambda sid=None, tid=None: FunctionModel(stream_function=sfn_ask)),
+            patch.object(routes, "enforce_user_quota_http", lambda *a, **kw: None),
+        ):
+            resp = self.client.post(f"/agent3/sessions/{sid}/messages", data={"message": "做个海报"})
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn("input.required", resp.text)
+
+        # 4. Snapshot shows waiting_user turn
+        snap = self.client.get(f"/agent3/sessions/{sid}").json()
+        self.assertEqual(snap["active_turn"]["status"], "waiting_user")
+        turn_id = snap["active_turn"]["id"]
+
+        # 5. Resume with structured choice_payload
+        async def sfn_done(messages, info):
+            yield "收到，按跑鞋促销来设计。"
+
+        with (
+            patch.object(service, "model_factory", lambda sid=None, tid=None: FunctionModel(stream_function=sfn_done)),
+            patch.object(routes, "enforce_user_quota_http", lambda *a, **kw: None),
+        ):
+            ans = self.client.post(
+                f"/agent3/turns/{turn_id}/answer",
+                data={
+                    "answer": "跑鞋促销",
+                    "choice_payload": json.dumps({"choice_id": "opt_1", "label": "跑鞋促销"}, ensure_ascii=False),
+                },
+            )
+        self.assertEqual(ans.status_code, 200)
+        self.assertIn("turn.finished", ans.text)
+
+        # 6. Admin trace endpoint returns both channels & workspace
+        traces = self.client.get(f"/agent3/sessions/{sid}/traces")
+        self.assertEqual(traces.status_code, 200)
+        self.assertIn("workspace", traces.json())
+        self.assertTrue(len(traces.json()["events"]) >= 4)
+
+    def test_analyze_image_auto_attaches_version_refs_and_requirements(self):
+        import asyncio
+
+        sess = store.create_session(self.current_user["id"], title="inspect")
+        ref = service.save_upload(self.current_user, sess["id"], _png_bytes((255, 0, 0)), "orig.png")
+        gen_path = settings.output_path / "gen_test.png"
+        gen_path.write_bytes(_png_bytes((0, 255, 0)))
+        gen_art = store.create_artifact(
+            session_id=sess["id"],
+            user_id=self.current_user["id"],
+            kind="image",
+            url="/output/gen_test.png",
+            path=str(gen_path),
+            label="返修版",
+            parent_id=ref["id"],
+            root_id=ref["id"],
+            meta={
+                "reference_image_ids": [ref["id"]],
+                "user_requirements": ["边框保持正六边形", "篮筐缩小下移"],
+            },
+        )
+        ws = SessionWorkspace()
+        ws.record_version(
+            ArtifactVersionRecord(
+                artifact_id=gen_art["id"],
+                root_id=ref["id"],
+                parent_id=ref["id"],
+                label="返修版",
+                compiled_references=[{"position": 1, "artifact_id": ref["id"], "role": "edit_base", "description": "原图"}],
+                user_requirements=["边框保持正六边形", "篮筐缩小下移"],
+            )
+        )
+        store.save_session_state(sess["id"], workspace_json=ws.to_json())
+        sess = store.get_session(sess["id"], self.current_user["id"])
+
+        captured_payloads = []
+
+        async def fake_vlm(purpose, payload, **kwargs):
+            captured_payloads.append(payload)
+            m = MagicMock()
+            m.json.return_value = {"choices": [{"message": {"content": "正六边形符合，篮筐已缩小。"}}]}
+            return m
+
+        step = {"n": 0}
+        async def sfn_check(messages, info):
+            step["n"] += 1
+            if step["n"] == 1:
+                yield {
+                    0: DeltaToolCall(
+                        name="analyze_image",
+                        json_args=json.dumps({"image_id": gen_art["id"], "question": "检查边框是否为正六边形"}, ensure_ascii=False),
+                        tool_call_id="call_vis1",
+                    )
+                }
+            else:
+                yield "已核对：正六边形符合，篮筐已缩小。"
+
+        async def _run():
+            with (
+                patch.object(service, "model_factory", lambda sid=None, tid=None: FunctionModel(stream_function=sfn_check)),
+                patch("backend.agent_v3.tools.vision.routed_chat_completion", fake_vlm),
+                patch("backend.agent_v3.tools.vision.check_user_quota", lambda *a, **kw: None),
+            ):
+                return [c async for c in service.start_turn(self.current_user, sess, "帮我看看边框是不是正六边形", [])]
+
+        asyncio.run(_run())
+        self.assertEqual(len(captured_payloads), 1)
+        user_content = captured_payloads[0]["messages"][0]["content"]
+        # Both generated image AND original reference image were sent to VLM automatically!
+        image_parts = [p for p in user_content if p.get("type") == "image_url"]
+        text_joined = "\n".join(p.get("text", "") for p in user_content if p.get("type") == "text")
+        self.assertEqual(len(image_parts), 2)
+        self.assertIn("边框保持正六边形", text_joined)
+        self.assertIn("篮筐缩小下移", text_joined)
+
+    def test_analyze_image_on_raw_upload_without_version_record(self):
+        import asyncio
+
+        sess = store.create_session(self.current_user["id"], title="raw_inspect")
+        upload = service.save_upload(self.current_user, sess["id"], _png_bytes((200, 180, 160)), "person.png")
+
+        async def fake_vlm(purpose, payload, **kwargs):
+            m = MagicMock()
+            m.json.return_value = {"choices": [{"message": {"content": "一名亚洲年轻女性正面半身像"}}]}
+            return m
+
+        step = {"n": 0}
+        async def sfn_check(messages, info):
+            step["n"] += 1
+            if step["n"] == 1:
+                yield {
+                    0: DeltaToolCall(
+                        name="analyze_image",
+                        json_args=json.dumps({"image_id": upload["id"], "question": "描述人物特征"}, ensure_ascii=False),
+                        tool_call_id="call_vis_raw",
+                    )
+                }
+            else:
+                yield "已识别上传的人物照片。"
+
+        async def _run():
+            with (
+                patch.object(service, "model_factory", lambda sid=None, tid=None: FunctionModel(stream_function=sfn_check)),
+                patch("backend.agent_v3.tools.vision.routed_chat_completion", fake_vlm),
+                patch("backend.agent_v3.tools.vision.check_user_quota", lambda *a, **kw: None),
+            ):
+                return [c async for c in service.start_turn(self.current_user, sess, "帮我看看这张图", [upload])]
+
+        chunks = asyncio.run(_run())
+        self.assertTrue(any("turn.finished" in c for c in chunks))
+        self.assertFalse(any("turn.failed" in c for c in chunks))
+
+    def test_agent3_check_prices_prunes_paths_and_renders_cards(self):
+        import asyncio
+        import io
+        import openpyxl
+        from openpyxl.styles import PatternFill
+        from PIL import Image
+        from backend import price_check, shared_folders
+
+        wb = openpyxl.Workbook()
+        ws1 = wb.active
+        ws1.title = "模块A"
+        ws1.append(["模块", "款号", "商品名称", "吊牌价", "到手价"])
+        ws1.append(["羽绒服", "SKU1", "轻薄羽绒服", 999, 599])
+        ws1.append(["", "SKU2", "长款羽绒服", 1299, 799])
+        ws1["E3"].fill = PatternFill("solid", fgColor="FFFF00")
+        ws2 = wb.create_sheet("模块B")
+        ws2.append(["模块", "款号", "商品名称", "吊牌价", "到手价"])
+        ws2.append(["跑鞋", "SKU9", "竞速跑鞋", 899, 499])
+        buf = io.BytesIO()
+        wb.save(buf)
+
+        share_root = self.root / "share_v3"
+        (share_root / "模块A").mkdir(parents=True)
+        (share_root / "模块B").mkdir(parents=True)
+        (share_root / "0-导航").mkdir(parents=True)
+        Image.new("RGB", (300, 300), "white").save(share_root / "模块A" / "羽绒服.jpg")
+        Image.new("RGB", (300, 300), "gray").save(share_root / "模块A" / "卫衣.jpg")
+        Image.new("RGB", (300, 300), "blue").save(share_root / "0-导航" / "nav.jpg")
+        Image.new("RGB", (300, 300), "red").save(share_root / "模块B" / "跑鞋.jpg")
+        (share_root / "铺品表.xlsx").write_bytes(buf.getvalue())
+
+        sf_cfg = self.root / "shared_folders_v3.json"
+        sf_cfg.write_text(json.dumps([{"name": "共享盘", "path": str(share_root), "aliases": ["Z:\\"]}]), encoding="utf-8")
+
+        import hashlib
+
+        sess = store.create_session(self.current_user["id"], title="price_prune_v3")
+        ocr_digests = set()
+
+        async def fake_ocr(data):
+            ocr_digests.add(hashlib.md5(data).hexdigest())
+            return [
+                {"name": "轻薄羽绒服", "tag_price": "999", "price": "599"},
+                {"name": "长款羽绒服", "tag_price": "1299", "price": "759"},  # 错价，触发复核与生成核对卡片
+            ]
+
+        async def fake_assign(folder, entries, catalog, others=None, dates=None):
+            by_name = {g["name"]: g for g in catalog}
+            return {rel: {"group": by_name.get("模块A / 羽绒服"), "start": 1, "reason": "test"} for rel, _ in entries}
+
+        async def fake_prune_folders(_base, folders, _targets, _skipped):
+            return {"模块B"}
+
+        async def fake_prune_paths(_base, rel_paths, _targets, _skipped):
+            return {"模块A/卫衣.jpg", "0-导航/nav.jpg"}
+
+        captured_tool_return = {}
+        step = {"n": 0}
+
+        async def sfn_price(messages, info):
+            step["n"] += 1
+            if step["n"] == 1:
+                yield {
+                    0: DeltaToolCall(
+                        name="check_prices",
+                        json_args=json.dumps({"folder": "Z:\\", "colors": ["黄色"]}, ensure_ascii=False),
+                        tool_call_id="call_chk_v3",
+                    )
+                }
+            else:
+                for m in messages:
+                    for p in getattr(m, "parts", []):
+                        if getattr(p, "tool_name", "") == "check_prices" and hasattr(p, "content"):
+                            captured_tool_return["data"] = p.content
+                yield "已完成标黄区域价格核对，发现 1 处价格差异。"
+
+        async def _run():
+            with (
+                patch.object(service, "model_factory", lambda sid=None, tid=None: FunctionModel(stream_function=sfn_price)),
+                patch.object(shared_folders.settings, "shared_folders_path", sf_cfg),
+                patch.object(price_check, "ocr_image", fake_ocr),
+                patch.object(price_check, "assign_groups", fake_assign),
+                patch.object(price_check, "prune_folders", fake_prune_folders),
+                patch.object(price_check, "prune_image_paths", fake_prune_paths),
+            ):
+                return [c async for c in service.start_turn(self.current_user, sess, "帮我核对标黄区域价格", [])]
+
+        chunks = asyncio.run(_run())
+        joined = "\n".join(chunks)
+        self.assertEqual(len(ocr_digests), 1)  # 4 张图剪枝后只对 1 张目标图做 OCR（含复核仍仅此 1 张）
+        self.assertIn("共 4 张图，已排除无关目录/文件 3 张，准备识别 1 张", joined)
+        summary = captured_tool_return.get("data") or {}
+        self.assertEqual(summary.get("文件夹总图片数"), 4)
+        self.assertEqual(summary.get("剪枝跳过图片数"), 3)
+        self.assertEqual(summary.get("扫描图片数"), 1)
+        self.assertEqual(summary.get("发现差异数"), 1)
+        # 确认核对卡片确实生成成功（此前参数顺序反了会静默失败）
+        self.assertEqual(len(summary.get("images") or []), 1)
+        self.assertTrue(any("artifact.created" in c for c in chunks))
+
+    def test_new_user_prompt_repairs_dangling_deferred_tool_call(self):
+        import asyncio
+
+        sess = store.create_session(self.current_user["id"], title="dangling_ask_user")
+
+        async def sfn_ask(messages, info):
+            yield {
+                0: DeltaToolCall(
+                    name="ask_user",
+                    json_args=json.dumps({"question": "确认按 7 张生成吗？", "options": ["确认", "先做4张"]}, ensure_ascii=False),
+                    tool_call_id="call_ask_pending",
+                )
+            }
+
+        async def sfn_continue(messages, info):
+            yield "好的，已接着刚才的方案继续推进。"
+
+        async def _run():
+            with patch.object(service, "model_factory", lambda sid=None, tid=None: FunctionModel(stream_function=sfn_ask)):
+                c1 = [c async for c in service.start_turn(self.current_user, sess, "帮我生成一套模卡", [])]
+            # 模拟等待确认或恢复后中途重启导致历史末尾停在未闭合的 ask_user 调用，用户直接输入新消息“继续”
+            reloaded = store.get_session(sess["id"], self.current_user["id"])
+            assert reloaded is not None
+            with patch.object(service, "model_factory", lambda sid=None, tid=None: FunctionModel(stream_function=sfn_continue)):
+                c2 = [c async for c in service.start_turn(self.current_user, reloaded, "继续", [])]
+            return c1, c2
+
+        c1, c2 = asyncio.run(_run())
+        self.assertTrue(any("input.required" in c for c in c1))
+        self.assertTrue(any("turn.finished" in c for c in c2))
+        self.assertFalse(any("turn.failed" in c for c in c2))
+
+    def test_ui_seq_stays_contiguous_across_trace_events_and_recovery_syncs_workspace(self):
+        from backend.agent_v3 import receipts
+        from backend.agent_v3.state import WorkflowPlanState, WorkflowStepState
+
+        sess = store.create_session(self.current_user["id"], title="reconnect_seq")
+        ws = SessionWorkspace(
+            active_workflow=WorkflowPlanState(
+                id="wf1",
+                skill="model-card-set",
+                scope="测试两格",
+                constraints="冷灰背景",
+                steps=[
+                    WorkflowStepState(id="step_1", label="正面", aspect_ratio="3:4"),
+                    WorkflowStepState(id="step_2", label="侧面", aspect_ratio="3:4"),
+                ],
+            )
+        )
+        store.save_session_state(sess["id"], workspace_json=ws.to_json())
+
+        e1 = store.append_event(sess["id"], "t1", "turn.started", {"text": "hi"}, channel="ui")
+        t1 = store.append_event(sess["id"], "t1", "workflow.planned", {"id": "wf1"}, channel="trace")
+        e2 = store.append_event(sess["id"], "t1", "tool.started", {"call_id": "c1", "tool": "generate_image"}, channel="ui")
+        t2 = store.append_event(sess["id"], "t1", "model.retry", {"hint": "internal"}, channel="trace")
+        e3 = store.append_event(sess["id"], "t1", "turn.finished", {"text": "done"}, channel="ui")
+
+        self.assertEqual([e1["seq"], e2["seq"], e3["seq"]], [1, 2, 3])
+        self.assertEqual([t1["seq"], t2["seq"]], [0, 0])
+        snap = store.session_snapshot(sess["id"], after_seq=1)
+        self.assertEqual([e["seq"] for e in snap["events"]], [2, 3])
+        all_evs = store.list_events(sess["id"], 0, channel=None)
+        self.assertEqual([e["type"] for e in all_evs], ["turn.started", "workflow.planned", "tool.started", "model.retry", "turn.finished"])
+
+        # 模拟重启后后台生图恢复完成并补回，workspace 自动同步步骤完成状态
+        out_img = settings.output_path / "ai-images" / self.current_user["id"] / "2026-12-04" / "rec.png"
+        out_img.parent.mkdir(parents=True, exist_ok=True)
+        out_img.write_bytes(_png_bytes())
+        fake_job = {
+            "id": "job_rec_step1",
+            "user_id": self.current_user["id"],
+            "status": "done",
+            "model": "gpt-image-2.6",
+            "size": "3:4",
+            "resolution": "1K",
+            "image_url": f"/ai-images/{self.current_user['id']}/2026-12-04/rec.png",
+            "request_meta": {
+                "source": "agent3",
+                "session_id": sess["id"],
+                "turn_id": "t1",
+                "tool_call_id": "c1",
+                "label": "正面",
+                "plan_step_id": "step_1",
+                "execution_prompt": "正面冷灰棚拍",
+            },
+        }
+        reg = receipts.create_job_artifact(fake_job, recovered=True)
+        self.assertIsNotNone(reg)
+        art, ev = reg
+        self.assertEqual(ev["seq"], 4)  # 紧接 UI seq=3，完全连续
+        reloaded = store.get_session_admin(sess["id"])
+        ws_after = SessionWorkspace.from_json(reloaded["workspace_json"])
+        self.assertEqual(ws_after.active_workflow.steps[0].status, "done")
+        self.assertEqual(ws_after.active_workflow.steps[0].artifact_id, art["id"])
+        self.assertEqual(ws_after.active_workflow.steps[1].status, "pending")
+        self.assertIn(art["id"], ws_after.versions)
+
+    def test_find_product_images_normalizes_chinese_asset_type(self):
+        import asyncio
+        from backend import outfit_change
+
+        sess = store.create_session(self.current_user["id"], title="sku_chinese_type")
+        fake_white = self.root / "ARMX006-1.jpg"
+        fake_white.write_bytes(_png_bytes((240, 240, 240)))
+
+        fake_assets = [
+            {"id": "white:ARMX006-1.jpg", "asset_type": "white", "type_label": "白底图", "path": "ARMX006-1.jpg", "angle": "主图"},
+            {"id": "png:ARMX006-1.png", "asset_type": "png", "type_label": "透明图", "path": "ARMX006-1.png", "angle": "主图"},
+        ]
+
+        captured = {}
+        step = {"n": 0}
+
+        async def sfn_lib(messages, info):
+            step["n"] += 1
+            if step["n"] == 1:
+                yield {
+                    0: DeltaToolCall(
+                        name="find_product_images",
+                        json_args=json.dumps({"sku": "ARMX006-1", "asset_type": "白底图", "show": True}, ensure_ascii=False),
+                        tool_call_id="call_lib_cn",
+                    )
+                }
+            else:
+                for m in messages:
+                    for p in getattr(m, "parts", []):
+                        if getattr(p, "tool_name", "") == "find_product_images" and hasattr(p, "content"):
+                            captured["ret"] = p.content
+                yield "已取出 ARMX006-1 的白底图。"
+
+        async def _run():
+            with (
+                patch.object(service, "model_factory", lambda sid=None, tid=None: FunctionModel(stream_function=sfn_lib)),
+                patch.object(outfit_change, "list_sku_assets", lambda sku: fake_assets),
+                patch.object(outfit_change, "resolve_library_asset", lambda atype, rel: fake_white),
+            ):
+                return [c async for c in service.start_turn(self.current_user, sess, "取 ARMX006-1 白底图", [])]
+
+        chunks = asyncio.run(_run())
+        self.assertTrue(any("artifact.created" in c for c in chunks))
+        self.assertEqual(len((captured.get("ret") or {}).get("images") or []), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

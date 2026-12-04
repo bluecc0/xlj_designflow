@@ -123,6 +123,11 @@ from .agent2.service import fail_stale_turns as agent2_fail_stale_turns
 from .agent2.tools import backfill_recovered_job as agent2_backfill_recovered_job
 from .agent2.tools import deliver_finished_jobs as agent2_deliver_finished_jobs
 from .agent2.store import init_tables as init_agent2_tables
+from .agent_v3.routes import router as agent3_router
+from .agent_v3.service import fail_stale_turns as agent3_fail_stale_turns
+from .agent_v3.receipts import backfill_recovered_job as agent3_backfill_recovered_job
+from .agent_v3.receipts import deliver_finished_jobs as agent3_deliver_finished_jobs
+from .agent_v3.store import init_tables as init_agent3_tables
 from .character_cards import (
     build_character_prompt,
     build_planner_note,
@@ -432,12 +437,14 @@ def _ensure_ui_build() -> None:
 async def lifespan(app: FastAPI):
     init_db()
     init_agent2_tables()
+    init_agent3_tables()
     init_team_canvas_tables()
     init_user_profile_tables()
     init_character_card_tables()
     init_ps_expand_tables()
     ps_expand_coordinator.start()
     agent2_fail_stale_turns()
+    agent3_fail_stale_turns()
     app.state.outpainting_semaphore = asyncio.Semaphore(
         max(1, int(settings.bfl_outpainting_max_concurrency or 2))
     )
@@ -584,9 +591,12 @@ async def _recover_background_jobs_once():
 
 async def _recover_image_job(job: dict):
     await execute_image_job(_execute_ai_image_background, job["id"])
-    if (job.get("request_meta") or {}).get("source") == "agent2":
+    source = (job.get("request_meta") or {}).get("source")
+    if source == "agent2":
         # Agent 的轮次可能已随重启结束：完成后把图片补回原会话
         await agent2_backfill_recovered_job(job["id"])
+    elif source == "agent3":
+        await agent3_backfill_recovered_job(job["id"])
 
 
 async def _job_recovery_loop():
@@ -600,8 +610,9 @@ async def _job_recovery_loop():
         try:
             # Agent 任务已完成但结果没进会话（等待超时、重启打断登记、扩图自行恢复）：只补登结果，不重跑
             await asyncio.to_thread(agent2_deliver_finished_jobs)
+            await asyncio.to_thread(agent3_deliver_finished_jobs)
         except Exception:
-            logger.exception("agent2 result delivery scan failed")
+            logger.exception("agent result delivery scan failed")
         await asyncio.sleep(15)
 
 
@@ -626,6 +637,7 @@ app.add_middleware(
 )
 
 app.include_router(agent2_router)
+app.include_router(agent3_router)
 app.include_router(team_canvas_router)
 app.include_router(user_profile_router)
 app.include_router(character_cards_router)
@@ -4979,7 +4991,7 @@ async def _execute_ai_image_background(
             logger.exception("failed to write success operation log: job_id=%s", job_id)
         try:
             # Agent 的生图结果写在 Agent 会话里，不进普通聊天记录
-            if (request_meta or {}).get("source") != "agent2":
+            if (request_meta or {}).get("source") not in {"agent2", "agent3"}:
                 append_ai_chat_message(
                     session_id=session_id, user_id=user_id,
                     role="ai", type="ai_image_result",

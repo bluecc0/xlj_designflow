@@ -1355,7 +1355,7 @@ function isInternalAgentToolError(tool, result) {
 }
 
 // 准备类工具（加载技能、读资料、运行脚本、看图、记忆）连续出现时合并成一张步骤卡，避免一步占一行
-const AGENT2_STEP_TOOLS = { analyze_image: true, load_skill: true, plan_skill: true, read_skill_file: true, use_skill_image: true, run_skill_script: true, remember: true,
+const AGENT2_STEP_TOOLS = { analyze_image: true, load_skill: true, plan_skill: true, plan_workflow: true, read_skill_file: true, use_skill_image: true, run_skill_script: true, remember: true,
   list_shared_folder: true, read_table: true };
 const groupAgentSteps = function(messages) {
   var out = [];
@@ -2423,7 +2423,7 @@ const ChatReturned = ({ messages, template, onCompose, isGenerating, user, greet
                         key: oi,
                         type: 'button',
                         className: 'df-choice-pill' + (isPrimary ? ' is-primary' : ''),
-                        onClick: function() { onQuickReply(opt.value); },
+                        onClick: function() { onQuickReply(opt.value, opt.choicePayload || null); },
                         disabled: isGenerating,
                         style: {
                           cursor: isGenerating ? 'default' : 'pointer',
@@ -5083,8 +5083,10 @@ const Composer = ({ onSend, onStop, onParseTable, onSmartDistribute, isLoading, 
 
 const AGENT_MODE_KEY = 'designflow_agent_mode_enabled';
 const AGENT2_SESSION_KEY = 'designflow_agent2_session_id';
+const AGENT3_SESSION_KEY = 'designflow_agent3_session_id';
+const AGENT3_MODE_KEY = 'designflow_agent_v3_enabled';
 const AGENT2_TOOL_LABELS = {
-  generate_image: '生成图片', analyze_image: '看图', load_skill: '加载技能', plan_skill: '执行步骤',
+  generate_image: '生成图片', analyze_image: '看图', load_skill: '加载技能', plan_skill: '执行步骤', plan_workflow: '执行步骤',
   read_skill_file: '读取技能资料', use_skill_image: '读取技能参考图', run_skill_script: '运行技能脚本', list_shared_folder: '查看共享文件夹',
   use_shared_images: '共享盘取图', read_table: '读取表格', check_prices: '价格文案核对', special_compose: '特殊品合成', remember: '记忆',
   remove_background: '抠图', find_product_images: '素材库取图', fill_background: '换底色', upscale_image: '高清放大', vectorize_image: '转矢量图',
@@ -5172,8 +5174,11 @@ const agent2Reduce = function(msgs, ev) {
       return list.concat([Object.assign({}, thinking, { text: '对话较长，正在整理较早的内容…' })]);
     case 'tool.finished': {
       var res = p.result || {};
-      var hidden = Boolean(p.hidden || res.hidden || (!p.ok && isInternalAgentToolError(p.tool, res)));
-      var displayRes = (!hidden && !p.ok && typeof res.error === 'string')
+      var isV3UiChannel = ev && ev.channel === 'ui';
+      var hidden = isV3UiChannel
+        ? Boolean(p.hidden || res.hidden)
+        : Boolean(p.hidden || res.hidden || (!p.ok && isInternalAgentToolError(p.tool, res)));
+      var displayRes = (!hidden && !p.ok && typeof res.error === 'string' && !isV3UiChannel)
         ? Object.assign({}, res, { error: sanitizeAgentToolError(res.error) })
         : res;
       var done = hidden
@@ -5184,11 +5189,16 @@ const agent2Reduce = function(msgs, ev) {
       var stillRunning = done.some(function(m) { return m.type === 'agent2-tool' && m.status === 'running'; });
       return stillRunning ? done : done.concat([thinking]);
     }
-    case 'input.required':
+    case 'input.required': {
+      var structOpts = Array.isArray(p.structured_options) && p.structured_options.length ? p.structured_options : null;
+      var choices = structOpts
+        ? structOpts.map(function(o) { return { label: o.label, value: o.label, choicePayload: o }; })
+        : (p.options || []).map(function(o) { return { label: o, value: o }; });
       return list.concat([{
         who: 'ai', meta: 'Agent', text: p.question || '', a2Ask: ev.turn_id,
-        choices: (p.options || []).map(function(o) { return { label: o, value: o }; }),
+        choices: choices,
       }]);
+    }
     case 'input.answered':
       return list.map(function(m) { return m.a2Ask ? Object.assign({}, m, { choices: [] }) : m; })
         .concat([Object.assign({ who: 'user', text: p.answer || '' }, agent2UploadDisplay(p.uploads)), thinking]);
@@ -5299,8 +5309,20 @@ const Chat = ({ template, onComposeComplete, user, onRequestSpecialTemplate, see
   const [agentEnabled, setAgentEnabled] = React.useState(function() {
     try { return localStorage.getItem(AGENT_MODE_KEY) === '1'; } catch (e) { return false; }
   });
+  const [agentV3Available, setAgentV3Available] = React.useState(false);
+  const [agentV3ConfigLoaded, setAgentV3ConfigLoaded] = React.useState(false);
+  const [agentV3IsAdmin, setAgentV3IsAdmin] = React.useState(false);
+  const [agentV3Pref, setAgentV3Pref] = React.useState(function() {
+    try { return localStorage.getItem(AGENT3_MODE_KEY) === '1'; } catch (e) { return false; }
+  });
+  const agentV3Active = Boolean(agentV3Available && agentV3Pref);
+  const agentV3Ready = !agentV3Pref || agentV3ConfigLoaded;
+  const [traceModal, setTraceModal] = React.useState(null);
   const [agentSessionId, setAgentSessionId] = React.useState(function() {
-    try { return localStorage.getItem(AGENT2_SESSION_KEY) || ''; } catch (e) { return ''; }
+    try {
+      var useV3 = localStorage.getItem(AGENT3_MODE_KEY) === '1';
+      return localStorage.getItem(useV3 ? AGENT3_SESSION_KEY : AGENT2_SESSION_KEY) || '';
+    } catch (e) { return ''; }
   });
   // turnId：当前轮次；waitingTurnId：Agent 正在等用户回答的轮次
   const agentTurnRef = React.useRef({ turnId: '', waitingTurnId: '' });
@@ -5363,11 +5385,41 @@ const Chat = ({ template, onComposeComplete, user, onRequestSpecialTemplate, see
   }, [agentEnabled]);
 
   React.useEffect(function() {
+    if (!user) return;
+    if (!window.API || !window.API.getAgent3Config) {
+      setAgentV3ConfigLoaded(true);
+      return;
+    }
+    var cancelled = false;
+    window.API.getAgent3Config().then(function(cfg) {
+      if (cancelled) return;
+      var enabled = Boolean(cfg && cfg.enabled);
+      setAgentV3Available(enabled);
+      setAgentV3IsAdmin(Boolean(cfg && cfg.is_admin));
+      if (!enabled) {
+        try { setAgentSessionId(localStorage.getItem(AGENT2_SESSION_KEY) || ''); } catch (e) {}
+      }
+      setAgentV3ConfigLoaded(true);
+    }).catch(function() {
+      if (cancelled) return;
+      setAgentV3Available(false);
+      setAgentV3ConfigLoaded(true);
+    });
+    return function() { cancelled = true; };
+  }, [user]);
+
+  React.useEffect(function() {
+    try { localStorage.setItem(AGENT3_MODE_KEY, agentV3Pref ? '1' : '0'); } catch (e) {}
+  }, [agentV3Pref]);
+
+  React.useEffect(function() {
+    if (!agentV3Ready) return;
     try {
-      if (agentSessionId) localStorage.setItem(AGENT2_SESSION_KEY, agentSessionId);
-      else localStorage.removeItem(AGENT2_SESSION_KEY);
+      var key = agentV3Active ? AGENT3_SESSION_KEY : AGENT2_SESSION_KEY;
+      if (agentSessionId) localStorage.setItem(key, agentSessionId);
+      else localStorage.removeItem(key);
     } catch (e) {}
-  }, [agentSessionId]);
+  }, [agentSessionId, agentV3Active, agentV3Ready]);
 
   const pushAgentImagesToCanvas = React.useCallback(function(result) {
     var items = (result && Array.isArray(result.images)) ? result.images : [];
@@ -5430,7 +5482,11 @@ const Chat = ({ template, onComposeComplete, user, onRequestSpecialTemplate, see
         await agent2Sleep(busy ? 1500 : 4000);
         if (st.followToken !== token) return;
         var data;
-        try { data = await window.API.getAgent2Session(sessionId, st.cursor.floor); } catch (e) { continue; }
+        try {
+          data = agentV3Active
+            ? await window.API.getAgent3Session(sessionId, st.cursor.floor)
+            : await window.API.getAgent2Session(sessionId, st.cursor.floor);
+        } catch (e) { continue; }
         if (st.followToken !== token) return;
         var ended = false;
         ((data && data.events) || []).forEach(function(ev) { if (applyAgentEvent(ev)) ended = true; });
@@ -5441,20 +5497,23 @@ const Chat = ({ template, onComposeComplete, user, onRequestSpecialTemplate, see
     } finally {
       if (st.followToken === token) release();
     }
-  }, [applyAgentEvent]);
+  }, [applyAgentEvent, agentV3Active]);
 
   const stopAgentTurn = React.useCallback(function() {
     var turnId = agentTurnRef.current.turnId;
     if (!turnId) return;
-    window.API.cancelAgent2Turn(turnId).catch(function(e) {
+    var cancelFn = agentV3Active ? window.API.cancelAgent3Turn : window.API.cancelAgent2Turn;
+    cancelFn.call(window.API, turnId).catch(function(e) {
       window.dfToast((e && e.message) ? e.message : '停止失败', { tone: 'danger' });
     });
-  }, []);
+  }, [agentV3Active]);
 
   const loadAgentSession = React.useCallback(async function(sessionId) {
     resetAgentCursor(sessionId);
     const cursor = agentStreamRef.current.cursor;
-    const data = await window.API.getAgent2Session(sessionId);
+    const data = agentV3Active
+      ? await window.API.getAgent3Session(sessionId)
+      : await window.API.getAgent2Session(sessionId);
     const events = ((data && data.events) || []).filter(function(ev) { return window.Agent2Cursor.accept(cursor, ev); });
     const active = data && data.active_turn;
     const running = !!(active && active.status === 'running');
@@ -5475,17 +5534,44 @@ const Chat = ({ template, onComposeComplete, user, onRequestSpecialTemplate, see
     setMessages(mapped);
     if (running || (data && data.pending_jobs)) followAgentTurn(sessionId, running);
     return mapped;
-  }, [followAgentTurn, resetAgentCursor]);
+  }, [followAgentTurn, resetAgentCursor, agentV3Active]);
 
   const ensureAgentSession = React.useCallback(async function() {
     if (agentSessionId) return agentSessionId;
-    const created = await window.API.createAgent2Session();
+    const created = agentV3Active
+      ? await window.API.createAgent3Session()
+      : await window.API.createAgent2Session();
     setAgentSessionId(created.id);
     return created.id;
-  }, [agentSessionId]);
+  }, [agentSessionId, agentV3Active]);
+
+  const toggleAgentV3Version = React.useCallback(function() {
+    if (isLoading || !agentV3Available) return;
+    var nextV3 = !agentV3Pref;
+    setAgentV3Pref(nextV3);
+    setHistoryOpen(false);
+    agentTurnRef.current = { turnId: '', waitingTurnId: '' };
+    var savedId = '';
+    try { savedId = localStorage.getItem(nextV3 ? AGENT3_SESSION_KEY : AGENT2_SESSION_KEY) || ''; } catch (e) {}
+    resetAgentCursor(savedId);
+    setAgentSessionId(savedId);
+    setMessages([]);
+  }, [isLoading, agentV3Available, agentV3Pref, resetAgentCursor]);
+
+  const openAgent3Traces = React.useCallback(async function() {
+    if (!agentV3Active || !agentV3IsAdmin || !agentSessionId) return;
+    setTraceModal({ loading: true, data: null, error: '' });
+    try {
+      const data = await window.API.getAgent3Traces(agentSessionId);
+      setTraceModal({ loading: false, data: data, error: '' });
+    } catch (e) {
+      setTraceModal({ loading: false, data: null, error: (e && e.message) || '加载轨迹失败' });
+    }
+  }, [agentV3Active, agentV3IsAdmin, agentSessionId]);
 
   React.useEffect(() => {
     if (!user) return;
+    if (agentEnabled && !agentV3Ready) return;
     let cancelled = false;
     if (!agentEnabled) {
       setMessages(defaultMessages);
@@ -5501,7 +5587,7 @@ const Chat = ({ template, onComposeComplete, user, onRequestSpecialTemplate, see
       setMessages([]);
     });
     return function() { cancelled = true; };
-  }, [agentEnabled, user]);
+  }, [agentEnabled, agentV3Active, agentV3Ready, user]);
 
   React.useEffect(() => {
     if (!agentEnabled) setDefaultMessages(messages);
@@ -5524,7 +5610,7 @@ const Chat = ({ template, onComposeComplete, user, onRequestSpecialTemplate, see
   const loadAgentSessionHistory = React.useCallback(async () => {
     setHistoryLoading(true);
     try {
-      setHistorySessions(await window.API.listAgent2Sessions());
+      setHistorySessions(agentV3Active ? await window.API.listAgent3Sessions() : await window.API.listAgent2Sessions());
     } catch (e) {
       console.error('load agent session history failed:', e);
       window.dfError(e, '对话记录暂时无法加载，请稍后重新打开。');
@@ -5532,7 +5618,7 @@ const Chat = ({ template, onComposeComplete, user, onRequestSpecialTemplate, see
     } finally {
       setHistoryLoading(false);
     }
-  }, []);
+  }, [agentV3Active]);
 
   const openHistory = React.useCallback(() => {
     setHistoryOpen(function(prev) {
@@ -5593,7 +5679,8 @@ const Chat = ({ template, onComposeComplete, user, onRequestSpecialTemplate, see
   const deleteAgentSession = React.useCallback(async (sessionId) => {
     if (!sessionId) return;
     try {
-      await window.API.deleteAgent2Session(sessionId);
+      if (agentV3Active) await window.API.deleteAgent3Session(sessionId);
+      else await window.API.deleteAgent2Session(sessionId);
       setHistorySessions(function(prev) {
         return prev.filter(function(session) { return session.id !== sessionId; });
       });
@@ -6557,11 +6644,19 @@ const Chat = ({ template, onComposeComplete, user, onRequestSpecialTemplate, see
         var waitingTurnId = agentTurnRef.current.waitingTurnId;
         if (waitingTurnId) {
           agentTurnRef.current.waitingTurnId = '';
-          await window.API.answerAgent2(waitingTurnId, text.trim(), onAgentEvent, refImages, aiOptions.tables);
+          if (agentV3Active) {
+            await window.API.answerAgent3(waitingTurnId, text.trim(), onAgentEvent, refImages, aiOptions.tables, aiOptions.choicePayload || null);
+          } else {
+            await window.API.answerAgent2(waitingTurnId, text.trim(), onAgentEvent, refImages, aiOptions.tables);
+          }
         } else {
           sessionId = await ensureAgentSession();
           if (agentStreamRef.current.cursor.sessionId !== sessionId) resetAgentCursor(sessionId);
-          await window.API.sendAgent2Message(sessionId, executionText, refImages, onAgentEvent, activeSkill, aiOptions.characterIds, aiOptions.tables);
+          if (agentV3Active) {
+            await window.API.sendAgent3Message(sessionId, executionText, refImages, onAgentEvent, activeSkill, aiOptions.characterIds, aiOptions.tables);
+          } else {
+            await window.API.sendAgent2Message(sessionId, executionText, refImages, onAgentEvent, activeSkill, aiOptions.characterIds, aiOptions.tables);
+          }
         }
       } catch (e) {
         streamError = e;
@@ -6942,11 +7037,11 @@ const Chat = ({ template, onComposeComplete, user, onRequestSpecialTemplate, see
       ));
     }
     setIsLoading(false);
-  }, [agentEnabled, agentSessionId, applyAgentEvent, followAgentTurn, resetAgentCursor, currentAiChatId, ensureAgentSession, pushAgentImagesToCanvas, getLastAiImageOptions, hasDoneAiImageInCurrentThread, isLikelyAiImageFollowup, isLoading, loadAiChatHistory, materializeReferenceImages, normalizeAiImageModel, onComposeComplete, runAiImageGeneration, template]);
+  }, [agentEnabled, agentV3Active, agentSessionId, applyAgentEvent, followAgentTurn, resetAgentCursor, currentAiChatId, ensureAgentSession, pushAgentImagesToCanvas, getLastAiImageOptions, hasDoneAiImageInCurrentThread, isLikelyAiImageFollowup, isLoading, loadAiChatHistory, materializeReferenceImages, normalizeAiImageModel, onComposeComplete, runAiImageGeneration, template]);
 
   // ── 快捷回复：点击选项按钮触发 ──────────────────────────────────────────────
-  const handleQuickReply = React.useCallback(function(value) {
-    handleSend(value, [], {});
+  const handleQuickReply = React.useCallback(function(value, choicePayload) {
+    handleSend(value, [], choicePayload ? { choicePayload: choicePayload } : {});
   }, [handleSend]);
 
   // ── 生图失败：重试 / 编辑后重发 ──────────────────────────────────────────
@@ -7467,6 +7562,45 @@ const Chat = ({ template, onComposeComplete, user, onRequestSpecialTemplate, see
             </div>
           )}
         </div>
+        {agentEnabled && agentV3Available && (
+          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4, marginLeft: 4 }}>
+            <button
+              type="button"
+              disabled={isLoading}
+              onClick={toggleAgentV3Version}
+              title={agentV3Active ? '当前使用重构版 Agent v3，点击切回 v2' : '点击灰度体验重构版 Agent v3'}
+              style={{
+                height: 20,
+                padding: '0 7px',
+                borderRadius: 999,
+                border: '1px solid ' + (agentV3Active ? 'var(--ink)' : 'var(--line-2)'),
+                background: agentV3Active ? 'var(--ink)' : 'var(--panel-2)',
+                color: agentV3Active ? 'white' : 'var(--ink-3)',
+                fontSize: 10,
+                fontWeight: 600,
+                cursor: isLoading ? 'not-allowed' : 'pointer',
+                opacity: isLoading ? 0.5 : 1,
+              }}
+            >{agentV3Active ? 'v3' : 'v2'}</button>
+            {agentV3Active && agentV3IsAdmin && agentSessionId && (
+              <button
+                type="button"
+                onClick={openAgent3Traces}
+                title="查看本会话 Agent v3 执行轨迹与参考图编译详情"
+                style={{
+                  height: 20,
+                  padding: '0 6px',
+                  borderRadius: 6,
+                  border: '1px solid var(--line-2)',
+                  background: 'transparent',
+                  color: 'var(--ink-3)',
+                  fontSize: 10,
+                  cursor: 'pointer',
+                }}
+              >轨迹</button>
+            )}
+          </div>
+        )}
         <div style={{ flex: 1 }}/>
         {historyControl}
         <button
@@ -7587,6 +7721,35 @@ const Chat = ({ template, onComposeComplete, user, onRequestSpecialTemplate, see
                 onClick={confirmPublishInspiration}
                 style={{ height: 32, padding: '0 15px', borderRadius: 8, border: '1px solid var(--ink)', background: 'var(--ink)', color: 'white', fontSize: 12, fontWeight: 600, cursor: publishDialog.submitting ? 'default' : 'pointer', opacity: publishDialog.submitting ? 0.7 : 1 }}
               >{publishDialog.submitting ? '发布中…' : '确认发布'}</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {traceModal && (
+        <div
+          onClick={() => setTraceModal(null)}
+          style={{
+            position: 'fixed', inset: 0, zIndex: 1200,
+            background: 'rgba(15, 23, 42, 0.45)',
+            display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 20,
+          }}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            style={{
+              width: 'min(820px, 92vw)', maxHeight: '82vh',
+              background: 'var(--panel)', border: '1px solid var(--line)',
+              borderRadius: 14, boxShadow: 'var(--shadow-pop)',
+              display: 'flex', flexDirection: 'column', overflow: 'hidden',
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '12px 16px', borderBottom: '1px solid var(--line)' }}>
+              <span style={{ fontSize: 13, fontWeight: 600, color: 'var(--ink)' }}>Agent v3 执行轨迹（管理员视图）</span>
+              <button type="button" onClick={() => setTraceModal(null)} style={{ border: 'none', background: 'transparent', color: 'var(--ink-3)', cursor: 'pointer', fontSize: 12 }}>关闭</button>
+            </div>
+            <div style={{ padding: 14, overflow: 'auto', fontSize: 11, fontFamily: 'monospace', whiteSpace: 'pre-wrap', color: 'var(--ink-2)' }}>
+              {traceModal.loading ? '正在加载轨迹…' : traceModal.error ? traceModal.error : JSON.stringify(traceModal.data, null, 2)}
             </div>
           </div>
         </div>
