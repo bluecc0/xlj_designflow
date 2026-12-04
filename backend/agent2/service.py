@@ -175,6 +175,11 @@ async def _drive(*, user: dict, session: dict, turn_id: str, messages: list[dict
              "selected_skill": selected_skill}
     initial_events = store.list_events(session_id)
     restore_tool_outcomes(state, initial_events, turn_id)
+    state['generation_questions'] = sum(e.get('turn_id') == turn_id and e.get('type') == 'input.required'
+                                        for e in initial_events)
+    if state['generation_questions'] and _needs_execution(request) and not _no_new_image_work(current_request):
+        full.append({'role': 'system', 'content': '本轮生图已经询问过用户。现在直接按已知要求执行，'
+                     '缺失的创作细节自行合理补全，不再追问。仍须遵守真实安全、权限和工具能力边界；不得自动付费返修。'})
     state['skill_context'] = active_context(initial_events, turn_id)
     plan = skill_plan.project(initial_events)
     if skill_plan.related(plan, request, selected_skill, turn_id):
@@ -411,6 +416,14 @@ async def resume_turn(user: dict, session: dict, turn: dict, answer: str, claime
                                   selected_skill=store.turn_skill(turn['id']), execution_state=execution):
             yield chunk
         return
+    reference_confirmation = confirmation and (confirmation.get('confirmation_type') == 'reference_roles'
+        or confirmation.get('options') == ['我来更正图片编号或补图', '确认按原来指定的用途使用'])
+    if reference_confirmation:
+        # A role clarification is not consent to a replacement model or delivery.
+        execution.pop('submission_confirmation', None)
+        execution['submission_blocked'] = False
+        execution['submission_corrections'] = 0
+        confirmation = None
     if confirmation and confirmation.get('confirmation_type') == 'repair':
         # The repair guard validates the answer against its durable question.
         execution.pop('submission_confirmation', None)

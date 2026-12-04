@@ -26,9 +26,9 @@ class ReferencePreflightTest(unittest.IsolatedAsyncioTestCase):
         result, _ = await self.check({"conflicts": []})
         self.assertIsNone(result)
 
-    async def test_malformed_result_cannot_bypass_preflight(self):
+    async def test_malformed_advisory_does_not_block_generation(self):
         result, _ = await self.check({"conflicts": "none"})
-        self.assertIn("未得到有效结果", result["error"])
+        self.assertIsNone(result)
 
     async def test_user_confirmation_is_included_and_rechecked(self):
         result, complete = await self.check({"conflicts": []}, inputs=[{

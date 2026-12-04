@@ -23,6 +23,7 @@ The primary `master` checkout (`D:\design-tool`) serves live production traffic 
 4. **PR review discipline**:
    - Post disputed findings, risks, or change requests directly as comments on the PR (e.g., via `gh pr comment` / `gh pr review`), not only in local chat.
    - Any temporary worktree created to review or test a PR MUST be removed once the PR is approved, merged, or closed.
+5. **Paid reproduction tests must use a dedicated test identity**, never the affected business user's account or quota. Use an isolated database, intercept paid image execution by default, and label simulated receipts explicitly. An authorized continuation of the user's real task is a delivery, not a reproduction test; keep the two separate.
 
 ---
 

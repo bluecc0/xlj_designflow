@@ -109,11 +109,14 @@ def reconcile_submission_state(state: dict, events: list[dict], turn_id: str) ->
 
 
 _IMAGE_ACTION = re.compile(r"返修|重做|生图|出图|输出图片|生成.{0,30}(?:图|海报|lookbook)|去除.{0,20}人物|"
+                           r"(?:做|画|绘制|制作|设计).{0,20}(?:海报|图片|主图|详情页|插画|lookbook|模卡|徽章|logo)|"
                            r"(?:调整|修改|替换|更换|去掉|删除|移除|换成).{0,40}(?:图|人物|背景|场景|光影|色彩|服装)|"
                            r"(?:图|人物|背景|场景).{0,40}(?:调整为|换成|替换|去除)|抠图|扩图|放大.{0,10}图", re.I)
-_LOOKUP_ONLY = re.compile(r"(?:不要|不用|别|无需|不必).{0,8}(?:生成|生图|出图|重做)|"
+_LOOKUP_ONLY = re.compile(r"(?:不要|不用|别|无需|不必)[^，,。；;\n]{0,8}(?:生成|生图|出图|重做)|"
+                          r"多少钱|怎么收费|费用(?:是多少|怎么算)|额度(?:够|还剩|剩余)|"
                           r"我的图呢|图在哪|哪里下载|是否完成|做好了吗|之前是不是|怎么(?:使用|操作|生图|出图)")
 _READ_ONLY_REQUEST = re.compile(r"只(?:要|写|看|给).{0,8}(?:提示词|文案)|先别做|取消.{0,8}(?:生图|任务)|停止生成|"
+                                r"^\s*(?:我|等我|我来|我会).{0,5}(?:上传|补图|补充)|"
                                 r"^\s*(?:保留当前结果[，,]?\s*)?(?:不要返修|不返修|不重做)[。！!\s]*$")
 
 
@@ -150,7 +153,8 @@ def restore_tool_outcomes(state: dict, events: list[dict], turn_id: str) -> None
 
 
 def _needs_execution(text: str) -> bool:
-    return bool(_IMAGE_ACTION.search(text)) and not _no_new_image_work(text)
+    return bool(_IMAGE_ACTION.search(text) or requested_image_count(text)
+                or re.search(r'(?:继续|重新|接着)生成(?:吧|一下|[。！!\s]|$)', text)) and not _no_new_image_work(text)
 
 
 def _unsupported_work_claim(text: str, request: str, messages: list[dict],
@@ -165,7 +169,9 @@ def _unsupported_work_claim(text: str, request: str, messages: list[dict],
         return False
     # A quality caveat is not a refusal to execute an otherwise authorized task.
     stop_text = re.sub(r"(?:不能|无法|不敢)(?:完全|绝对)?保证[^。；;\n]*", "", text)
-    if _HONEST_STOP.search(stop_text) and not _NEW_WORK_CLAIM.search(text):
+    invented_receipt = re.search(r'(?:平台|系统|服务商).{0,12}(?:拦截|拒绝)|'
+                                r'(?:本次|这次|本轮).{0,10}(?:只返回|返回了|生成了)\s*[一二三四五六七八九十\d]+\s*张', text)
+    if _HONEST_STOP.search(stop_text) and not _NEW_WORK_CLAIM.search(text) and not invented_receipt:
         return False
     return _needs_execution(request) or bool(_NEW_WORK_CLAIM.search(text)) or _looks_fake_done(text, messages)
 _OVERFLOW_HINTS = ("context_length", "context length", "maximum context", "too many tokens",
@@ -407,7 +413,6 @@ async def run_loop(
     prepare(messages, force) 返回这一步实际发给模型的消息（裁剪、压缩后的视图），
     messages 本身始终是完整历史。checkpoint(messages) 在每步工具结果写回后调用，用于逐步持久化。
     """
-    specs = [t.spec() for t in tools.values()]
     final_text = ""
     corrected = False
     state = ctx_base.setdefault("state", {})
@@ -434,11 +439,15 @@ async def run_loop(
         return TurnResult(status='waiting_user', messages=messages, text=question['question'], pending=pending)
 
     while True:
+        # The service restores this count from durable events, including after restart.
+        question_budget_spent = bool(state.get('generation_questions', 0) and _needs_execution(request)
+                                     and not execution_attempted)
+        visible_specs = [t.spec() for t in tools.values() if not (question_budget_spent and t.suspends)]
         step: ModelStep | None = None
         for attempt in range(2):
             view = await prepare(messages, attempt > 0) if prepare else messages
             try:
-                async for kind, value in model.stream(view, specs):
+                async for kind, value in model.stream(view, visible_specs):
                     if kind == "text":
                         pass  # A model step is a draft until execution checks accept it.
                     elif kind == "reset":
@@ -598,6 +607,17 @@ async def run_loop(
             await emit("message.delta", {"text": step.text})
         suspending = [c for c in step.tool_calls if tools.get(c["name"]) and tools[c["name"]].suspends]
         normal = [c for c in step.tool_calls if c not in suspending]
+        if question_budget_spent and suspending:
+            for call in suspending:
+                messages.append({'role': 'tool', 'tool_call_id': call['id'], 'content': json.dumps({
+                    'error': '本轮已询问过一次。不要继续追问创作细节，沿用已有要求，缺失信息自行合理补全并执行生图。'
+                             '不得更换用户素材、擅自改用不支持的替代方案或重复提交已有任务。'}, ensure_ascii=False)})
+            suspending = []
+            state['continuation_required'] = True
+            count = int(state.get('_extra_generation_questions', 0)) + 1
+            state['_extra_generation_questions'] = count
+            if count >= 2:
+                raise RuntimeError('Agent仍未执行已确认的生图任务，未重复询问或提交付费任务。')
         blocked = [c for c in normal if c["name"] in _IMAGE_EXECUTORS and _no_new_image_work(request)]
         normal = [c for c in normal if c not in blocked]
         for call in blocked:

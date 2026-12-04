@@ -18,7 +18,9 @@ def explicit_repair(text: str) -> bool:
     # Standing permission is not permission for an autonomous repair loop.
     if re.search(r'自动|以后|今后|每次|一直|直到', text):
         return False
-    return bool(re.search(r'返修|重做|重新(?:生成|做|出)|重生|修改|修正|调整|优化|修复|整理|改成|换成|[修改]一下', text))
+    return bool(re.search(r'返修|重做|重新(?:生成|做|出)|重生|修改|修正|调整|优化|修复|整理|改成|换成|[修改]一下|'
+                          r'(?:再|更|稍微|有点|太).{0,12}(?:一点|一些|点儿)|'
+                          r'(?:增加|加多|减少|去掉|移除|删掉|挪动|上移|下移|左移|右移)', text))
 
 
 def question(outputs: dict, ids: list[str], inspections: dict) -> dict:
@@ -59,6 +61,10 @@ def check(ctx, items: list[dict], outputs: dict) -> dict | None:
     accepted = bool(granted and (text in options[:1] or re.fullmatch(r'\s*(?:同意|可以|好的?|确认)[。！!\s]*', text)))
     requested = explicit_repair(text)
     roots = {value.get('root_id') or rid for rid, value in outputs.items()}
+    named_output = any(rid in text or bool(value.get('label') and value['label'] in text)
+                       for rid, value in outputs.items())
+    latest_id = next(reversed(outputs), '')
+    latest_root = (outputs.get(latest_id) or {}).get('root_id') or latest_id
     used = ctx.state.get('repair_actions_used') or {}
     proposed = {}
     for item in repairs:
@@ -68,7 +74,8 @@ def check(ctx, items: list[dict], outputs: dict) -> dict | None:
         label = parent.get('label') or ''
         named = rid in text or root in text or bool(label and label in text)
         scoped = accepted and (rid in granted or root in granted)
-        scoped = scoped or (requested and (named or len(roots) == 1 or bool(re.search(r'全部|所有|都返修|都重做', text))))
+        scoped = scoped or (requested and (named or len(roots) == 1 or (not named_output and root == latest_root)
+                                           or bool(re.search(r'全部|所有|都返修|都重做', text))))
         key = token + ':' + root
         proposed[key] = proposed.get(key, 0) + 1
         allowance = requested_image_count(text) or 1

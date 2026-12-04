@@ -309,7 +309,7 @@ class EngineContinuationRegressions(unittest.TestCase):
         self.assertEqual(state["images"], 1)
         self.assertEqual(state["skill_reference_generations"], {("p",): 1})
 
-    def test_two_clarifications_preserve_execution_state_and_all_answers(self):
+    def test_one_clarification_preserves_execution_state_and_answer(self):
         async def prepare(ctx, args):
             ctx.state.update(images=4, skill_repair_limit=2, skill_reference_generations={("p",): 1})
             return {"ready": True}
@@ -318,18 +318,17 @@ class EngineContinuationRegressions(unittest.TestCase):
             self.assertEqual(ctx.state["skill_repair_limit"], 2)
             self.assertEqual(ctx.state["skill_reference_generations"], {("p",): 1})
             self.assertIn("允许普通翘板", ctx.state["request"])
-            self.assertIn("保留竖板", ctx.state["request"])
             return {"ok": True}
         self.tools["prepare"] = engine.Tool("prepare", "", {}, prepare)
         self.tools["inspect"] = engine.Tool("inspect", "", {}, inspect)
         self._run(FakeModel([[('call', 'prepare', {}), ('call', 'ask_user', {'question': '道具？'})]]), "生成4张")
         with store._connect() as conn:
             row = dict(conn.execute("SELECT * FROM agent2_turns WHERE session_id=?", (self.session["id"],)).fetchone())
-        with patch.object(service, "model_factory", lambda: FakeModel([[('call', 'ask_user', {'question': '竖板？'})]])):
-            asyncio.run(_collect(service.resume_turn(self.user, self.session, row, "允许普通翘板")))
-        row = store.get_turn(row["id"], "u1")
-        with patch.object(service, "model_factory", lambda: FakeModel([[('call', 'inspect', {})], [('text', '已记录')]])):
-            events = _events(asyncio.run(_collect(service.resume_turn(self.user, self.session, row, "保留竖板"))))
+        model = FakeModel([[('call', 'ask_user', {'question': '竖板？'})], [('call', 'inspect', {})],
+                           [('call', 'generate_image', {'images': [{'prompt': '保留竖板'}] * 4})], [('text', '已生成4张')]])
+        with patch.object(service, "model_factory", lambda: model):
+            events = _events(asyncio.run(_collect(service.resume_turn(self.user, self.session, row, "允许普通翘板"))))
+        self.assertNotIn('input.required', [e['type'] for e in events])
         self.assertEqual(events[-1]["type"], "turn.finished")
 
     def test_pre_payment_rejection_is_corrected_not_finished_or_paid_twice(self):
