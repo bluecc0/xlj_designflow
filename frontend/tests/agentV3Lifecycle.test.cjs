@@ -93,7 +93,7 @@ test('legacy read-only send: first createAgent3Session timeout preserves legacy 
   assert.deepEqual(sentToV3, [{ sessionId: 'v3_fresh_session_999', promptText: '帮我做张新海报' }])
 })
 
-test('config gate awaits in-flight config, never assumes v3 on transient failure, and routes to v2 when enabled=false', async () => {
+test('config gate awaits in-flight config, refuses to fall back to v2 when enabled=false, and never assumes v3 on failure', async () => {
   let calls = 0
   let releasePending = null
   const resolver = createAgentConfigResolver(() => {
@@ -114,75 +114,70 @@ test('config gate awaits in-flight config, never assumes v3 on transient failure
       isLegacyReadonly: false,
       waitingTurnId: '',
       createV3Session: async () => { throw new Error('must not create v3 when config failed') },
-      createV2Session: async () => ({ id: 'v2_new_1' }),
     }),
     /network blip/
   )
   assert.equal(resolver.getState().status, 'failed')
   assert.equal(resolver.getState().enabled, false)
 
-  // 2. Retry while config is still in-flight: waits for backend confirmation, then downgrades cleanly to v2
+  // 2. When backend reports enabled=false, new frontend pauses cleanly instead of writing to v2
   let v3Called = false
-  let v2Created = 0
   const sendPromise = prepareAgentSendTarget({
     configResolver: resolver,
     currentSessionId: 'stale_v3_id_from_storage',
     isLegacyReadonly: false,
     waitingTurnId: '',
-    getActiveSessionId: (useV3) => (useV3 ? 'stale_v3_id_from_storage' : ''),
     createV3Session: async () => { v3Called = true; return { id: 'v3_bad' } },
-    createV2Session: async () => { v2Created += 1; return { id: 'v2_new_1' } },
   })
-  // Wait a microtask so fetchConfig is invoked and in-flight
   await Promise.resolve()
   assert.equal(typeof releasePending, 'function')
   assert.equal(v3Called, false)
-  assert.equal(v2Created, 0)
 
   releasePending()
-  const target = await sendPromise
+  await assert.rejects(() => sendPromise, /暂时不可用/)
   assert.equal(v3Called, false)
-  assert.equal(v2Created, 1)
-  assert.equal(target.useV3, false)
-  assert.equal(target.sessionId, 'v2_new_1')
 })
 
-test('deferred draft clearing preserves table-only and image+text drafts across config failure and session creation timeout', async () => {
-  // Verify Chat.jsx wires Composer deferClearDraft -> onDraftAccepted after prepareAgentSendTarget succeeds
+test('deferred draft clearing waits for first server-confirmed event so 503/409 before acceptance never drops attachments', async () => {
+  // Verify Chat.jsx has zero v2 write calls and clears draft only inside onAgentEvent (first confirmed server event)
+  assert.doesNotMatch(chatSrc, /createAgent2Session|sendAgent2Message|answerAgent2|cancelAgent2Turn/)
   assert.match(chatSrc, /const deferClearDraft = Boolean\(agentEnabled && selectedWorkflowMode !== 'ai-image'\);/)
   assert.match(chatSrc, /onDraftAccepted: deferClearDraft \? clearDraft : null/)
-  assert.match(chatSrc, /if \(!deferClearDraft\) \{\s*clearDraft\(\);\s*\}/)
-  assert.match(chatSrc, /if \(aiOptions && typeof aiOptions\.onDraftAccepted === 'function'\) \{\s*aiOptions\.onDraftAccepted\(\);\s*\}/)
+  assert.match(chatSrc, /var onAgentEvent = function\(ev\) \{[\s\S]*?clearDraftOnce\(\);/)
 
-  // Case A: table-only (empty text) + transient config failure -> table stays in composer until retry succeeds
-  let cfgCalls = 0
-  const resolverA = createAgentConfigResolver(() => {
-    cfgCalls += 1
-    if (cfgCalls === 1) return Promise.reject(new Error('config 503'))
-    return Promise.resolve({ enabled: true, is_admin: false })
-  })
+  // Case A: table-only (empty text) + POST /messages returns 503 before first event -> table stays intact until retry gets turn.started
+  const resolverA = createAgentConfigResolver(async () => ({ enabled: true, is_admin: false }))
   let draftA = { text: '', tables: [{ name: '双12铺品.xlsx' }], refImages: [] }
   const clearDraftA = () => { draftA = { text: '', tables: [], refImages: [] } }
+  let postAttempts = 0
+
   const submitDraftA = async () => {
     const target = await prepareAgentSendTarget({
       configResolver: resolverA,
-      currentSessionId: '',
+      currentSessionId: 'v3_tbl_1',
       isLegacyReadonly: false,
       waitingTurnId: '',
       createV3Session: async () => ({ id: 'v3_tbl_1' }),
-      createV2Session: async () => ({ id: 'v2_unused' }),
     })
-    clearDraftA()
+    let cleared = false
+    const onEvent = () => {
+      if (!cleared) { cleared = true; clearDraftA() }
+    }
+    postAttempts += 1
+    if (postAttempts === 1) {
+      throw new Error('HTTP 503 Service Unavailable')
+    }
+    onEvent({ type: 'turn.started', turn_id: 't1' })
     return target
   }
 
-  await assert.rejects(() => submitDraftA(), /config 503/)
-  assert.equal(draftA.tables.length, 1, 'table-only attachment must remain intact after config failure')
+  await assert.rejects(() => submitDraftA(), /503/)
+  assert.equal(draftA.tables.length, 1, 'table-only attachment must remain intact when POST fails before first event')
   assert.equal(draftA.tables[0].name, '双12铺品.xlsx')
 
   const okA = await submitDraftA()
   assert.equal(okA.sessionId, 'v3_tbl_1')
-  assert.equal(draftA.tables.length, 0, 'table draft clears once prepare succeeds')
+  assert.equal(draftA.tables.length, 0, 'table draft clears once server emits first event')
 
   // Case B: image + text + table in legacy read-only chat + createAgent3Session timeout -> all attachments preserved for retry
   const resolverB = createAgentConfigResolver(async () => ({ enabled: true, is_admin: false }))
@@ -202,7 +197,6 @@ test('deferred draft clearing preserves table-only and image+text drafts across 
         if (createCalls === 1) throw new Error('create timeout')
         return { id: 'v3_media_2' }
       },
-      createV2Session: async () => ({ id: 'v2_unused' }),
       onPromoteFromLegacy: (newId) => {
         legacyReadonly = false
         sessionId = newId

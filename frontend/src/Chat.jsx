@@ -5130,19 +5130,21 @@ const createAgentConfigResolver = function(fetchConfig) {
   return { resolve: resolve, reset: reset, getState: getState };
 };
 
-// 发送前原子准备目标会话：
-// 1. 先等待后端确认版本配置（enabled=false 时降级走 v2，配置失败直接中止不盲发 v3）；
-// 2. 在旧版只读会话中发送时，必须先成功创建新会话 ID，再原子切换只读态/会话 ID/界面，失败保留旧对话且绝不复用旧 v2 ID。
+// 发送前原子准备目标会话（仅面向 Agent v3，v2 仅作历史只读查看）：
+// 1. 先等待后端确认 v3 可用（若后端明确返回不可用，报错暂停并保留草稿，绝不回退写入 v2）；
+// 2. 在旧版只读会话中发送时，必须先成功创建新 v3 会话 ID，再原子切换只读态/会话 ID/界面，失败保留旧对话且绝不复用旧 v2 ID。
 const prepareAgentSendTarget = async function(opts) {
   var cfg = await opts.configResolver.resolve();
-  var useV3 = Boolean(cfg && cfg.enabled);
+  if (!cfg || !cfg.enabled) {
+    throw new Error('Agent 服务暂时不可用，请稍后重试');
+  }
   var isLegacy = Boolean(opts.isLegacyReadonly);
   if (opts.onConfigResolved) opts.onConfigResolved(cfg);
 
   if (!isLegacy && opts.waitingTurnId) {
     return {
       mode: 'answer',
-      useV3: useV3,
+      useV3: true,
       waitingTurnId: opts.waitingTurnId,
       sessionId: opts.currentSessionId || '',
       promotedFromLegacy: false,
@@ -5150,33 +5152,33 @@ const prepareAgentSendTarget = async function(opts) {
   }
 
   if (isLegacy) {
-    var fresh = useV3 ? await opts.createV3Session() : await opts.createV2Session();
+    var fresh = await opts.createV3Session();
     if (!fresh || !fresh.id) throw new Error('创建新对话失败，请稍后重试');
-    if (opts.onPromoteFromLegacy) opts.onPromoteFromLegacy(fresh.id, useV3);
+    if (opts.onPromoteFromLegacy) opts.onPromoteFromLegacy(fresh.id, true);
     return {
       mode: 'message',
-      useV3: useV3,
+      useV3: true,
       sessionId: fresh.id,
       promotedFromLegacy: true,
     };
   }
 
-  var activeId = (opts.getActiveSessionId ? opts.getActiveSessionId(useV3) : opts.currentSessionId) || '';
+  var activeId = (opts.getActiveSessionId ? opts.getActiveSessionId(true) : opts.currentSessionId) || '';
   if (activeId) {
     return {
       mode: 'message',
-      useV3: useV3,
+      useV3: true,
       sessionId: activeId,
       promotedFromLegacy: false,
     };
   }
 
-  var created = useV3 ? await opts.createV3Session() : await opts.createV2Session();
+  var created = await opts.createV3Session();
   if (!created || !created.id) throw new Error('创建新对话失败，请稍后重试');
-  if (opts.onNewSessionCreated) opts.onNewSessionCreated(created.id, useV3);
+  if (opts.onNewSessionCreated) opts.onNewSessionCreated(created.id, true);
   return {
     mode: 'message',
-    useV3: useV3,
+    useV3: true,
     sessionId: created.id,
     promotedFromLegacy: false,
   };
@@ -5600,9 +5602,7 @@ const Chat = ({ template, onComposeComplete, user, onRequestSpecialTemplate, see
   const stopAgentTurn = React.useCallback(function() {
     var turnId = agentTurnRef.current.turnId;
     if (!turnId) return;
-    var cancelV3 = Boolean(agentConfigResolverRef.current && agentConfigResolverRef.current.getState().enabled);
-    var cancelFn = cancelV3 ? window.API.cancelAgent3Turn : window.API.cancelAgent2Turn;
-    cancelFn.call(window.API, turnId).catch(function(e) {
+    window.API.cancelAgent3Turn(turnId).catch(function(e) {
       window.dfToast((e && e.message) ? e.message : '停止失败', { tone: 'danger' });
     });
   }, []);
@@ -5639,13 +5639,11 @@ const Chat = ({ template, onComposeComplete, user, onRequestSpecialTemplate, see
 
   const ensureAgentSession = React.useCallback(async function() {
     if (agentSessionId && !agentLegacyReadonly) return agentSessionId;
-    const created = agentV3Active
-      ? await window.API.createAgent3Session()
-      : await window.API.createAgent2Session();
+    const created = await window.API.createAgent3Session();
     setAgentLegacyReadonly(false);
     setAgentSessionId(created.id);
     return created.id;
-  }, [agentSessionId, agentLegacyReadonly, agentV3Active]);
+  }, [agentSessionId, agentLegacyReadonly]);
 
   const openAgent3Traces = React.useCallback(async function() {
     if (!agentV3Active || agentLegacyReadonly || !agentV3IsAdmin || !agentSessionId) return;
@@ -6756,7 +6754,20 @@ const Chat = ({ template, onComposeComplete, user, onRequestSpecialTemplate, see
       agentStreamRef.current.followToken++;  // 停掉低频轮询，本轮由实时推送接管
       agentTurnRef.current.turnId = '';
       var ended = false;
-      var onAgentEvent = function(ev) { if (applyAgentEvent(ev)) ended = true; };
+      var draftCleared = false;
+      var clearDraftOnce = function() {
+        if (draftCleared) return;
+        draftCleared = true;
+        if (aiOptions && typeof aiOptions.onDraftAccepted === 'function') {
+          aiOptions.onDraftAccepted();
+        }
+      };
+      var onAgentEvent = function(ev) {
+        // 仅在服务端明确接收并返回首个轮次事件（如 turn.started / input.answered）后再清空草稿，
+        // 避免 POST 返回 503/409/400 时丢失用户待发文字、参考图或表格。
+        clearDraftOnce();
+        if (applyAgentEvent(ev)) ended = true;
+      };
       var streamError = null;
       var target = null;
       var sessionId = '';
@@ -6767,19 +6778,15 @@ const Chat = ({ template, onComposeComplete, user, onRequestSpecialTemplate, see
           isLegacyReadonly: agentLegacyReadonly,
           waitingTurnId: agentTurnRef.current.waitingTurnId,
           createV3Session: function() { return window.API.createAgent3Session(); },
-          createV2Session: function() { return window.API.createAgent2Session(); },
-          getActiveSessionId: function(useV3) {
-            if (!agentV3ConfigLoaded || useV3 !== agentV3Active) {
-              try { return localStorage.getItem(useV3 ? AGENT3_SESSION_KEY : AGENT2_SESSION_KEY) || ''; } catch (e) { return ''; }
+          getActiveSessionId: function() {
+            if (!agentV3ConfigLoaded) {
+              try { return localStorage.getItem(AGENT3_SESSION_KEY) || ''; } catch (e) { return ''; }
             }
             return agentSessionId || '';
           },
           onConfigResolved: function(cfg) {
             setAgentV3Available(Boolean(cfg.enabled));
             setAgentV3IsAdmin(Boolean(cfg.isAdmin));
-            if (!agentV3ConfigLoaded && !cfg.enabled) {
-              try { setAgentSessionId(localStorage.getItem(AGENT2_SESSION_KEY) || ''); } catch (e) {}
-            }
             setAgentV3ConfigLoaded(true);
           },
           onPromoteFromLegacy: function(newId) {
@@ -6803,26 +6810,14 @@ const Chat = ({ template, onComposeComplete, user, onRequestSpecialTemplate, see
         return;
       }
 
-      if (aiOptions && typeof aiOptions.onDraftAccepted === 'function') {
-        aiOptions.onDraftAccepted();
-      }
-
       sessionId = target.sessionId;
       try {
         if (target.mode === 'answer') {
           agentTurnRef.current.waitingTurnId = '';
-          if (target.useV3) {
-            await window.API.answerAgent3(target.waitingTurnId, text.trim(), onAgentEvent, refImages, aiOptions.tables, aiOptions.choicePayload || null);
-          } else {
-            await window.API.answerAgent2(target.waitingTurnId, text.trim(), onAgentEvent, refImages, aiOptions.tables);
-          }
+          await window.API.answerAgent3(target.waitingTurnId, text.trim(), onAgentEvent, refImages, aiOptions.tables, aiOptions.choicePayload || null);
         } else {
           if (agentStreamRef.current.cursor.sessionId !== sessionId) resetAgentCursor(sessionId);
-          if (target.useV3) {
-            await window.API.sendAgent3Message(sessionId, executionText, refImages, onAgentEvent, activeSkill, aiOptions.characterIds, aiOptions.tables);
-          } else {
-            await window.API.sendAgent2Message(sessionId, executionText, refImages, onAgentEvent, activeSkill, aiOptions.characterIds, aiOptions.tables);
-          }
+          await window.API.sendAgent3Message(sessionId, executionText, refImages, onAgentEvent, activeSkill, aiOptions.characterIds, aiOptions.tables);
         }
       } catch (e) {
         streamError = e;
