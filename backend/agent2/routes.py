@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import asyncio
 import io
+import os
+import time
 from pathlib import Path
 
 from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
@@ -49,6 +51,21 @@ def _session(request: Request, session_id: str) -> tuple[dict, dict]:
     return user, session
 
 
+# Agent v3 全量替换后，v2 仅保留历史读取、删除、取消与「切换前已在等待回答的轮次」收尾；
+# 新建会话与发送新消息一律拒绝（应急回滚可设 AGENT2_ALLOW_NEW_WORK=1 重新开放）。
+V2_RETIRED_MESSAGE = "旧版 Agent 已升级为新版，旧对话仅支持查看；请在新版对话中继续。"
+V2_ANSWER_GRACE_SECONDS = 24 * 3600
+
+
+def _v2_new_work_allowed() -> bool:
+    return os.getenv("AGENT2_ALLOW_NEW_WORK", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _reject_new_v2_work() -> None:
+    if not _v2_new_work_allowed():
+        raise HTTPException(410, V2_RETIRED_MESSAGE)
+
+
 async def _sanitized_sse(gen):
     async for chunk in gen:
         yield user_facing.sanitize_sse_chunk(chunk)
@@ -61,7 +78,9 @@ def _stream(gen) -> StreamingResponse:
 
 @router.post("/sessions")
 def create_session(request: Request):
-    return store.create_session(_user(request)["id"])
+    user = _user(request)
+    _reject_new_v2_work()
+    return store.create_session(user["id"])
 
 
 @router.get("/sessions")
@@ -123,6 +142,7 @@ async def send_message(request: Request, session_id: str, message: str = Form(""
                        images: list[UploadFile] = File(default=[]), files: list[UploadFile] = File(default=[]),
                        character_ids: str = Form("")):
     user, session = _session(request, session_id)
+    _reject_new_v2_work()
     enforce_user_quota_http(user, action="Agent 对话与生图", allow_free_route=has_free_model_route("agent_llm"))
     text = message.strip()
     cards = resolve_cards(user, character_ids)
@@ -148,6 +168,11 @@ async def answer(request: Request, turn_id: str, answer: str = Form(""),
     if not turn:
         raise HTTPException(404, "轮次不存在")
     _user_, session = _session(request, turn["session_id"])
+    started = float(turn.get("started_at") or 0)
+    if not _v2_new_work_allowed():
+        retired_at = store.retirement_time()
+        if not (0 < started < retired_at and time.time() < retired_at + V2_ANSWER_GRACE_SECONDS):
+            raise HTTPException(410, V2_RETIRED_MESSAGE)
     enforce_user_quota_http(user, action="Agent 继续执行", allow_free_route=has_free_model_route("agent_llm"))
     text = answer.strip()
     if not text and not images and not files:

@@ -6219,6 +6219,7 @@ const AGENT2_STEP_TOOLS = {
   analyze_image: true,
   load_skill: true,
   plan_skill: true,
+  plan_workflow: true,
   read_skill_file: true,
   use_skill_image: true,
   run_skill_script: true,
@@ -8268,7 +8269,7 @@ const ChatReturned = ({
       type: 'button',
       className: 'df-choice-pill' + (isPrimary ? ' is-primary' : ''),
       onClick: function () {
-        onQuickReply(opt.value);
+        onQuickReply(opt.value, opt.choicePayload || null);
       },
       disabled: isGenerating,
       style: {
@@ -8486,6 +8487,14 @@ const CHAT_INSPIRATION_CATEGORIES = [{
 
 const DEFAULT_COMPOSER_MODE = 'gpt-image-2.6';
 const NO_SKILLS = [];
+const createDraftAcceptance = function (draftRef, clear) {
+  var original = draftRef.current;
+  return function () {
+    if (draftRef.current !== original) return false;
+    clear();
+    return true;
+  };
+};
 const Composer = ({
   onSend,
   onStop,
@@ -8533,6 +8542,13 @@ const Composer = ({
   const [characterLimits, setCharacterLimits] = React.useState(null);
   const [characterLoading, setCharacterLoading] = React.useState(false);
   const [selectedCharacterIds, setSelectedCharacterIds] = React.useState([]);
+  const draftVersionRef = React.useRef(null);
+  const draftValues = [text, files, manualRefImages, canvasRefImages, selectedSkill, selectedMode, selectedWorkflow, selectedCharacterIds];
+  if (!draftVersionRef.current || draftValues.some(function (value, i) {
+    return value !== draftVersionRef.current[i];
+  })) {
+    draftVersionRef.current = draftValues;
+  }
   const [characterEditing, setCharacterEditing] = React.useState(null);
   const [skillMenuDismissed, setSkillMenuDismissed] = React.useState(false);
   const taRef = React.useRef(null);
@@ -9146,7 +9162,20 @@ const Composer = ({
     }
     const imagesToSend = [...refImages];
     const normalizedBatchCount = normalizeBatchCount(aiBatchCount);
-    // 先发消息再清空输入，避免 isLoading=true 时消息丢失
+    const deferClearDraft = Boolean(agentEnabled && selectedWorkflowMode !== 'ai-image');
+    const clearDraft = function () {
+      if (tablesToSend.length) setFiles(function (prev) {
+        return prev.filter(function (item) {
+          return item.kind !== 'agent-table';
+        });
+      });
+      setAiBatchCount(String(normalizedBatchCount));
+      setText('');
+      setSelectedSkill('');
+      setSpecialRouteMode('auto');
+      clearRefImages();
+    };
+    // Agent 模式下等配置确认与目标会话准备成功后再清空草稿（含文字、参考图与表格），准备失败时完整保留附件便于直接重试
     onSend(sendMessage, imagesToSend, {
       size: aiImageSize,
       resolution: aiQuality,
@@ -9171,18 +9200,12 @@ const Composer = ({
       }) : [],
       tables: tablesToSend.map(function (item) {
         return item.file;
-      })
+      }),
+      onDraftAccepted: deferClearDraft ? createDraftAcceptance(draftVersionRef, clearDraft) : null
     });
-    if (tablesToSend.length) setFiles(function (prev) {
-      return prev.filter(function (item) {
-        return item.kind !== 'agent-table';
-      });
-    });
-    setAiBatchCount(String(normalizedBatchCount));
-    setText('');
-    setSelectedSkill('');
-    setSpecialRouteMode('auto');
-    clearRefImages();
+    if (!deferClearDraft) {
+      clearDraft();
+    }
   };
   const overlayRef = React.useRef(null);
   const hasRefTag = React.useMemo(() => /([@＃#](?:图片|图)?\d+|(?:图|图片)\d+)/.test(text), [text]);
@@ -11401,11 +11424,148 @@ const Composer = ({
 
 const AGENT_MODE_KEY = 'designflow_agent_mode_enabled';
 const AGENT2_SESSION_KEY = 'designflow_agent2_session_id';
+const AGENT3_SESSION_KEY = 'designflow_agent3_session_id';
+
+// Agent 版本配置解析器：必须等后端明确确认 enabled 后才可发送；配置失败时不假定 v3 可用，下次发送自动重试。
+const createAgentConfigResolver = function (fetchConfig) {
+  var state = {
+    status: 'idle',
+    enabled: false,
+    isAdmin: false,
+    promise: null
+  };
+  var resolve = function () {
+    if (state.status === 'ready') {
+      return Promise.resolve({
+        enabled: state.enabled,
+        isAdmin: state.isAdmin
+      });
+    }
+    if (state.promise) return state.promise;
+    state.status = 'loading';
+    state.promise = Promise.resolve().then(function () {
+      return fetchConfig();
+    }).then(function (cfg) {
+      if (!cfg || typeof cfg.enabled !== 'boolean') {
+        throw new Error('无法确认 Agent 配置状态');
+      }
+      state.status = 'ready';
+      state.enabled = Boolean(cfg.enabled);
+      state.isAdmin = Boolean(cfg.is_admin);
+      state.promise = null;
+      return {
+        enabled: state.enabled,
+        isAdmin: state.isAdmin
+      };
+    }).catch(function (err) {
+      state.status = 'failed';
+      state.enabled = false;
+      state.promise = null;
+      throw err;
+    });
+    return state.promise;
+  };
+  var reset = function () {
+    state = {
+      status: 'idle',
+      enabled: false,
+      isAdmin: false,
+      promise: null
+    };
+  };
+  var getState = function () {
+    return {
+      status: state.status,
+      enabled: state.enabled,
+      isAdmin: state.isAdmin
+    };
+  };
+  return {
+    resolve: resolve,
+    reset: reset,
+    getState: getState
+  };
+};
+
+// A lost response does not prove rejection. Read persisted events before allowing
+// another submission; never replay an uncertain POST automatically.
+const reconcileAgentSubmission = async function (opts) {
+  var pending = opts.turnRef.uncertainSubmission;
+  if (!pending) return false;
+  var data = await opts.fetchSession(pending.sessionId, pending.afterSeq);
+  var accepted = false;
+  (data && data.events || []).forEach(function (ev) {
+    if (pending.requestId && ev.payload && ev.payload.request_id === pending.requestId && Number(ev.seq) > pending.afterSeq && (pending.mode === 'answer' ? ev.type === 'input.answered' && ev.turn_id === pending.waitingTurnId : ev.type === 'turn.started')) {
+      accepted = true;
+    }
+    opts.onEvent(ev);
+  });
+  var active = data && data.active_turn;
+  if (active && active.status === 'running' && !accepted) {
+    throw new Error('暂时无法确认任务是否已提交，请稍后查看对话记录。');
+  }
+  opts.turnRef.turnId = active && active.status === 'running' ? active.id : '';
+  opts.turnRef.waitingTurnId = active && active.status === 'waiting_user' ? active.id : '';
+  opts.turnRef.uncertainSubmission = null;
+  if (accepted && (pending.onAccepted || opts.onAccepted)) (pending.onAccepted || opts.onAccepted)();
+  return accepted;
+};
+
+// 发送前原子准备目标会话（仅面向 Agent v3，v2 仅作历史只读查看）：
+// 1. 先等待后端确认 v3 可用（若后端明确返回不可用，报错暂停并保留草稿，绝不回退写入 v2）；
+// 2. 在旧版只读会话中发送时，必须先成功创建新 v3 会话 ID，再原子切换只读态/会话 ID/界面，失败保留旧对话且绝不复用旧 v2 ID。
+const prepareAgentSendTarget = async function (opts) {
+  var cfg = await opts.configResolver.resolve();
+  if (!cfg || !cfg.enabled) {
+    throw new Error('Agent 服务暂时不可用，请稍后重试');
+  }
+  var isLegacy = Boolean(opts.isLegacyReadonly);
+  if (opts.onConfigResolved) opts.onConfigResolved(cfg);
+  if (!isLegacy && opts.waitingTurnId) {
+    return {
+      mode: 'answer',
+      useV3: true,
+      waitingTurnId: opts.waitingTurnId,
+      sessionId: opts.currentSessionId || '',
+      promotedFromLegacy: false
+    };
+  }
+  if (isLegacy) {
+    var fresh = await opts.createV3Session();
+    if (!fresh || !fresh.id) throw new Error('创建新对话失败，请稍后重试');
+    if (opts.onPromoteFromLegacy) opts.onPromoteFromLegacy(fresh.id, true);
+    return {
+      mode: 'message',
+      useV3: true,
+      sessionId: fresh.id,
+      promotedFromLegacy: true
+    };
+  }
+  var activeId = (opts.getActiveSessionId ? opts.getActiveSessionId(true) : opts.currentSessionId) || '';
+  if (activeId) {
+    return {
+      mode: 'message',
+      useV3: true,
+      sessionId: activeId,
+      promotedFromLegacy: false
+    };
+  }
+  var created = await opts.createV3Session();
+  if (!created || !created.id) throw new Error('创建新对话失败，请稍后重试');
+  if (opts.onNewSessionCreated) opts.onNewSessionCreated(created.id, true);
+  return {
+    mode: 'message',
+    useV3: true,
+    sessionId: created.id,
+    promotedFromLegacy: false
+  };
+};
 const AGENT2_TOOL_LABELS = {
   generate_image: '生成图片',
   analyze_image: '看图',
   load_skill: '加载技能',
   plan_skill: '执行步骤',
+  plan_workflow: '执行步骤',
   read_skill_file: '读取技能资料',
   use_skill_image: '读取技能参考图',
   run_skill_script: '运行技能脚本',
@@ -11588,8 +11748,9 @@ const agent2Reduce = function (msgs, ev) {
     case 'tool.finished':
       {
         var res = p.result || {};
-        var hidden = Boolean(p.hidden || res.hidden || !p.ok && isInternalAgentToolError(p.tool, res));
-        var displayRes = !hidden && !p.ok && typeof res.error === 'string' ? Object.assign({}, res, {
+        var isV3UiChannel = ev && ev.channel === 'ui';
+        var hidden = isV3UiChannel ? Boolean(p.hidden || res.hidden) : Boolean(p.hidden || res.hidden || !p.ok && isInternalAgentToolError(p.tool, res));
+        var displayRes = !hidden && !p.ok && typeof res.error === 'string' && !isV3UiChannel ? Object.assign({}, res, {
           error: sanitizeAgentToolError(res.error)
         }) : res;
         var done = hidden ? list.filter(function (m) {
@@ -11607,18 +11768,28 @@ const agent2Reduce = function (msgs, ev) {
         return stillRunning ? done : done.concat([thinking]);
       }
     case 'input.required':
-      return list.concat([{
-        who: 'ai',
-        meta: 'Agent',
-        text: p.question || '',
-        a2Ask: ev.turn_id,
-        choices: (p.options || []).map(function (o) {
+      {
+        var structOpts = Array.isArray(p.structured_options) && p.structured_options.length ? p.structured_options : null;
+        var choices = structOpts ? structOpts.map(function (o) {
+          return {
+            label: o.label,
+            value: o.label,
+            choicePayload: o
+          };
+        }) : (p.options || []).map(function (o) {
           return {
             label: o,
             value: o
           };
-        })
-      }]);
+        });
+        return list.concat([{
+          who: 'ai',
+          meta: 'Agent',
+          text: p.question || '',
+          a2Ask: ev.turn_id,
+          choices: choices
+        }]);
+      }
     case 'input.answered':
       return list.map(function (m) {
         return m.a2Ask ? Object.assign({}, m, {
@@ -11783,9 +11954,28 @@ const Chat = ({
       return false;
     }
   });
+  const [agentV3Available, setAgentV3Available] = React.useState(false);
+  const [agentV3ConfigLoaded, setAgentV3ConfigLoaded] = React.useState(false);
+  const [agentV3IsAdmin, setAgentV3IsAdmin] = React.useState(false);
+  const [agentLegacyReadonly, setAgentLegacyReadonly] = React.useState(false);
+  const agentV3Active = Boolean(agentV3ConfigLoaded && agentV3Available);
+  const agentV3Ready = agentV3ConfigLoaded;
+  const agentConfigResolverRef = React.useRef(null);
+  if (!agentConfigResolverRef.current) {
+    agentConfigResolverRef.current = createAgentConfigResolver(function () {
+      if (!window.API || !window.API.getAgent3Config) {
+        return Promise.resolve({
+          enabled: false,
+          is_admin: false
+        });
+      }
+      return window.API.getAgent3Config();
+    });
+  }
+  const [traceModal, setTraceModal] = React.useState(null);
   const [agentSessionId, setAgentSessionId] = React.useState(function () {
     try {
-      return localStorage.getItem(AGENT2_SESSION_KEY) || '';
+      return localStorage.getItem(AGENT3_SESSION_KEY) || '';
     } catch (e) {
       return '';
     }
@@ -11858,10 +12048,38 @@ const Chat = ({
     } catch (e) {}
   }, [agentEnabled]);
   React.useEffect(function () {
+    if (!user) return;
+    var cancelled = false;
+    var resolver = agentConfigResolverRef.current;
+    resolver.reset();
+    setAgentV3ConfigLoaded(false);
+    resolver.resolve().then(function (cfg) {
+      if (cancelled) return;
+      setAgentV3Available(Boolean(cfg.enabled));
+      setAgentV3IsAdmin(Boolean(cfg.isAdmin));
+      if (!cfg.enabled) {
+        try {
+          setAgentSessionId(localStorage.getItem(AGENT2_SESSION_KEY) || '');
+        } catch (e) {}
+      }
+      setAgentV3ConfigLoaded(true);
+    }).catch(function () {
+      if (cancelled) return;
+      // 配置获取失败时不假定 v3 已启用；保持未就绪态，发送时会自动重查配置
+      setAgentV3Available(false);
+      setAgentV3ConfigLoaded(false);
+    });
+    return function () {
+      cancelled = true;
+    };
+  }, [user]);
+  React.useEffect(function () {
+    if (!agentV3Ready || agentLegacyReadonly) return;
     try {
-      if (agentSessionId) localStorage.setItem(AGENT2_SESSION_KEY, agentSessionId);else localStorage.removeItem(AGENT2_SESSION_KEY);
+      var key = agentV3Active ? AGENT3_SESSION_KEY : AGENT2_SESSION_KEY;
+      if (agentSessionId) localStorage.setItem(key, agentSessionId);else localStorage.removeItem(key);
     } catch (e) {}
-  }, [agentSessionId]);
+  }, [agentSessionId, agentV3Active, agentV3Ready, agentLegacyReadonly]);
   const pushAgentImagesToCanvas = React.useCallback(function (result) {
     var items = result && Array.isArray(result.images) ? result.images : [];
     if (!items.length || !onComposeComplete) return;
@@ -11893,6 +12111,7 @@ const Chat = ({
     if (!window.Agent2Cursor.accept(cursor, ev)) return false;
     if (ev.turn_id && !AGENT2_TERMINAL[ev.type] && ev.type !== 'artifact.created') agentTurnRef.current.turnId = ev.turn_id;
     if (ev.type === 'input.required') agentTurnRef.current.waitingTurnId = ev.turn_id;
+    if (ev.type === 'input.answered' || AGENT2_TERMINAL[ev.type] && ev.type !== 'input.required') agentTurnRef.current.waitingTurnId = '';
     setMessages(function (msgs) {
       return agent2Reduce(msgs, ev);
     });
@@ -11943,7 +12162,8 @@ const Chat = ({
         if (st.followToken !== token) return;
         var data;
         try {
-          data = await window.API.getAgent2Session(sessionId, st.cursor.floor);
+          var pollV3 = Boolean(agentConfigResolverRef.current && agentConfigResolverRef.current.getState().enabled);
+          data = pollV3 ? await window.API.getAgent3Session(sessionId, st.cursor.floor) : await window.API.getAgent2Session(sessionId, st.cursor.floor);
         } catch (e) {
           continue;
         }
@@ -11953,30 +12173,33 @@ const Chat = ({
           if (applyAgentEvent(ev)) ended = true;
         });
         var running = !!(data && data.active_turn && data.active_turn.status === 'running');
+        agentTurnRef.current.turnId = running ? data.active_turn.id : '';
+        agentTurnRef.current.waitingTurnId = data && data.active_turn && data.active_turn.status === 'waiting_user' ? data.active_turn.id : '';
         if (ended || !running) release();
         if (!running && !(data && data.pending_jobs)) break;
       }
     } finally {
       if (st.followToken === token) release();
     }
-  }, [applyAgentEvent]);
+  }, [applyAgentEvent, agentV3Active]);
   const stopAgentTurn = React.useCallback(function () {
     var turnId = agentTurnRef.current.turnId;
     if (!turnId) return;
-    window.API.cancelAgent2Turn(turnId).catch(function (e) {
+    window.API.cancelAgent3Turn(turnId).catch(function (e) {
       window.dfToast(e && e.message ? e.message : '停止失败', {
         tone: 'danger'
       });
     });
   }, []);
-  const loadAgentSession = React.useCallback(async function (sessionId) {
+  const loadAgentSession = React.useCallback(async function (sessionId, isLegacy) {
     resetAgentCursor(sessionId);
     const cursor = agentStreamRef.current.cursor;
-    const data = await window.API.getAgent2Session(sessionId);
+    const useLegacy = Boolean(isLegacy);
+    const data = !useLegacy && agentV3Active ? await window.API.getAgent3Session(sessionId) : await window.API.getAgent2Session(sessionId);
     const events = (data && data.events || []).filter(function (ev) {
       return window.Agent2Cursor.accept(cursor, ev);
     });
-    const active = data && data.active_turn;
+    const active = useLegacy ? null : data && data.active_turn;
     const running = !!(active && active.status === 'running');
     // 回放时去掉残留的"思考中"占位；这一轮仍在运行时保留，随后续接事件
     const replayed = events.reduce(agent2Reduce, []);
@@ -11993,19 +12216,44 @@ const Chat = ({
       turnId: running ? active.id : '',
       waitingTurnId: active && active.status === 'waiting_user' ? active.id : ''
     };
+    setAgentLegacyReadonly(useLegacy);
     setAgentSessionId(sessionId);
     setMessages(mapped);
-    if (running || data && data.pending_jobs) followAgentTurn(sessionId, running);
+    if (!useLegacy && (running || data && data.pending_jobs)) followAgentTurn(sessionId, running);
     return mapped;
-  }, [followAgentTurn, resetAgentCursor]);
+  }, [followAgentTurn, resetAgentCursor, agentV3Active]);
   const ensureAgentSession = React.useCallback(async function () {
-    if (agentSessionId) return agentSessionId;
-    const created = await window.API.createAgent2Session();
+    if (agentSessionId && !agentLegacyReadonly) return agentSessionId;
+    const created = await window.API.createAgent3Session();
+    setAgentLegacyReadonly(false);
     setAgentSessionId(created.id);
     return created.id;
-  }, [agentSessionId]);
+  }, [agentSessionId, agentLegacyReadonly]);
+  const openAgent3Traces = React.useCallback(async function () {
+    if (!agentV3Active || agentLegacyReadonly || !agentV3IsAdmin || !agentSessionId) return;
+    setTraceModal({
+      loading: true,
+      data: null,
+      error: ''
+    });
+    try {
+      const data = await window.API.getAgent3Traces(agentSessionId);
+      setTraceModal({
+        loading: false,
+        data: data,
+        error: ''
+      });
+    } catch (e) {
+      setTraceModal({
+        loading: false,
+        data: null,
+        error: e && e.message || '加载轨迹失败'
+      });
+    }
+  }, [agentV3Active, agentLegacyReadonly, agentV3IsAdmin, agentSessionId]);
   React.useEffect(() => {
     if (!user) return;
+    if (agentEnabled && !agentV3Ready) return;
     let cancelled = false;
     if (!agentEnabled) {
       setMessages(defaultMessages);
@@ -12023,7 +12271,7 @@ const Chat = ({
     return function () {
       cancelled = true;
     };
-  }, [agentEnabled, user]);
+  }, [agentEnabled, agentV3Active, agentV3Ready, user]);
   React.useEffect(() => {
     if (!agentEnabled) setDefaultMessages(messages);
   }, [agentEnabled, messages]);
@@ -12043,7 +12291,36 @@ const Chat = ({
   const loadAgentSessionHistory = React.useCallback(async () => {
     setHistoryLoading(true);
     try {
-      setHistorySessions(await window.API.listAgent2Sessions());
+      if (agentV3Active) {
+        const results = await Promise.allSettled([window.API.listAgent3Sessions(), window.API.listAgent2Sessions()]);
+        const v3List = results[0].status === 'fulfilled' && Array.isArray(results[0].value) ? results[0].value : [];
+        const v2List = results[1].status === 'fulfilled' && Array.isArray(results[1].value) ? results[1].value : [];
+        if (results[0].status === 'rejected' && results[1].status === 'rejected') {
+          throw results[0].reason;
+        }
+        const seen = {};
+        const merged = [];
+        v3List.forEach(function (item) {
+          if (!item || !item.id || seen[item.id]) return;
+          seen[item.id] = true;
+          merged.push(Object.assign({}, item, {
+            legacy: false
+          }));
+        });
+        v2List.forEach(function (item) {
+          if (!item || !item.id || seen[item.id]) return;
+          seen[item.id] = true;
+          merged.push(Object.assign({}, item, {
+            legacy: true
+          }));
+        });
+        merged.sort(function (a, b) {
+          return Number(b.updated_at || b.created_at || 0) - Number(a.updated_at || a.created_at || 0);
+        });
+        setHistorySessions(merged);
+      } else {
+        setHistorySessions(await window.API.listAgent2Sessions());
+      }
     } catch (e) {
       console.error('load agent session history failed:', e);
       window.dfError(e, '对话记录暂时无法加载，请稍后重新打开。');
@@ -12051,7 +12328,7 @@ const Chat = ({
     } finally {
       setHistoryLoading(false);
     }
-  }, []);
+  }, [agentV3Active]);
   const openHistory = React.useCallback(() => {
     setHistoryOpen(function (prev) {
       const next = !prev;
@@ -12076,9 +12353,9 @@ const Chat = ({
       window.dfError(e, '对话暂时无法打开，请稍后再试。');
     }
   }, []);
-  const restoreAgentSession = React.useCallback(async sessionId => {
+  const restoreAgentSession = React.useCallback(async (sessionId, isLegacy) => {
     try {
-      const mapped = await loadAgentSession(sessionId);
+      const mapped = await loadAgentSession(sessionId, !!isLegacy);
       setHistoryOpen(false);
       // 和旧版一致：恢复时把最近一次的生成结果放回画布
       const lastCard = mapped.slice().reverse().find(function (m) {
@@ -12117,16 +12394,17 @@ const Chat = ({
       });
     }
   }, [currentAiChatId]);
-  const deleteAgentSession = React.useCallback(async sessionId => {
+  const deleteAgentSession = React.useCallback(async (sessionId, isLegacy) => {
     if (!sessionId) return;
     try {
-      await window.API.deleteAgent2Session(sessionId);
+      if (!isLegacy && agentV3Active) await window.API.deleteAgent3Session(sessionId);else await window.API.deleteAgent2Session(sessionId);
       setHistorySessions(function (prev) {
         return prev.filter(function (session) {
           return session.id !== sessionId;
         });
       });
       if (agentSessionId === sessionId) {
+        setAgentLegacyReadonly(false);
         setAgentSessionId('');
         agentTurnRef.current = {
           turnId: '',
@@ -12144,11 +12422,12 @@ const Chat = ({
         tone: 'danger'
       });
     }
-  }, [agentSessionId]);
+  }, [agentSessionId, agentV3Active, resetAgentCursor]);
   const startNewAiChat = React.useCallback(() => {
     if (isLoading) return;
     if (agentEnabled) {
       // 新会话在发送第一条消息时才创建，避免产生空会话
+      setAgentLegacyReadonly(false);
       setAgentSessionId('');
       agentTurnRef.current = {
         turnId: '',
@@ -13188,23 +13467,127 @@ const Chat = ({
       agentStreamRef.current.followToken++; // 停掉低频轮询，本轮由实时推送接管
       agentTurnRef.current.turnId = '';
       var ended = false;
+      var draftCleared = false;
+      var acceptSubmittedDraft = aiOptions && aiOptions.onDraftAccepted;
+      var requestId = window.crypto && window.crypto.randomUUID ? window.crypto.randomUUID() : String(Date.now()) + '-' + Math.random().toString(36).slice(2);
+      var clearDraftOnce = function () {
+        if (draftCleared) return;
+        draftCleared = true;
+        if (typeof acceptSubmittedDraft === 'function') {
+          acceptSubmittedDraft();
+        }
+      };
       var onAgentEvent = function (ev) {
+        // 仅在服务端明确接收并返回首个轮次事件（如 turn.started / input.answered）后再清空草稿，
+        // 避免 POST 返回 503/409/400 时丢失用户待发文字、参考图或表格。
+        if (ev && ev.payload && ev.payload.request_id === requestId && (ev.type === 'turn.started' || ev.type === 'input.answered')) clearDraftOnce();
         if (applyAgentEvent(ev)) ended = true;
       };
       var streamError = null;
-      var sessionId = agentSessionId;
+      var target = null;
+      var sessionId = '';
       try {
-        var waitingTurnId = agentTurnRef.current.waitingTurnId;
-        if (waitingTurnId) {
-          agentTurnRef.current.waitingTurnId = '';
-          await window.API.answerAgent2(waitingTurnId, text.trim(), onAgentEvent, refImages, aiOptions.tables);
-        } else {
-          sessionId = await ensureAgentSession();
-          if (agentStreamRef.current.cursor.sessionId !== sessionId) resetAgentCursor(sessionId);
-          await window.API.sendAgent2Message(sessionId, executionText, refImages, onAgentEvent, activeSkill, aiOptions.characterIds, aiOptions.tables);
+        if (agentTurnRef.current.uncertainSubmission) {
+          var recovered = await reconcileAgentSubmission({
+            turnRef: agentTurnRef.current,
+            fetchSession: function (id, seq) {
+              return window.API.getAgent3Session(id, seq);
+            },
+            onEvent: applyAgentEvent,
+            onAccepted: clearDraftOnce
+          });
+          if (recovered) {
+            followAgentTurn(agentSessionId, Boolean(agentTurnRef.current.turnId));
+            setIsLoading(Boolean(agentTurnRef.current.turnId));
+            return;
+          }
         }
+        target = await prepareAgentSendTarget({
+          configResolver: agentConfigResolverRef.current,
+          currentSessionId: agentSessionId,
+          isLegacyReadonly: agentLegacyReadonly,
+          waitingTurnId: agentTurnRef.current.waitingTurnId,
+          createV3Session: function () {
+            return window.API.createAgent3Session();
+          },
+          getActiveSessionId: function () {
+            if (!agentV3ConfigLoaded) {
+              try {
+                return localStorage.getItem(AGENT3_SESSION_KEY) || '';
+              } catch (e) {
+                return '';
+              }
+            }
+            return agentSessionId || '';
+          },
+          onConfigResolved: function (cfg) {
+            setAgentV3Available(Boolean(cfg.enabled));
+            setAgentV3IsAdmin(Boolean(cfg.isAdmin));
+            setAgentV3ConfigLoaded(true);
+          },
+          onPromoteFromLegacy: function (newId) {
+            setAgentLegacyReadonly(false);
+            agentTurnRef.current = {
+              turnId: '',
+              waitingTurnId: ''
+            };
+            setAgentSessionId(newId);
+            resetAgentCursor(newId);
+            setMessages([]);
+            window.dfToast('旧对话为只读，已在新对话中继续');
+          },
+          onNewSessionCreated: function (newId) {
+            setAgentLegacyReadonly(false);
+            setAgentSessionId(newId);
+            resetAgentCursor(newId);
+          }
+        });
+      } catch (prepErr) {
+        // 配置确认失败或创建新会话失败：完整保留旧会话及输入框中的文字、参考图、表格与技能草稿，用户可直接重试
+        window.dfError(prepErr, '暂时无法发起新对话，请稍后重试。');
+        setIsLoading(false);
+        return;
+      }
+      sessionId = target.sessionId;
+      if (agentStreamRef.current.cursor.sessionId !== sessionId) resetAgentCursor(sessionId);
+      var submission = Object.assign({}, target, {
+        afterSeq: agentStreamRef.current.cursor.floor,
+        requestId: requestId,
+        onAccepted: clearDraftOnce
+      });
+      try {
+        if (target.mode === 'answer') {
+          agentTurnRef.current.waitingTurnId = '';
+          await window.API.answerAgent3(target.waitingTurnId, text.trim(), onAgentEvent, refImages, aiOptions.tables, aiOptions.choicePayload || null, requestId);
+        } else {
+          await window.API.sendAgent3Message(sessionId, executionText, refImages, onAgentEvent, activeSkill, aiOptions.characterIds, aiOptions.tables, requestId);
+        }
+        if (!draftCleared) throw new Error('暂时没有收到提交确认');
       } catch (e) {
         streamError = e;
+        var rejected = e && [400, 401, 403, 404, 409, 410, 413, 422, 429].indexOf(Number(e.httpStatus || e.status)) >= 0;
+        if (!draftCleared && rejected) {
+          // A definite rejection cannot acknowledge this draft, even if another tab advanced the session.
+          if (target.mode === 'answer') agentTurnRef.current.waitingTurnId = target.waitingTurnId;
+        } else if (!draftCleared) {
+          agentTurnRef.current.uncertainSubmission = submission;
+          try {
+            var confirmed = await reconcileAgentSubmission({
+              turnRef: agentTurnRef.current,
+              fetchSession: function (id, seq) {
+                return window.API.getAgent3Session(id, seq);
+              },
+              onEvent: function (ev) {
+                if (applyAgentEvent(ev)) ended = true;
+              },
+              onAccepted: clearDraftOnce
+            });
+            if (confirmed) streamError = null;
+          } catch (lookupError) {
+            // Keep the uncertainty marker: the next explicit send must reconcile first.
+            streamError = lookupError;
+          }
+        }
       }
       if (!ended && sessionId && agentTurnRef.current.turnId) {
         // 连接中断但这一轮已在服务端运行：改为按 seq 续接，不当作失败
@@ -13712,11 +14095,13 @@ const Chat = ({
       } : m));
     }
     setIsLoading(false);
-  }, [agentEnabled, agentSessionId, applyAgentEvent, followAgentTurn, resetAgentCursor, currentAiChatId, ensureAgentSession, pushAgentImagesToCanvas, getLastAiImageOptions, hasDoneAiImageInCurrentThread, isLikelyAiImageFollowup, isLoading, loadAiChatHistory, materializeReferenceImages, normalizeAiImageModel, onComposeComplete, runAiImageGeneration, template]);
+  }, [agentEnabled, agentV3Active, agentSessionId, applyAgentEvent, followAgentTurn, resetAgentCursor, currentAiChatId, ensureAgentSession, pushAgentImagesToCanvas, getLastAiImageOptions, hasDoneAiImageInCurrentThread, isLikelyAiImageFollowup, isLoading, loadAiChatHistory, materializeReferenceImages, normalizeAiImageModel, onComposeComplete, runAiImageGeneration, template]);
 
   // ── 快捷回复：点击选项按钮触发 ──────────────────────────────────────────────
-  const handleQuickReply = React.useCallback(function (value) {
-    handleSend(value, [], {});
+  const handleQuickReply = React.useCallback(function (value, choicePayload) {
+    handleSend(value, [], choicePayload ? {
+      choicePayload: choicePayload
+    } : {});
   }, [handleSend]);
 
   // ── 生图失败：重试 / 编辑后重发 ──────────────────────────────────────────
@@ -14165,7 +14550,7 @@ const Chat = ({
       }
     }, /*#__PURE__*/React.createElement("button", {
       onClick: () => {
-        if (agentEnabled) restoreAgentSession(session.id);else restoreAiChatSession(session.id);
+        if (agentEnabled) restoreAgentSession(session.id, !!session.legacy);else restoreAiChatSession(session.id);
       },
       style: {
         flex: 1,
@@ -14182,11 +14567,31 @@ const Chat = ({
       title: title
     }, /*#__PURE__*/React.createElement("div", {
       style: {
+        display: 'flex',
+        alignItems: 'center',
+        gap: 6,
+        minWidth: 0
+      }
+    }, /*#__PURE__*/React.createElement("span", {
+      style: {
         overflow: 'hidden',
         textOverflow: 'ellipsis',
-        whiteSpace: 'nowrap'
+        whiteSpace: 'nowrap',
+        flex: 1,
+        minWidth: 0
       }
-    }, title), metaLine && /*#__PURE__*/React.createElement("div", {
+    }, title), session.legacy && /*#__PURE__*/React.createElement("span", {
+      style: {
+        flexShrink: 0,
+        fontSize: 10,
+        lineHeight: '16px',
+        padding: '0 5px',
+        borderRadius: 999,
+        border: '1px solid var(--line-2)',
+        color: 'var(--ink-3)',
+        background: 'var(--panel-2)'
+      }
+    }, "\u65E7\u7248")), metaLine && /*#__PURE__*/React.createElement("div", {
       className: "mono",
       style: {
         fontSize: 11,
@@ -14202,7 +14607,7 @@ const Chat = ({
           return;
         }
         setConfirmDeleteId('');
-        if (agentEnabled) deleteAgentSession(session.id);else deleteAiChatHistory(session.id);
+        if (agentEnabled) deleteAgentSession(session.id, !!session.legacy);else deleteAiChatHistory(session.id);
       },
       title: confirmDeleteId === session.id ? '再点一次删除' : '删除',
       "aria-label": confirmDeleteId === session.id ? '确认删除' : '删除',
@@ -14366,7 +14771,22 @@ const Chat = ({
     }), opt.label), opt.on && /*#__PURE__*/React.createElement(I.check, {
       size: 12
     }));
-  }))), /*#__PURE__*/React.createElement("div", {
+  }))), agentEnabled && agentV3Active && !agentLegacyReadonly && agentV3IsAdmin && agentSessionId && /*#__PURE__*/React.createElement("button", {
+    type: "button",
+    onClick: openAgent3Traces,
+    title: "\u67E5\u770B\u672C\u4F1A\u8BDD Agent \u6267\u884C\u8F68\u8FF9\u4E0E\u53C2\u8003\u56FE\u7F16\u8BD1\u8BE6\u60C5",
+    style: {
+      height: 20,
+      padding: '0 6px',
+      marginLeft: 4,
+      borderRadius: 6,
+      border: '1px solid var(--line-2)',
+      background: 'transparent',
+      color: 'var(--ink-3)',
+      fontSize: 10,
+      cursor: 'pointer'
+    }
+  }, "\u8F68\u8FF9"), /*#__PURE__*/React.createElement("div", {
     style: {
       flex: 1
     }
@@ -14564,7 +14984,65 @@ const Chat = ({
       cursor: publishDialog.submitting ? 'default' : 'pointer',
       opacity: publishDialog.submitting ? 0.7 : 1
     }
-  }, publishDialog.submitting ? '发布中…' : '确认发布')))), /*#__PURE__*/React.createElement(ChatReturned, {
+  }, publishDialog.submitting ? '发布中…' : '确认发布')))), traceModal && /*#__PURE__*/React.createElement("div", {
+    onClick: () => setTraceModal(null),
+    style: {
+      position: 'fixed',
+      inset: 0,
+      zIndex: 1200,
+      background: 'rgba(15, 23, 42, 0.45)',
+      display: 'flex',
+      alignItems: 'center',
+      justifyContent: 'center',
+      padding: 20
+    }
+  }, /*#__PURE__*/React.createElement("div", {
+    onClick: e => e.stopPropagation(),
+    style: {
+      width: 'min(820px, 92vw)',
+      maxHeight: '82vh',
+      background: 'var(--panel)',
+      border: '1px solid var(--line)',
+      borderRadius: 14,
+      boxShadow: 'var(--shadow-pop)',
+      display: 'flex',
+      flexDirection: 'column',
+      overflow: 'hidden'
+    }
+  }, /*#__PURE__*/React.createElement("div", {
+    style: {
+      display: 'flex',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      padding: '12px 16px',
+      borderBottom: '1px solid var(--line)'
+    }
+  }, /*#__PURE__*/React.createElement("span", {
+    style: {
+      fontSize: 13,
+      fontWeight: 600,
+      color: 'var(--ink)'
+    }
+  }, "Agent v3 \u6267\u884C\u8F68\u8FF9\uFF08\u7BA1\u7406\u5458\u89C6\u56FE\uFF09"), /*#__PURE__*/React.createElement("button", {
+    type: "button",
+    onClick: () => setTraceModal(null),
+    style: {
+      border: 'none',
+      background: 'transparent',
+      color: 'var(--ink-3)',
+      cursor: 'pointer',
+      fontSize: 12
+    }
+  }, "\u5173\u95ED")), /*#__PURE__*/React.createElement("div", {
+    style: {
+      padding: 14,
+      overflow: 'auto',
+      fontSize: 11,
+      fontFamily: 'monospace',
+      whiteSpace: 'pre-wrap',
+      color: 'var(--ink-2)'
+    }
+  }, traceModal.loading ? '正在加载轨迹…' : traceModal.error ? traceModal.error : JSON.stringify(traceModal.data, null, 2)))), /*#__PURE__*/React.createElement(ChatReturned, {
     messages: messages,
     template: template,
     onCompose: handleCompose,
@@ -14582,7 +15060,35 @@ const Chat = ({
     onUploadSkill: handleUploadSkill,
     onDeleteSkill: handleDeleteSkill,
     skillUploading: skillUploading
-  }), /*#__PURE__*/React.createElement(Composer, {
+  }), agentEnabled && agentLegacyReadonly && /*#__PURE__*/React.createElement("div", {
+    style: {
+      margin: '0 12px 6px',
+      padding: '7px 10px',
+      borderRadius: 9,
+      border: '1px solid var(--line-2)',
+      background: 'var(--panel-2)',
+      display: 'flex',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      gap: 8,
+      fontSize: 11,
+      color: 'var(--ink-3)'
+    }
+  }, /*#__PURE__*/React.createElement("span", null, "\u5386\u53F2\u65E7\u7248\u5BF9\u8BDD\uFF08\u53EA\u8BFB\uFF09\uFF0C\u76F4\u63A5\u53D1\u6D88\u606F\u5C06\u81EA\u52A8\u5F00\u542F\u65B0\u5BF9\u8BDD"), /*#__PURE__*/React.createElement("button", {
+    type: "button",
+    onClick: startNewAiChat,
+    style: {
+      flexShrink: 0,
+      height: 22,
+      padding: '0 8px',
+      borderRadius: 6,
+      border: '1px solid var(--line-2)',
+      background: 'var(--panel)',
+      color: 'var(--ink-2)',
+      fontSize: 11,
+      cursor: 'pointer'
+    }
+  }, "\u5F00\u542F\u65B0\u5BF9\u8BDD")), /*#__PURE__*/React.createElement(Composer, {
     onSend: handleSend,
     onStop: agentEnabled ? stopAgentTurn : undefined,
     onParseTable: handleParseTable,

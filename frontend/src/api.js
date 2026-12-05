@@ -393,6 +393,47 @@
       (tables || []).forEach(function(file) { if (file) form.append('files', file); });
       return this.streamAgent2('/agent2/turns/' + encodeURIComponent(turnId) + '/answer', form, onEvent);
     },
+    // Agent v3（全量使用；v2 仅兼容历史）
+    getAgent3Config: function() {
+      return request('/agent3/config');
+    },
+    listAgent3Sessions: function() {
+      return request('/agent3/sessions').then(function(res) { return res.sessions || []; });
+    },
+    createAgent3Session: function() {
+      return request('/agent3/sessions', { method: 'POST' });
+    },
+    getAgent3Session: function(sessionId, afterSeq) {
+      return request('/agent3/sessions/' + encodeURIComponent(sessionId) + (afterSeq ? '?after_seq=' + afterSeq : ''));
+    },
+    deleteAgent3Session: function(sessionId) {
+      return request('/agent3/sessions/' + encodeURIComponent(sessionId), { method: 'DELETE' });
+    },
+    cancelAgent3Turn: function(turnId) {
+      return request('/agent3/turns/' + encodeURIComponent(turnId) + '/cancel', { method: 'POST' });
+    },
+    getAgent3Traces: function(sessionId) {
+      return request('/agent3/sessions/' + encodeURIComponent(sessionId) + '/traces');
+    },
+    sendAgent3Message: function(sessionId, message, refImages, onEvent, skill, characterIds, tables, requestId) {
+      var form = new FormData();
+      form.append('message', message || '');
+      if (requestId) form.append('request_id', requestId);
+      if (skill) form.append('skill', skill);
+      if (characterIds && characterIds.length) form.append('character_ids', JSON.stringify(characterIds));
+      (refImages || []).forEach(function(item) { if (item && item.file) form.append('images', item.file); });
+      (tables || []).forEach(function(file) { if (file) form.append('files', file); });
+      return this.streamAgent2('/agent3/sessions/' + encodeURIComponent(sessionId) + '/messages', form, onEvent);
+    },
+    answerAgent3: function(turnId, answer, onEvent, refImages, tables, choicePayload, requestId) {
+      var form = new FormData();
+      form.append('answer', answer || '');
+      if (requestId) form.append('request_id', requestId);
+      if (choicePayload) form.append('choice_payload', JSON.stringify(choicePayload));
+      (refImages || []).forEach(function(item) { if (item && item.file) form.append('images', item.file); });
+      (tables || []).forEach(function(file) { if (file) form.append('files', file); });
+      return this.streamAgent2('/agent3/turns/' + encodeURIComponent(turnId) + '/answer', form, onEvent);
+    },
     fetchImageTypes: function() {
       return request('/image-types').then(function(res) { return res.types; });
     },

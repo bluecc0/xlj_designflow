@@ -11,6 +11,9 @@ from ..job_store import _connect
 
 def init_tables() -> None:
     with _connect() as conn:
+        # Persist the rollout boundary once: reloads must not extend the grace period.
+        conn.execute("CREATE TABLE IF NOT EXISTS agent2_retirement (id INTEGER PRIMARY KEY CHECK (id = 1), retired_at REAL NOT NULL)")
+        conn.execute("INSERT OR IGNORE INTO agent2_retirement (id, retired_at) VALUES (1, ?)", (time.time(),))
         conn.execute("""
             CREATE TABLE IF NOT EXISTS agent2_sessions (
                 id          TEXT PRIMARY KEY,
@@ -88,6 +91,11 @@ def init_tables() -> None:
 
 def _row(row) -> dict[str, Any] | None:
     return dict(row) if row else None
+
+
+def retirement_time() -> float:
+    with _connect() as conn:
+        return float(conn.execute("SELECT retired_at FROM agent2_retirement WHERE id = 1").fetchone()[0])
 
 
 # ── 会话 ──────────────────────────────────────────────────────────────────────

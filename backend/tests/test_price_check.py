@@ -1113,7 +1113,8 @@ class TableUploadRouteTest(unittest.TestCase):
                     pass
                 return ticks
 
-            with patch.object(service, "slim_table", slow_slim), patch.object(service, "start_turn", fake_start_turn):
+            with patch.dict(os.environ, {"AGENT2_ALLOW_NEW_WORK": "1"}, clear=False), \
+                    patch.object(service, "slim_table", slow_slim), patch.object(service, "start_turn", fake_start_turn):
                 ticks = asyncio.run(scenario())
             self.assertEqual(threads, [False])           # 表格处理不在主线程（事件循环）里
             self.assertEqual(ticks, 5)                   # 处理期间其他协程照常运行
@@ -1129,7 +1130,8 @@ class AnswerWithAttachmentsTest(unittest.TestCase):
         from backend.agent2 import service, store
         self.tmp = tempfile.TemporaryDirectory()
         self.patches = [patch.object(job_store, "_DB_PATH", Path(self.tmp.name) / "a2.db"),
-                        patch.object(service.settings, "output_path", Path(self.tmp.name) / "out")]
+                        patch.object(service.settings, "output_path", Path(self.tmp.name) / "out"),
+                        patch.dict(os.environ, {"AGENT2_ALLOW_NEW_WORK": "1"}, clear=False)]
         for p in self.patches:
             p.start()
         job_store.init_db()
@@ -1503,4 +1505,205 @@ class ColorMarkFilterTest(unittest.TestCase):
         self.assertEqual(price_check.normalize_colors(["标黄标红"]), {"yellow", "red"})
         self.assertEqual(price_check.normalize_colors(["all"]), set())
         self.assertEqual(price_check.normalize_colors(["全部标记"]), {"any"})
+
+    def test_prune_image_paths_filters_unrelated_and_guards_safety(self):
+        paths = [
+            "7-热销TOP榜/男/跑鞋TOP榜.png",
+            "7-热销TOP榜/童/羽绒服TOP榜.png",
+            "0-导航/nav.png",
+            "散图/1.png",
+        ]
+        targets = ["热销TOP榜 / 男子 / 跑鞋TOP榜"]
+        skipped = ["热销TOP榜 / 儿童 / 羽绒服TOP榜", "越冬羽绒 / 男子 / 羽绒服"]
+
+        class Resp:
+            def __init__(self, text):
+                self._text = text
+
+            def json(self):
+                return {"choices": [{"message": {"content": self._text}}]}
+
+        seen_prompts = []
+
+        async def fake_llm(purpose, payload, **kwargs):
+            seen_prompts.append((purpose, payload["messages"][0]["content"]))
+            return Resp('{"skip": [2, 3, 99, "bad"]}')
+
+        with patch.object(price_check, "routed_chat_completion", fake_llm):
+            out = asyncio.run(price_check.prune_image_paths("双12/wap", paths, targets, skipped))
+        self.assertEqual(out, {"7-热销TOP榜/童/羽绒服TOP榜.png", "0-导航/nav.png"})
+        self.assertEqual(seen_prompts[0][0], "check_llm")
+        self.assertIn("[1] 7-热销TOP榜/男/跑鞋TOP榜.png", seen_prompts[0][1])
+
+        # 安全护栏：所有输入都可剪枝且模型试图全部排空时，必须拒绝并返回空集
+        async def skip_all(*args, **kwargs):
+            return Resp('{"skip": [1, 2, 3, 4]}')
+
+        with patch.object(price_check, "routed_chat_completion", skip_all):
+            self.assertEqual(
+                asyncio.run(price_check.prune_image_paths(
+                    "双12/wap", ["7-热销TOP榜/童/羽绒服TOP榜.png", "0-导航/nav.png"], targets, skipped
+                )),
+                set(),
+            )
+
+        # 模型异常或非 JSON 回答：静默降级为空集，不中断核对
+        async def broken(*args, **kwargs):
+            raise RuntimeError("timeout")
+
+        with patch.object(price_check, "routed_chat_completion", broken):
+            self.assertEqual(asyncio.run(price_check.prune_image_paths("双12/wap", paths, targets, skipped)), set())
+
+        # 分批：超过 PRUNE_PATHS_BATCH 时拆批执行并合并结果；
+        # 且即使模型把含糊路径「散图/1.png」放进 skip，代码层硬守卫也必须强制保留它
+        batch_calls = []
+
+        async def fake_batch(purpose, payload, **kwargs):
+            batch_calls.append(payload["messages"][0]["content"])
+            return Resp('{"skip": [2]}')
+
+        with patch.object(price_check, "PRUNE_PATHS_BATCH", 2), \
+                patch.object(price_check, "routed_chat_completion", fake_batch):
+            chunked = asyncio.run(price_check.prune_image_paths("双12/wap", paths, targets, skipped))
+        self.assertEqual(len(batch_calls), 2)
+        self.assertEqual(chunked, {"7-热销TOP榜/童/羽绒服TOP榜.png"})
+        self.assertNotIn("散图/1.png", chunked)
+
+        # 代码层强保留：目标路径 + 装饰词（banner/bg/规则/背景）、含糊/通用路径、未知目录、含目标独占词合图，
+        # 即使模型全标 skip 且另有保留图，也绝不能被剪掉
+        mixed_paths = [
+            "1.png",
+            "散图/02.jpg",
+            "修改版/a.png",
+            "首页/KV.png",
+            "7-热销TOP榜/1.png",
+            "4-未知目录/图.png",
+            "7-热销TOP榜/跑鞋_羽绒服合图.png",
+            "7-热销TOP榜/男/跑鞋TOP榜.png",
+            "7-热销TOP榜/男/跑鞋TOP榜-banner.png",
+            "7-热销TOP榜/男/跑鞋TOP榜-bg.png",
+            "7-热销TOP榜/男/跑鞋TOP榜-规则.png",
+            "8-新品上市/男-鞋履-背景.png",
+            "7-热销TOP榜/童/羽绒服TOP榜.png",
+            "8-新品上市/男-鞋履.png",
+            "8-新品上市/女-鞋履.png",
+            "0-导航/nav.png",
+            "色卡/01.png",
+            "散图/领券后价.png",
+        ]
+        targets2 = ["热销TOP榜 / 男子 / 跑鞋TOP榜", "12.2新品上市 / 男子 / 鞋履"]
+        skipped2 = [
+            "热销TOP榜 / 儿童 / 羽绒服TOP榜",
+            "12.2新品上市 / 女子 / 鞋履",
+            "越冬羽绒 / 男子 / 羽绒服",
+        ]
+
+        async def skip_most(*args, **kwargs):
+            return Resp(json.dumps({"skip": list(range(1, len(mixed_paths) + 1))}))
+
+        with patch.object(price_check, "routed_chat_completion", skip_most):
+            guarded = asyncio.run(price_check.prune_image_paths("双12/wap", mixed_paths, targets2, skipped2))
+        self.assertEqual(
+            guarded,
+            {"7-热销TOP榜/童/羽绒服TOP榜.png", "8-新品上市/女-鞋履.png", "0-导航/nav.png", "色卡/01.png"},
+        )
+        for must_keep in (
+            "1.png", "散图/02.jpg", "修改版/a.png", "首页/KV.png",
+            "7-热销TOP榜/1.png", "4-未知目录/图.png", "7-热销TOP榜/跑鞋_羽绒服合图.png",
+            "7-热销TOP榜/男/跑鞋TOP榜.png",
+            "7-热销TOP榜/男/跑鞋TOP榜-banner.png",
+            "7-热销TOP榜/男/跑鞋TOP榜-bg.png",
+            "7-热销TOP榜/男/跑鞋TOP榜-规则.png",
+            "8-新品上市/男-鞋履-背景.png",
+            "8-新品上市/男-鞋履.png",
+            "散图/领券后价.png",
+        ):
+            self.assertNotIn(must_keep, guarded)
+
+        # 复审反例回归：
+        # 1) 散图/领券后价.png（促销价格图含“领券”子串）绝不能按纯装饰剪掉；
+        # 2) 核对「首页 / 男子 / 跑鞋」、排除「首页 / 女子 / 跑鞋」与「热销榜 / 男子 / 跑鞋」时，
+        #    首页/男/跑鞋-热销榜.png 命中目标分组，绝不能凭跨工作表词「热销榜」被跳过！
+        cross_paths = [
+            "散图/1.png",
+            "散图/领券后价.png",
+            "首页/男/跑鞋-热销榜.png",
+            "首页/女/跑鞋.png",
+        ]
+        cross_targets = ["首页 / 男子 / 跑鞋"]
+        cross_skipped = ["首页 / 女子 / 跑鞋", "热销榜 / 男子 / 跑鞋"]
+
+        async def skip_cross(*args, **kwargs):
+            return Resp('{"skip": [2, 3, 4]}')
+
+        with patch.object(price_check, "routed_chat_completion", skip_cross):
+            cross_out = asyncio.run(price_check.prune_image_paths("活动", cross_paths, cross_targets, cross_skipped))
+        self.assertNotIn("散图/领券后价.png", cross_out)
+        self.assertNotIn("首页/男/跑鞋-热销榜.png", cross_out)
+        self.assertEqual(cross_out, {"首页/女/跑鞋.png"})
+
+    def test_check_prices_runs_path_level_pruning_in_agent2_and_agent3(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "share"
+            (root / "模块A").mkdir(parents=True)
+            (root / "模块B").mkdir(parents=True)
+            (root / "0-导航").mkdir(parents=True)
+            Image.new("RGB", (300, 300), "white").save(root / "模块A" / "羽绒服.jpg")
+            Image.new("RGB", (300, 300), "gray").save(root / "模块A" / "卫衣.jpg")
+            Image.new("RGB", (300, 300), "blue").save(root / "0-导航" / "nav.jpg")
+            Image.new("RGB", (300, 300), "red").save(root / "模块B" / "跑鞋.jpg")
+            (root / "活动表.xlsx").write_bytes(self._marked_xlsx())
+
+            config = Path(tmp) / "shared_folders.json"
+            config.write_text(json.dumps(
+                [{"name": "共享盘", "path": str(root), "aliases": ["Z:\\"]}]), encoding="utf-8")
+
+            from backend import job_store
+            from backend.agent2 import service as a2_service, shared_tools as a2_shared, store as a2_store
+            from backend.agent2.engine import ToolContext
+
+            async def fake_prune_folders(_base, folders, _targets, _skipped):
+                return {"模块B"}
+
+            async def fake_prune_paths(_base, rel_paths, _targets, _skipped):
+                self.assertNotIn("模块B/跑鞋.jpg", rel_paths)
+                return {"模块A/卫衣.jpg", "0-导航/nav.jpg"}
+
+            ocr_seen = []
+
+            async def spy_ocr(data):
+                ocr_seen.append(len(data))
+                return [
+                    {"name": "轻薄羽绒服", "texts": ["防风保暖"], "tag_price": "999", "price": "599"},
+                    {"name": "长款羽绒服", "texts": ["极寒锁温"], "tag_price": "1299", "price": "799"},
+                    {"name": "三合一冲锋衣", "texts": ["暴雨级防水"], "tag_price": "1099", "price": "699"},
+                ]
+
+            with patch.object(job_store, "_DB_PATH", Path(tmp) / "jobs.db"), \
+                    patch.object(a2_service.settings, "output_path", Path(tmp) / "out"), \
+                    patch.object(shared_folders.settings, "shared_folders_path", config), \
+                    patch.object(price_check, "ocr_image", spy_ocr), \
+                    patch.object(price_check, "prune_folders", fake_prune_folders), \
+                    patch.object(price_check, "prune_image_paths", fake_prune_paths), \
+                    _assign(default="模块A / 羽绒服"):
+                job_store.init_db()
+                a2_store.init_tables()
+                user = {"id": "u1", "username": "u1", "role": "user"}
+                session = a2_store.create_session("u1")
+                events = []
+
+                async def emit(kind, data):
+                    events.append((kind, data))
+
+                ctx = ToolContext(user=user, session_id=session["id"], turn_id="t1", call_id="c1", emit=emit, state={})
+                res = asyncio.run(a2_shared.check_prices(
+                    ctx, {"folder": "Z:\\", "request": "只看标黄区域", "colors": ["黄色"]}))
+                self.assertEqual(len(ocr_seen), 1)  # 4 张图剪枝后只识别 1 张
+                self.assertEqual(res["概况"]["文件夹总图片数"], 4)
+                self.assertEqual(res["概况"]["剪枝跳过图片数"], 3)
+                self.assertEqual(res["概况"]["文件夹里的图片数"], 1)
+                self.assertTrue(any("按相对路径进一步排除了 2 张无关分组/辅助图" in n for n in res["说明"]))
+                progress_msgs = [d.get("message", "") for k, d in events if k == "tool.progress"]
+                self.assertTrue(any("共 4 张图，已排除无关目录/文件 3 张，准备识别 1 张" in m for m in progress_msgs))
+
 

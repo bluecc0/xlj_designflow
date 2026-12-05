@@ -207,7 +207,8 @@ class UsageQuotaTest(unittest.TestCase):
                 asyncio.run(main.chat_endpoint(chat_req, paused_req))
             self.assertEqual(chat_exc.exception.status_code, 429)
 
-            with patch.object(agent2_routes.store, "get_session", return_value={"id": "s1", "user_id": "paused"}):
+            with patch.dict(os.environ, {"AGENT2_ALLOW_NEW_WORK": "1"}, clear=False), \
+                 patch.object(agent2_routes.store, "get_session", return_value={"id": "s1", "user_id": "paused"}):
                 with self.assertRaises(HTTPException) as agent_exc:
                     asyncio.run(agent2_routes.send_message(paused_req, "s1", message="画张图"))
                 self.assertEqual(agent_exc.exception.status_code, 429)
@@ -386,7 +387,8 @@ class UsageQuotaTest(unittest.TestCase):
             self.assertEqual(plan_exc.exception.status_code, 429)
 
         # /agent2/turns/{id}/answer blocked with 429 when no Sub2API
-        with patch.object(agent2_routes, "has_free_model_route", return_value=False), \
+        with patch.dict(os.environ, {"AGENT2_ALLOW_NEW_WORK": "1"}, clear=False), \
+             patch.object(agent2_routes, "has_free_model_route", return_value=False), \
              patch.object(agent2_routes.store, "get_turn", return_value={"id": "t1", "session_id": "s1"}), \
              patch.object(agent2_routes.store, "get_session", return_value={"id": "s1", "user_id": "paused"}):
             with self.assertRaises(HTTPException) as ans_exc:
