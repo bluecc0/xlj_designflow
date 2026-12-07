@@ -1,6 +1,6 @@
 ﻿// Main canvas — hosts the editor-canvas iframe and relays commands to it.
 
-const Canvas = ({ template, resultTemplate, editorCommands, pendingImages, onUseReferenceImages, onQuickEditGenerate, userId }) => {
+const Canvas = ({ template, resultTemplate, editorCommands, pendingImages, onUseReferenceImages, onQuickEditGenerate, userId, preferences }) => {
   const t = template;
   const hasResult = resultTemplate != null;
   const iframeRef = React.useRef(null);
@@ -8,6 +8,8 @@ const Canvas = ({ template, resultTemplate, editorCommands, pendingImages, onUse
   const pendingMessagesRef = React.useRef([]);
   const latestPendingImagesRef = React.useRef([]);
   latestPendingImagesRef.current = Array.isArray(pendingImages) ? pendingImages : [];
+  const latestPreferencesRef = React.useRef(preferences || {});
+  latestPreferencesRef.current = preferences || {};
   const [iframeNonce, setIframeNonce] = React.useState(0);
   const [editorInsertState, setEditorInsertState] = React.useState(null);
 
@@ -52,7 +54,21 @@ const Canvas = ({ template, resultTemplate, editorCommands, pendingImages, onUse
     if (latestPendingImagesRef.current.length > 0) {
       postToEditor({ type: 'designflow:pending-images', items: latestPendingImagesRef.current });
     }
+    const prefs = latestPreferencesRef.current || {};
+    postToEditor({
+      type: 'designflow:canvas-preferences',
+      canvas_zoom_speed: prefs.canvas_zoom_speed,
+      canvas_pan_speed: prefs.canvas_pan_speed,
+    });
   }, [postToEditor]);
+
+  React.useEffect(() => {
+    postToEditor({
+      type: 'designflow:canvas-preferences',
+      canvas_zoom_speed: preferences && preferences.canvas_zoom_speed,
+      canvas_pan_speed: preferences && preferences.canvas_pan_speed,
+    });
+  }, [preferences && preferences.canvas_zoom_speed, preferences && preferences.canvas_pan_speed, postToEditor]);
 
   React.useEffect(() => {
     if (!editorReadyRef.current) return;

@@ -690,6 +690,7 @@ const App = () => {
                     onUseReferenceImages={handleUseCanvasReferences}
                     onQuickEditGenerate={handleQuickEditGenerate}
                     userId={currentUser.id}
+                    preferences={currentUser.preferences}
                   />
               }
               childrenB={

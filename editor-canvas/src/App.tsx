@@ -71,7 +71,7 @@ import {
 import { convertLegacyTldrawSnapshot } from './compat/legacyTldraw'
 import { loadImagesFromFiles } from './utils/imageLoader'
 import { DEFAULT_OUTPAINTING_LIMITS, getOutpaintingPlan } from './utils/outpainting'
-import { getWheelZoomFactor } from './utils/wheelZoom'
+import { clampCanvasSpeed, getWheelZoomFactor } from './utils/wheelZoom'
 import { buildSnapshotSavePayload, isStaleSnapshotConflict, requestSnapshot } from './utils/snapshotSave'
 import { useTeamStore, type CanvasSource } from './store/teamStore'
 import { NOT_PLACED_MESSAGE, sameCanvasSource, submitWithPlaceholder } from './utils/canvasTask'
@@ -162,6 +162,8 @@ export function App() {
   const dirtySinceRef = useRef<number | null>(null)
   const autoSaveRetryTimerRef = useRef<any>(null)
   const wheelTimerRef = useRef<any>(null)
+  const canvasZoomSpeedRef = useRef<number>(1)
+  const canvasPanSpeedRef = useRef<number>(1)
   const [saveStatus, setSaveStatus] = useState<'saved' | 'saving' | 'error'>('saved')
   const [saveError, setSaveError] = useState('')
   const [snapshotStatus, setSnapshotStatus] = useState<'loading' | 'ready' | 'error'>('loading')
@@ -1036,7 +1038,8 @@ export function App() {
         const dy = e.clientY - lastMousePosRef.current.y
         lastMousePosRef.current = { x: e.clientX, y: e.clientY }
         if (dx !== 0 || dy !== 0) {
-          panBy(dx, dy)
+          const panSpeed = canvasPanSpeedRef.current
+          panBy(dx * panSpeed, dy * panSpeed)
         }
         return
       }
@@ -1412,17 +1415,22 @@ export function App() {
 
       const isCtrlOrMeta = e.ctrlKey || e.metaKey
       if (isCtrlOrMeta) {
-        // 触控板捏合或 Ctrl/Cmd+滚轮：区分设备灵敏度做平滑指数缩放
-        const factor = getWheelZoomFactor(e as WheelEvent & { wheelDeltaY?: number })
+        // 触控板捏合或 Ctrl/Cmd+滚轮：区分设备灵敏度并叠加用户自定义缩放速度倍率
+        const factor = getWheelZoomFactor(
+          e as WheelEvent & { wheelDeltaY?: number },
+          canvasZoomSpeedRef.current
+        )
         if (factor !== 1) {
           zoomAt({ x: e.clientX, y: e.clientY }, factor)
         }
       } else if (e.shiftKey) {
         // 兼容浏览器已将 Shift+滚轮转换成 deltaX 的情况。
-        panBy(-(e.deltaX || e.deltaY), 0)
+        const panSpeed = canvasPanSpeedRef.current
+        panBy(-(e.deltaX || e.deltaY) * panSpeed, 0)
       } else {
         // 双指滑动平移或鼠标常规滚轮
-        panBy(-e.deltaX, -e.deltaY)
+        const panSpeed = canvasPanSpeedRef.current
+        panBy(-e.deltaX * panSpeed, -e.deltaY * panSpeed)
       }
 
       // 视角变动后防抖触发存盘
@@ -1883,6 +1891,16 @@ export function App() {
       if (data.type === 'designflow:ping') {
         if (snapshotHydratedRef.current) {
           notifyReady()
+        }
+        return
+      }
+
+      if (data.type === 'designflow:canvas-preferences') {
+        if (data.canvas_zoom_speed !== undefined) {
+          canvasZoomSpeedRef.current = clampCanvasSpeed(data.canvas_zoom_speed)
+        }
+        if (data.canvas_pan_speed !== undefined) {
+          canvasPanSpeedRef.current = clampCanvasSpeed(data.canvas_pan_speed)
         }
         return
       }

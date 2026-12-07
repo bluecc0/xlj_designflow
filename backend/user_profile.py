@@ -25,11 +25,13 @@ AVATAR_MAX_BYTES = 5 * 1024 * 1024
 NICKNAME_MAX = 40
 PASSWORD_MIN = 6
 
-PREFERENCE_DEFAULTS: dict[str, str] = {
+PREFERENCE_DEFAULTS: dict[str, str | float] = {
     "send_shortcut": "enter",
     "default_model": "gpt-image-2.6",
     "default_ratio": "auto",
     "default_resolution": "1K",
+    "canvas_zoom_speed": 1.0,
+    "canvas_pan_speed": 1.0,
 }
 PREFERENCE_CHOICES: dict[str, set[str]] = {
     # enter：Enter 发送、Shift+Enter 换行；mod_enter：Ctrl/⌘+Enter 发送、Enter 换行
@@ -37,6 +39,10 @@ PREFERENCE_CHOICES: dict[str, set[str]] = {
     "default_model": {"gpt-image-2.6", "gpt-image-2", "nano-banana-pro", "nano-banana-2.1", "seedream-5-5"},
     "default_ratio": {"auto", "1:1", "3:2", "2:3", "4:3", "3:4", "5:4", "16:9", "9:16"},
     "default_resolution": {"1K", "2K", "4K"},
+}
+PREFERENCE_FLOAT_RANGES: dict[str, tuple[float, float]] = {
+    "canvas_zoom_speed": (0.5, 10.0),
+    "canvas_pan_speed": (0.5, 10.0),
 }
 
 
@@ -123,7 +129,23 @@ def save_avatar(username: str, content: bytes) -> str:
 
 # ─── 偏好 ─────────────────────────────────────────────────────────────────────
 
-def load_preferences(user_id: str) -> dict[str, str]:
+def _parse_float_preference(key: str, value: object) -> float | None:
+    bounds = PREFERENCE_FLOAT_RANGES.get(key)
+    if not bounds or isinstance(value, bool):
+        return None
+    try:
+        num = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    if num != num or num in (float("inf"), float("-inf")):
+        return None
+    lo, hi = bounds
+    if num < lo or num > hi:
+        return None
+    return round(num, 1)
+
+
+def load_preferences(user_id: str) -> dict[str, str | float]:
     with _connect() as conn:
         try:
             row = conn.execute("SELECT prefs_json FROM user_preferences WHERE user_id = ?", (user_id,)).fetchone()
@@ -134,26 +156,36 @@ def load_preferences(user_id: str) -> dict[str, str]:
         stored = json.loads(row["prefs_json"]) if row else {}
     except Exception:
         stored = {}
-    prefs = dict(PREFERENCE_DEFAULTS)
+    prefs: dict[str, str | float] = dict(PREFERENCE_DEFAULTS)
     for key, value in (stored if isinstance(stored, dict) else {}).items():
         if key == "default_model":
             value = upgrade_seedream_model(value)
         if key in PREFERENCE_CHOICES and value in PREFERENCE_CHOICES[key]:
             prefs[key] = value
+        elif key in PREFERENCE_FLOAT_RANGES:
+            parsed = _parse_float_preference(key, value)
+            if parsed is not None:
+                prefs[key] = parsed
     return prefs
 
 
-def save_preferences(user_id: str, patch: dict) -> dict[str, str]:
+def save_preferences(user_id: str, patch: dict) -> dict[str, str | float]:
     if not isinstance(patch, dict) or not patch:
         raise HTTPException(400, "没有要保存的设置")
     patch = dict(patch)
     if "default_model" in patch:
         patch["default_model"] = upgrade_seedream_model(patch["default_model"])
-    for key, value in patch.items():
-        if key not in PREFERENCE_CHOICES:
+    for key, value in list(patch.items()):
+        if key in PREFERENCE_CHOICES:
+            if value not in PREFERENCE_CHOICES[key]:
+                raise HTTPException(400, f"设置项 {key} 的取值无效")
+        elif key in PREFERENCE_FLOAT_RANGES:
+            parsed = _parse_float_preference(key, value)
+            if parsed is None:
+                raise HTTPException(400, f"设置项 {key} 的取值无效")
+            patch[key] = parsed
+        else:
             raise HTTPException(400, f"不支持的设置项：{key}")
-        if value not in PREFERENCE_CHOICES[key]:
-            raise HTTPException(400, f"设置项 {key} 的取值无效")
     with _lock, _connect() as conn:
         conn.execute(_PREFERENCES_TABLE)
         row = conn.execute("SELECT prefs_json FROM user_preferences WHERE user_id = ?", (user_id,)).fetchone()

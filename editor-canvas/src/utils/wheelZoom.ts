@@ -39,10 +39,21 @@ export function isTrackpadPinchWheel(e: WheelZoomInput): boolean {
   return Math.abs(dy) < 40
 }
 
+export const CANVAS_SPEED_MIN = 0.5
+export const CANVAS_SPEED_MAX = 10.0
+export const MAX_SCALED_EXPONENT = 1.5 // 高倍率上限保护，单次最多约 4.48x / 0.22x
+
+export function clampCanvasSpeed(raw: unknown): number {
+  const num = Number(raw)
+  if (!Number.isFinite(num)) return 1
+  return Math.max(CANVAS_SPEED_MIN, Math.min(CANVAS_SPEED_MAX, num))
+}
+
 /**
  * 计算单次滚轮/捏合事件的指数缩放因子。
+ * @param speedMultiplier 用户自定义缩放速度倍率（0.5 ~ 3.0，默认 1.0）
  */
-export function getWheelZoomFactor(e: WheelZoomInput): number {
+export function getWheelZoomFactor(e: WheelZoomInput, speedMultiplier = 1): number {
   const rawDeltaY = e.deltaY
   if (!Number.isFinite(rawDeltaY) || rawDeltaY === 0) return 1
 
@@ -54,9 +65,11 @@ export function getWheelZoomFactor(e: WheelZoomInput): number {
         ? rawDeltaY * PAGE_DELTA_PX
         : rawDeltaY
 
+  const speed = clampCanvasSpeed(speedMultiplier)
   const isPinch = isTrackpadPinchWheel(e)
-  const sensitivity = isPinch ? PINCH_ZOOM_SENSITIVITY : MOUSE_WHEEL_ZOOM_SENSITIVITY
-  const maxExponent = isPinch ? PINCH_MAX_EXPONENT : MOUSE_WHEEL_MAX_EXPONENT
+  const sensitivity = (isPinch ? PINCH_ZOOM_SENSITIVITY : MOUSE_WHEEL_ZOOM_SENSITIVITY) * speed
+  const baseMaxExponent = isPinch ? PINCH_MAX_EXPONENT : MOUSE_WHEEL_MAX_EXPONENT
+  const maxExponent = Math.min(MAX_SCALED_EXPONENT, baseMaxExponent * Math.max(1, speed))
 
   const exponent = Math.max(-maxExponent, Math.min(maxExponent, -normalizedDelta * sensitivity))
   return Math.exp(exponent)

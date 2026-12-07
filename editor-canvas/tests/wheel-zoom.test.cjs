@@ -59,3 +59,18 @@ test('deltaY 为 0 或非有限数时返回 1', () => {
   assert.equal(getWheelZoomFactor({ ctrlKey: true, deltaY: 0 }), 1)
   assert.equal(getWheelZoomFactor({ ctrlKey: true, deltaY: Number.NaN }), 1)
 })
+
+test('自定义缩放速度倍率（0.5x ~ 10.0x）按比例调节灵敏度并放宽上限', () => {
+  const evt = { ctrlKey: true, deltaMode: 0, deltaY: -100, wheelDeltaY: 120 }
+  const slow = getWheelZoomFactor(evt, 0.5)
+  const normal = getWheelZoomFactor(evt, 1.0)
+  const fast = getWheelZoomFactor(evt, 2.0)
+  const fastest = getWheelZoomFactor(evt, 10.0)
+
+  assert.equal(normal, getWheelZoomFactor(evt), '1.0x should match default behavior exactly')
+  assert.ok(slow > 1.05 && slow < normal, `expected slow < normal, got slow=${slow}, normal=${normal}`)
+  assert.ok(fast > 1.25 && fast < 1.30, `expected ~1.27x at 2.0x speed, got ${fast}`)
+  assert.ok(fastest > 3.25 && fastest < 3.40, `expected ~3.32x at 10.0x speed, got ${fastest}`)
+  assert.equal(getWheelZoomFactor(evt, 99), fastest, 'speed above 10.0 should clamp to 10.0')
+  assert.equal(getWheelZoomFactor(evt, 0.01), slow, 'speed below 0.5 should clamp to 0.5')
+})
