@@ -3057,12 +3057,23 @@ def _agent_usage(since: float, test_uids: set, agent_tasks: list[dict]) -> dict:
         where += f" AND user_id NOT IN ({','.join('?' for _ in test_uids)})"
         params.extend(test_uids)
     with _connect() as conn:
-        if not conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'agent2_turns'").fetchone():
+        # Both versions represent one user request per turn. Namespace sessions
+        # by version, but count a user only once across v2 and v3.
+        turn_queries = [
+            f"SELECT '{version}' AS version, session_id, user_id, status, started_at FROM {version}_turns"
+            for version in ("agent2", "agent3")
+            if conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (f"{version}_turns",)
+            ).fetchone()
+        ]
+        if not turn_queries:
             return usage
+        turns_sql = " UNION ALL ".join(turn_queries)
         row = conn.execute(f"""
-            SELECT COUNT(*) AS turns, COUNT(DISTINCT session_id) AS sessions, COUNT(DISTINCT user_id) AS users,
+            SELECT COUNT(*) AS turns, COUNT(DISTINCT version || ':' || session_id) AS sessions,
+                   COUNT(DISTINCT user_id) AS users,
                    SUM(status = 'failed') AS failed, SUM(status = 'cancelled') AS cancelled
-            FROM agent2_turns WHERE {where}
+            FROM ({turns_sql}) WHERE {where}
         """, tuple(params)).fetchone()
     usage.update(sessions=row["sessions"], turns=row["turns"], users=row["users"],
                  failed_turns=row["failed"] or 0, cancelled_turns=row["cancelled"] or 0)
@@ -3382,12 +3393,16 @@ def load_admin_overview(hours: int = 24) -> dict:
     }
 
 
-# 任务来源：Agent 模式发起的生图 / 特殊品记为 agent，其余入口为空
-_AI_SOURCE_SQL = (
-    "CASE WHEN json_valid(request_meta_json) AND json_extract(request_meta_json, '$.source') = 'agent2' "
-    "THEN 'agent' ELSE '' END"
+def _admin_source_sql(source_expression: str) -> str:
+    """Read-time grouping only; keep the real version in persisted metadata."""
+    return f"CASE WHEN {source_expression} IN ('agent2', 'agent3') THEN 'agent' ELSE '' END"
+
+
+# Shared by the task list/filter and overview; invalid/missing provenance is normal.
+_AI_SOURCE_SQL = _admin_source_sql(
+    "(CASE WHEN json_valid(request_meta_json) THEN json_extract(request_meta_json, '$.source') END)"
 )
-_SPECIAL_SOURCE_SQL = "CASE WHEN source = 'agent2' THEN 'agent' ELSE '' END"
+_SPECIAL_SOURCE_SQL = _admin_source_sql("source")
 
 # 用户主动停止的生图任务落库为 failed + recovery.phase=cancelled（见 agent2/tools.py）；
 # 统计时归为 cancelled，既不算失败，也不进成功率分母

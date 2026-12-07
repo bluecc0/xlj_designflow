@@ -5846,6 +5846,13 @@ async def ai_image_retry(request: Request):
         raise HTTPException(404, "任务不存在")
 
     request_meta = old_job.get("request_meta") if isinstance(old_job.get("request_meta"), dict) else {}
+    # A retry is a new image task from the same entry point. Preserve explicit
+    # provenance for admin statistics and Agent result delivery after recovery.
+    retry_origin_meta = {
+        key: request_meta[key]
+        for key in ("source", "session_id", "turn_id", "tool_call_id")
+        if key in request_meta
+    }
     if not session_id:
         session_id = str(request_meta.get("chat_session_id") or "").strip()
 
@@ -5958,6 +5965,7 @@ async def ai_image_retry(request: Request):
         prompt_trace=prompt_trace,
         has_reference=has_reference, reference_count=len(all_refs),
         request_meta={
+            **retry_origin_meta,
             "chat_session_id": session_id,
             "retry_from": job_id,
             "recovery": {"version": 1, "phase": "queued"},
@@ -6002,6 +6010,7 @@ async def ai_image_retry(request: Request):
             ref_previews=[],
             prompt_trace=prompt_trace,
             request_meta={
+                **retry_origin_meta,
                 "chat_session_id": session_id,
                 "retry_from": job_id,
                 "recovery": {"version": 1, "phase": "queued"},

@@ -101,6 +101,100 @@ class RecoveryTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.job()["status"], "done")
         self.assertTrue(self.job()["provider_switched"])
 
+    async def test_agent_source_survives_provider_branches_and_accepted_recovery(self):
+        routes = [
+            ("auto", "smart_generate_image_async", "sub2api", "gpt-image-2.6"),
+            ("sub2api", "generate_sub2api_async", "sub2api", "gpt-image-2.6"),
+            ("apimart", "generate_image_async", "apimart", "gpt-image-2.5"),
+            ("tuzi", "generate_tuzi_async", "tuzi", "nano-banana-pro"),
+            ("adobe2api", "generate_adobe2api_async", "adobe2api", "gpt-image-2.6"),
+        ]
+        for source in ("agent2", "agent3", ""):
+            for requested, adapter, actual, model in routes:
+                with self.subTest(source=source, provider=requested):
+                    self.seed(provider=requested)
+                    job = self.job()
+                    meta = {**job["request_meta"], "source": source, "session_id": "agent-session",
+                            "turn_id": "agent-turn", "tool_call_id": "call"}
+                    job_store.save_ai_image_job(job_id="image-job", user_id="owner", status="processing",
+                        model=model, prompt="simulated", size="auto", provider=requested, request_meta=meta,
+                        created_at=job["created_at"])
+                    result = {"url": "/result.png", "provider": actual,
+                              "task_id": "simulated-task", "cost": 0.12}
+
+                    async def smart(**kwargs):
+                        kwargs["on_attempt"](actual)
+                        kwargs["on_accepted"](actual, "simulated-task")
+                        return result
+
+                    mock = AsyncMock(side_effect=smart) if requested == "auto" else AsyncMock(return_value=result)
+                    with patch.object(main, adapter, mock):
+                        await self.execute()
+                    mock.assert_awaited_once()
+                    self.assertEqual((self.job()["status"], self.job()["provider"]), ("done", actual))
+                    self.assertEqual(self.job()["request_meta"]["source"], source)
+                    tasks, count = job_store.load_admin_tasks(source="agent", user_id="owner")
+                    self.assertEqual(count, int(bool(source)))
+                    if source:
+                        self.assertEqual(tasks[0]["source"], "agent")
+                    # A restart polls the same accepted task and cannot submit another POST.
+                    job_store.save_image_checkpoint("image-job", {**self.job()["request_meta"], "recovery": {
+                        "version": 1, "phase": "accepted", "provider": "apimart", "task_id": "simulated-task",
+                    }}, provider="apimart", task_id="simulated-task", status="processing")
+                    resume = AsyncMock(return_value={"url": "/result.png", "provider": "apimart",
+                                                      "task_id": "simulated-task", "cost": 0.12})
+                    with patch.object(main, "resume_image_async", resume), patch.object(main, adapter, mock):
+                        await self.execute()
+                    resume.assert_awaited_once()
+                    self.assertEqual(mock.await_count, 1)
+                    self.assertEqual(self.job()["request_meta"]["source"], source)
+                    self.assertEqual(job_store.load_admin_tasks(user_id="owner")[1], 1)
+
+    async def test_retry_and_retry_recovery_keep_explicit_agent_provenance(self):
+        for source in ("agent2", "agent3", ""):
+            with self.subTest(source=source):
+                self.seed()
+                origin = {"source": source, "session_id": "agent-session", "turn_id": "agent-turn",
+                          "tool_call_id": "call"} if source else {}
+                job_store.save_image_checkpoint("image-job", {**self.job()["request_meta"], **origin},
+                                                provider="apimart", task_id="", status="failed")
+                started = []
+
+                async def receive():
+                    return {"type": "http.request", "body": json.dumps({"job_id": "image-job"}).encode()}
+
+                request = Request({"type": "http", "method": "POST", "headers": []}, receive)
+                with patch.object(main, "_current_user", return_value={"id": "owner", "username": "owner"}), \
+                     patch.object(main, "enforce_user_quota_http", return_value={}), \
+                     patch.object(main, "load_user_refs", return_value=[]), \
+                     patch.object(main, "_track_ai_image_task", side_effect=started.append):
+                    new_id = (await main.ai_image_retry(request))["job_id"]
+                # Both immediate execution and restart-before-execution must use the same origin.
+                queued = job_store.load_ai_image_job(new_id)
+                self.assertEqual(queued["request_meta"].get("source", ""), source)
+                for key, value in origin.items():
+                    self.assertEqual(queued["request_meta"][key], value)
+                async def smart(**kwargs):
+                    kwargs["on_attempt"]("sub2api")
+                    kwargs["on_accepted"]("sub2api", "simulated-task")
+                    return {"url": "/result.png", "provider": "sub2api", "task_id": "simulated-task"}
+
+                provider = AsyncMock(side_effect=smart)
+                with patch.object(main, "smart_generate_image_async", provider):
+                    await started[0]
+                self.assertEqual(job_store.load_ai_image_job(new_id)["request_meta"].get("source", ""), source)
+                # Restore the queued snapshot to simulate restart; task ID stays the same.
+                job_store.save_image_checkpoint(new_id, queued["request_meta"], provider="auto", task_id="", status="processing")
+                with patch.object(main, "smart_generate_image_async", provider):
+                    await ai_job_recovery.execute_image_job(main._execute_ai_image_background, new_id)
+                saved = job_store.load_ai_image_job(new_id)
+                for key, value in origin.items():
+                    self.assertEqual(saved["request_meta"][key], value)
+                self.assertEqual(saved["provider"], "sub2api")
+                self.assertEqual(saved["status"], "done")
+                task = next(t for t in job_store.load_admin_tasks(user_id="owner")[0] if t["id"] == new_id)
+                self.assertEqual(task["source"], "agent" if source else "")
+
     async def test_gif_retry_keeps_gif_output_through_executor_and_recovery(self):
         job_store.save_ai_image_job(
             job_id="gif-job", user_id="owner", status="failed", model="gpt-image-2.6",
