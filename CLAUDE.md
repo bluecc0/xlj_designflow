@@ -27,11 +27,19 @@ On Windows, `start.example.bat` orchestrates the full stack (backend, MCP server
 
 New `git worktree` / Orca worktree checkouts do **not** include gitignored runtime config files (`.env`, `login_users.json`, `shared_folders.json`). Starting `uvicorn` without them causes the backend to auto-generate an empty/default `login_users.json` so users cannot log in.
 
-- **Before starting the local dev server in a worktree**: Check if `.env`, `login_users.json`, and `shared_folders.json` exist in the worktree root. If missing (or if `login_users.json` is an auto-generated stub), locate the primary repo checkout (via `git worktree list`, e.g., `/Users/xuduo/Documents/xlj_designflow` on macOS dev) and symlink them into the worktree root before starting `uvicorn`:
+- **Before starting the local dev server in a worktree**: Check if `.env`, `login_users.json`, and `shared_folders.json` exist in the worktree root. If missing (or if `login_users.json` is an auto-generated stub), locate the primary repo checkout via `git worktree list` and **copy** them into the worktree root before starting `uvicorn`:
+  - **NEVER symlink writable files (especially `login_users.json`) from a live production directory (`D:\design-tool`) into a dev/test worktree** — `backend/config.py`'s `save_login_users()` writes directly to `login_users.json`, which would mutate live production data through the symlink.
   ```bash
-  ln -sfn <primary-repo>/.env .env
-  ln -sfn <primary-repo>/login_users.json login_users.json
-  ln -sfn <primary-repo>/shared_folders.json shared_folders.json
+  # macOS / Linux
+  cp "<primary-repo>/.env" .env
+  cp "<primary-repo>/login_users.json" login_users.json
+  cp "<primary-repo>/shared_folders.json" shared_folders.json
+  ```
+  ```powershell
+  # Windows PowerShell
+  Copy-Item "<primary-repo>\.env" .env
+  Copy-Item "<primary-repo>\login_users.json" login_users.json
+  Copy-Item "<primary-repo>\shared_folders.json" shared_folders.json
   ```
 
 ## Architecture
