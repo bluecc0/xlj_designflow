@@ -3,6 +3,11 @@ import type { CanvasDocument, CanvasFrame, CanvasImage, CanvasPage, CanvasPageGr
 import { useHistoryStore } from './historyStore'
 import { getTextBoundingBox } from '../utils/textBounds'
 import {
+  computePastedItems,
+  getPayloadBounds,
+  type CanvasClipboardPayload,
+} from '../utils/canvasClipboard'
+import {
   useViewportStore,
   hasLocalStoredViewport,
   getStoredPageViewport,
@@ -48,6 +53,11 @@ interface CanvasState {
   selectedIds: string[]
   selectedType: 'image' | 'frame' | 'text' | 'mixed' | null
   activeTool: CanvasTool
+
+  // 跨画板剪贴板（不随页面切换或文档重载清空）
+  clipboard: CanvasClipboardPayload | null
+  clipboardPasteCount: number
+  clipboardLastTargetKey: string | null
 
   // 持久化与状态
   revision: number
@@ -97,6 +107,16 @@ interface CanvasState {
 
   deleteSelected: () => void
   duplicateSelected: () => void
+  copySelected: (sourceCanvasKey?: string) => CanvasClipboardPayload | null
+  pasteClipboard: (options?: {
+    payload?: CanvasClipboardPayload | null
+    targetCanvasKey?: string
+    targetCenter?: { x: number; y: number } | null
+  }) => { count: number; imageCount: number; textCount: number; frameCount: number } | null
+  copySelectedToPage: (
+    targetPageId: string,
+    targetCenter?: { x: number; y: number } | null,
+  ) => { count: number; imageCount: number; textCount: number; frameCount: number; targetPageName: string } | null
   bringToFront: (id: string) => void
   bringForward: (id: string) => void
   sendBackward: (id: string) => void
@@ -497,6 +517,9 @@ export const useCanvasStore = create<CanvasState>((set, get) => ({
   selectedIds: [],
   selectedType: null,
   activeTool: 'select',
+  clipboard: null,
+  clipboardPasteCount: 0,
+  clipboardLastTargetKey: null,
   revision: 0,
   isDirty: false,
   editSequence: 0,
@@ -1123,6 +1146,162 @@ export const useCanvasStore = create<CanvasState>((set, get) => ({
       selectedIds: duplicates.map((d) => d.id),
       selectedType: 'image',
     }))
+  },
+
+  copySelected: (sourceCanvasKey = 'personal') => {
+    const { selectedIds, selectedType, frames, images, texts, activePageId } = get()
+    if (selectedIds.length === 0 || !selectedType) return null
+    const idSet = new Set(selectedIds)
+    const clone = <T,>(value: T): T => JSON.parse(JSON.stringify(value))
+
+    let copiedFrames: CanvasFrame[] = []
+    let copiedImages: CanvasImage[] = []
+    let copiedTexts: CanvasText[] = []
+
+    if (selectedType === 'frame') {
+      copiedFrames = frames.filter((f) => idSet.has(f.id) && f.pageId === activePageId).map(clone)
+      const frameIdSet = new Set(copiedFrames.map((f) => f.id))
+      copiedImages = images.filter((im) => im.frameId && frameIdSet.has(im.frameId)).map(clone)
+      copiedTexts = texts.filter((t) => t.frameId && frameIdSet.has(t.frameId)).map(clone)
+    } else if (selectedType === 'mixed') {
+      copiedImages = images.filter((im) => idSet.has(im.id) && im.pageId === activePageId).map(clone)
+      copiedTexts = texts.filter((t) => idSet.has(t.id) && t.pageId === activePageId).map(clone)
+    } else if (selectedType === 'image') {
+      copiedImages = images.filter((im) => idSet.has(im.id) && im.pageId === activePageId).map(clone)
+    } else if (selectedType === 'text') {
+      copiedTexts = texts.filter((t) => idSet.has(t.id) && t.pageId === activePageId).map(clone)
+    }
+
+    if (copiedFrames.length === 0 && copiedImages.length === 0 && copiedTexts.length === 0) {
+      return null
+    }
+
+    const payload: CanvasClipboardPayload = {
+      kind: 'designflow-canvas-clipboard',
+      version: 1,
+      sourcePageId: activePageId,
+      sourceCanvasKey,
+      frames: copiedFrames,
+      images: copiedImages,
+      texts: copiedTexts,
+    }
+
+    set({
+      clipboard: payload,
+      clipboardPasteCount: 0,
+      clipboardLastTargetKey: null,
+    })
+
+    return payload
+  },
+
+  pasteClipboard: (options = {}) => {
+    const state = get()
+    const payload = options.payload ?? state.clipboard
+    if (!payload) return null
+
+    const targetCanvasKey = options.targetCanvasKey ?? 'personal'
+    const targetPageId = state.activePageId
+    const targetKey = `${targetCanvasKey}:${targetPageId}`
+    const usingSameInternalPayload = !options.payload || options.payload === state.clipboard
+    const nextPasteCount =
+      usingSameInternalPayload && state.clipboardLastTargetKey === targetKey
+        ? state.clipboardPasteCount + 1
+        : 1
+
+    const pasted = computePastedItems(payload, {
+      targetPageId,
+      targetCanvasKey,
+      pasteCount: nextPasteCount,
+      targetCenter: options.targetCenter ?? null,
+    })
+
+    if (pasted.frames.length === 0 && pasted.images.length === 0 && pasted.texts.length === 0) {
+      return null
+    }
+
+    recordHistory(get)
+    set((s) => withMutation(s, {
+      frames: pasted.frames.length > 0 ? [...s.frames, ...pasted.frames] : s.frames,
+      images: pasted.images.length > 0 ? [...s.images, ...pasted.images] : s.images,
+      texts: pasted.texts.length > 0 ? [...s.texts, ...pasted.texts] : s.texts,
+      selectedIds: pasted.selectedIds,
+      selectedType: pasted.selectedType,
+      clipboard: payload,
+      clipboardPasteCount: nextPasteCount,
+      clipboardLastTargetKey: targetKey,
+    }))
+
+    return {
+      count: pasted.frames.length + pasted.images.length + pasted.texts.length,
+      imageCount: pasted.images.length,
+      textCount: pasted.texts.length,
+      frameCount: pasted.frames.length,
+    }
+  },
+
+  copySelectedToPage: (targetPageId, targetCenter = null) => {
+    const state = get()
+    if (!targetPageId || targetPageId === state.activePageId) return null
+    const targetPage = state.pages.find((p) => p.id === targetPageId && !p.archived)
+    if (!targetPage) return null
+
+    const payload = state.copySelected('personal')
+    if (!payload) return null
+
+    let resolvedCenter = targetCenter
+    if (!resolvedCenter) {
+      const storedVp = getStoredPageViewport(targetPageId)
+      if (storedVp && storedVp.zoom > 0 && typeof window !== 'undefined') {
+        resolvedCenter = {
+          x: (window.innerWidth / 2 - storedVp.panX) / storedVp.zoom,
+          y: (window.innerHeight / 2 - storedVp.panY) / storedVp.zoom,
+        }
+      } else {
+        const existingBoxes = [
+          ...state.frames.filter((f) => f.pageId === targetPageId).map((f) => ({ x: f.x, y: f.y, w: f.width, h: f.height })),
+          ...state.images.filter((im) => im.pageId === targetPageId).map((im) => ({ x: im.x, y: im.y, w: im.width, h: im.height })),
+          ...state.texts.filter((t) => t.pageId === targetPageId).map((t) => ({ x: t.x, y: t.y, w: t.width || 120, h: t.height || 36 })),
+        ]
+        const payloadBounds = getPayloadBounds(payload)
+        if (existingBoxes.length > 0 && payloadBounds) {
+          const maxX = Math.max(...existingBoxes.map((b) => b.x + b.w))
+          const minY = Math.min(...existingBoxes.map((b) => b.y))
+          const maxY = Math.max(...existingBoxes.map((b) => b.y + b.h))
+          const groupW = payloadBounds.maxX - payloadBounds.minX
+          resolvedCenter = {
+            x: maxX + 48 + groupW / 2,
+            y: (minY + maxY) / 2,
+          }
+        }
+      }
+    }
+
+    const pasted = computePastedItems(payload, {
+      targetPageId,
+      targetCanvasKey: 'personal',
+      pasteCount: 1,
+      targetCenter: resolvedCenter,
+    })
+
+    if (pasted.frames.length === 0 && pasted.images.length === 0 && pasted.texts.length === 0) {
+      return null
+    }
+
+    recordHistory(get)
+    set((s) => withMutation(s, {
+      frames: pasted.frames.length > 0 ? [...s.frames, ...pasted.frames] : s.frames,
+      images: pasted.images.length > 0 ? [...s.images, ...pasted.images] : s.images,
+      texts: pasted.texts.length > 0 ? [...s.texts, ...pasted.texts] : s.texts,
+    }))
+
+    return {
+      count: pasted.frames.length + pasted.images.length + pasted.texts.length,
+      imageCount: pasted.images.length,
+      textCount: pasted.texts.length,
+      frameCount: pasted.frames.length,
+      targetPageName: targetPage.name,
+    }
   },
 
   bringToFront: (id) => {
