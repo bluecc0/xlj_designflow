@@ -175,11 +175,13 @@ async def compile_image_tasks(
         resolution = str(item.get("resolution") or batch_resolution or "1K").strip().upper()
         variant = "sunburst" if (item.get("variant") or batch_variant) == "sunburst" else "flare"
 
-        # 2. Gather references (item-specific overrides shared if provided; otherwise shared)
-        item_refs: list[ReferenceSpec] = [
+        # 2. Shared references apply to every item; item references are additive.
+        # Keep shared order first. _merge_references below preserves the first
+        # role for duplicate IDs and combines notes / isolate_pose flags.
+        item_refs: list[ReferenceSpec] = list(shared_references) + [
             r if isinstance(r, ReferenceSpec) else ReferenceSpec.model_validate(r)
             for r in (item.get("references") or [])
-        ] or list(shared_references)
+        ]
         # Support legacy plain reference_image_ids if model passes them
         for plain_id in item.get("reference_image_ids") or []:
             if not any(r.artifact_id == plain_id for r in item_refs):
@@ -248,7 +250,7 @@ async def compile_image_tasks(
                     except Exception:
                         # If foreground cannot be reliably isolated, fall back gracefully to original
                         pose_cache[spec.artifact_id] = raw_data
-                if pose_cache[spec.artifact_id] is not raw_data:
+                if pose_cache[spec.artifact_id] != raw_data:
                     raw_data = pose_cache[spec.artifact_id]
                     raw_name = f"pose_{len(ref_ids) + 1}_isolated.png"
                     isolated_ids.append(spec.artifact_id)

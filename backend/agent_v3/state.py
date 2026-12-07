@@ -217,6 +217,19 @@ def render_workspace_context(
             parent = f" ←返修自{a['parent_id']}" if a.get("parent_id") else ""
             cat_items.append(f"{a['id']}({k}{lbl}{parent})")
         lines.append("- 本会话可用资产：" + "，".join(cat_items))
+        # Survives recovery / history compaction; only durable execution facts.
+        for a in recent:
+            meta = a.get("meta") or {}
+            if meta.get("reference_count") is None:
+                continue
+            ids = meta.get("reference_image_ids")
+            sources = ", ".join(rid or "未知来源" for rid in ids) if isinstance(ids, list) else "来源记录不完整"
+            isolated = meta.get("isolated_reference_image_ids")
+            isolation = ", ".join(isolated) if isinstance(isolated, list) else "未知"
+            lines.append(
+                f"- {a['id']} 的执行参考图回执：{meta['reference_count']} 张，按发送顺序 [{sources}]；"
+                f"以动作隔离版本发送的源图 [{isolation}]。以此回执为准，不能根据历史入参推测。"
+            )
 
     # 8. Active multi-step workflow progress
     wf = workspace.active_workflow

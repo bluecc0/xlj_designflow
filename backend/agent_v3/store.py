@@ -635,6 +635,16 @@ def complete_idempotency(key: str, *, job_id: str = "", artifact_id: str = "", s
         )
 
 
+def idempotency_job_id(key: str, session_id: str, user_id: str) -> str:
+    """Resolve the original submission for a duplicate without inventing a receipt."""
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT job_id FROM agent3_idempotency WHERE idempotency_key = ? AND session_id = ? AND user_id = ?",
+            (key, session_id, str(user_id)),
+        ).fetchone()
+    return str(row[0] or "") if row else ""
+
+
 def release_idempotency(key: str) -> None:
     """Only call if submission failed BEFORE reaching any upstream provider."""
     with _connect() as conn:

@@ -556,6 +556,6 @@ def register(agent: Agent[WorkspaceDeps, object]) -> None:
             await deps.bus.emit_ui("tool.finished", {"call_id": call_id, "tool": "outfit_change", "ok": False, "result": err, "duration_ms": int((time.monotonic() - started) * 1000)})
             return err
 
-        res = {"images": [{"id": item_receipt.artifact_id, "url": item_receipt.url, "label": "AI 换装", "model": item_receipt.model}]}
+        res = {"images": [{"id": item_receipt.artifact_id, "url": item_receipt.url, "label": "AI 换装", "model": item_receipt.model, **item_receipt.reference_details()}]}
         await deps.bus.emit_ui("tool.finished", {"call_id": call_id, "tool": "outfit_change", "ok": True, "result": res, "duration_ms": int((time.monotonic() - started) * 1000)})
         return res

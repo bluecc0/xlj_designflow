@@ -2426,11 +2426,11 @@ async def generate_kie_async(
         ratio = "auto"
     refs = images or []
     if len(refs) > _KIE_MAX_REFERENCES:
-        logger.warning("[kie] 参考图 %d 张，仅发送前 %d 张", len(refs), _KIE_MAX_REFERENCES)
+        raise ValueError(f"Kie 最多支持 {_KIE_MAX_REFERENCES} 张参考图（当前 {len(refs)} 张），不能截断参考图")
     async with httpx.AsyncClient(**_ai_image_client_kwargs(240)) as client:
         image_input = [
             await _upload_kie_reference(client, upload_base_url, api_key, image_bytes, filename or f"reference_{index}.png")
-            for index, (image_bytes, filename) in enumerate(refs[:_KIE_MAX_REFERENCES])
+            for index, (image_bytes, filename) in enumerate(refs)
         ]
         payload = {
             "model": KIE_NANO_BANANA_PRO_MODEL,

@@ -25,6 +25,17 @@ class DeliveryItemReceipt(BaseModel):
     model: str = ""
     job_id: str | None = None
     error: str | None = None
+    # Ordered source IDs of the compiled execution payload, not raw tool args.
+    # A null slot is an input without an artifact ID (e.g. a library SKU angle).
+    # Null fields mean unavailable provenance, never "zero references".
+    reference_image_ids: list[str | None] | None = None
+    reference_count: int | None = None
+    isolated_reference_image_ids: list[str] | None = None
+
+    def reference_details(self) -> dict[str, Any]:
+        return self.model_dump(include={
+            "reference_image_ids", "reference_count", "isolated_reference_image_ids",
+        })
 
 
 class DeliveryReceipt(BaseModel):
@@ -51,18 +62,41 @@ class DeliveryReceipt(BaseModel):
                     "id": r.artifact_id,
                     "url": r.url,
                     "model": r.model,
+                    **r.reference_details(),
                 }
                 for r in self.succeeded
             ],
             "failed": [
-                {"index": r.index, "label": r.label, "error": r.error or "生成失败"}
+                {"index": r.index, "label": r.label, "error": r.error or "生成失败", **r.reference_details()}
                 for r in self.failed
             ],
             "pending": [
-                {"index": r.index, "label": r.label, "note": r.error or "后台处理中，完成后会自动补回"}
+                {"index": r.index, "label": r.label, "note": r.error or "后台处理中，完成后会自动补回", **r.reference_details()}
                 for r in self.pending
             ],
         }
+
+
+def job_reference_details(job: dict[str, Any] | None) -> dict[str, Any]:
+    """Read durable payload provenance, including on recovery without ref bytes.
+
+    IDs identify source artifacts; isolated IDs were sent as pose-isolated
+    derivatives. Count measures image slots, including inputs without IDs.
+    Pending/failed jobs describe their payload, not proof of upstream acceptance.
+    Legacy records without complete ID provenance remain explicitly unknown.
+    """
+    job = job or {}
+    meta = job.get("request_meta") or {}
+    count = job.get("reference_count")
+    ids = meta.get("reference_image_ids")
+    return {
+        "reference_image_ids": list(ids) if isinstance(ids, list) and len(ids) == count else None,
+        "reference_count": count,
+        "isolated_reference_image_ids": (
+            list(meta["isolated_action_reference_ids"])
+            if isinstance(meta.get("isolated_action_reference_ids"), list) else None
+        ),
+    }
 
 
 def _url_to_path(url: str) -> str:
@@ -95,6 +129,8 @@ def _public_artifact(artifact: dict[str, Any]) -> dict[str, Any]:
         out["model"] = meta["model"]
     if meta.get("layer_count") is not None:
         out["layer_count"] = meta["layer_count"]
+    if "reference_count" in meta:
+        out.update(job_reference_details({"reference_count": meta["reference_count"], "request_meta": meta}))
     if artifact.get("kind") == "file":
         out["name"] = Path(artifact.get("path") or artifact["url"]).name
     return out
@@ -120,7 +156,8 @@ def create_job_artifact(
         "job_id": job["id"],
         "model": job.get("model") or "",
         "operation": meta.get("operation") or "",
-        "reference_image_ids": meta.get("reference_image_ids") or [],
+        **job_reference_details(job),
+        "isolated_action_reference_ids": meta.get("isolated_action_reference_ids"),
         "compiled_roles": meta.get("compiled_roles") or [],
         "repair_of": meta.get("repair_of"),
         "root_id": meta.get("root_id"),
