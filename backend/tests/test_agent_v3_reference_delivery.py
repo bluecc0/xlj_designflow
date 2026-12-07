@@ -173,6 +173,46 @@ class ReferenceDeliveryTests(unittest.IsolatedAsyncioTestCase):
             patch.object(generate, "JOB_POLL_SECONDS", 0.001),
         ]
 
+    async def test_generate_and_outfit_jobs_keep_source_through_admin_consumers(self):
+        from contextlib import ExitStack
+        from backend.agent_v3.tools import image_ops
+
+        registered = {}
+        def register(fn):
+            registered[fn.__name__] = fn
+            return fn
+        image_ops.register(SimpleNamespace(tool=register))
+        submitted = []
+        with ExitStack() as stack:
+            for p in self.provider_patches(submitted):
+                stack.enter_context(p)
+            # Contract tests may import image_ops while generate's executor is
+            # mocked; explicitly bind the real executor for this integration.
+            stack.enter_context(patch.object(image_ops, "execute_single_image_job", generate.execute_single_image_job))
+            stack.enter_context(patch.object(image_ops, "check_user_quota"))
+            generated = await self.tool()(
+                SimpleNamespace(deps=self.deps, tool_call_id="generate-source"),
+                images=[generate.ImageTaskInput(**self.item())],
+            )
+            dressed = await registered["outfit_change"](
+                SimpleNamespace(deps=self.deps, tool_call_id="outfit-source"),
+                person_image_id=self.artifacts[0]["id"], garment_image_ids=[self.artifacts[1]["id"]],
+            )
+        self.assertEqual(generated["succeeded_count"], 1)
+        self.assertEqual(len(dressed["images"]), 1)
+        self.assertEqual(len(submitted), 2)
+        tasks, total = job_store.load_admin_tasks(source="agent", user_id=self.user["id"])
+        self.assertEqual(total, 2)
+        self.assertTrue(all(t["source"] == "agent" for t in tasks))
+        self.assertEqual(job_store.load_admin_tasks(source="normal", user_id=self.user["id"])[1], 0)
+        for task in tasks:
+            job = job_store.load_ai_image_job(task["id"])
+            self.assertEqual(job["request_meta"]["source"], "agent3")
+            self.assertEqual(job["provider"], "sub2api")
+            self.assertEqual(job_store.load_admin_task_detail("ai_image", task["id"])["request"]["source"], "agent3")
+        overview = job_store.load_admin_overview(24)
+        self.assertEqual((overview["summary"]["total"], overview["agent"]["images_done"]), (2, 2))
+
     async def test_real_tool_to_http_payload_trace_receipt_and_recovery_agree(self):
         from contextlib import ExitStack
         from email.parser import BytesParser
