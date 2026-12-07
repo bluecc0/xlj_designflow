@@ -2608,8 +2608,18 @@ const Composer = ({ onSend, onStop, onParseTable, onSmartDistribute, isLoading, 
   const [aiBatchCount, setAiBatchCount] = React.useState('1');
   const [smartDistributeMode, setSmartDistributeMode] = React.useState('full');
   const [specialRouteMode, setSpecialRouteMode] = React.useState('auto');
-  const [manualRefImages, setManualRefImages] = React.useState([]);
-  const [canvasRefImages, setCanvasRefImages] = React.useState([]);
+  const [refImages, setRefImages] = React.useState([]);
+  const refImagesRef = React.useRef(refImages);
+  refImagesRef.current = refImages;
+  const refImageIdSeqRef = React.useRef(0);
+  const nextRefImageId = React.useCallback(function() {
+    refImageIdSeqRef.current += 1;
+    return 'ref_' + refImageIdSeqRef.current + '_' + Date.now();
+  }, []);
+  const [draggingRefId, setDraggingRefId] = React.useState(null);
+  const [refDropTarget, setRefDropTarget] = React.useState(null);
+  const draggingRefIdRef = React.useRef(null);
+  const refDropTargetRef = React.useRef(null);
   const [prototypePanel, setPrototypePanel] = React.useState('');
   const [quickPrompts, setQuickPrompts] = React.useState([]);
   const [quickPromptsLoaded, setQuickPromptsLoaded] = React.useState(false);
@@ -2624,7 +2634,7 @@ const Composer = ({ onSend, onStop, onParseTable, onSmartDistribute, isLoading, 
   const [characterLoading, setCharacterLoading] = React.useState(false);
   const [selectedCharacterIds, setSelectedCharacterIds] = React.useState([]);
   const draftVersionRef = React.useRef(null);
-  const draftValues = [text, files, manualRefImages, canvasRefImages, selectedSkill, selectedMode, selectedWorkflow, selectedCharacterIds];
+  const draftValues = [text, files, refImages, selectedSkill, selectedMode, selectedWorkflow, selectedCharacterIds];
   if (!draftVersionRef.current || draftValues.some(function(value, i) { return value !== draftVersionRef.current[i]; })) {
     draftVersionRef.current = draftValues;
   }
@@ -2760,54 +2770,102 @@ const Composer = ({ onSend, onStop, onParseTable, onSmartDistribute, isLoading, 
       try {
         if (!canvasReferenceSelection.images.length) {
           if (!alive) return;
-          setCanvasRefImages(function(prev) {
-            prev.forEach(function(entry) {
-              if (entry && entry.previewUrl) revokePreviewUrl(entry.previewUrl);
+          setRefImages(function(prev) {
+            let changed = false;
+            const next = prev.filter(function(entry) {
+              if (entry && entry.origin === 'canvas') {
+                changed = true;
+                if (entry.previewUrl) revokePreviewUrl(entry.previewUrl);
+                return false;
+              }
+              return true;
             });
-            return [];
+            return changed ? next : prev;
           });
           return;
         }
-        var immediateEntries = canvasReferenceSelection.images.slice(0, MAX_REFERENCE_IMAGES).map(function(item, idx) {
+        var incomingSpecs = canvasReferenceSelection.images.slice(0, MAX_REFERENCE_IMAGES).map(function(item, idx) {
           const src = normalizeReferenceUrl(item && item.src ? item.src : '');
           if (!src) return null;
           return {
-            file: null,
             name: String(item && item.name ? item.name : ('reference-' + (idx + 1) + '.png')),
-            previewUrl: src,
             sourceUrl: src,
-            pending: true,
-            origin: 'canvas',
           };
         }).filter(Boolean);
         if (!alive) return;
-        setCanvasRefImages(function(prev) {
-          prev.forEach(function(entry) {
-            if (entry && entry.previewUrl) revokePreviewUrl(entry.previewUrl);
-          });
-          return immediateEntries;
+        const alreadyLoadedUrls = new Set(
+          (refImagesRef.current || [])
+            .filter(function(entry) { return entry && entry.origin === 'canvas' && entry.sourceUrl && entry.file && !entry.pending; })
+            .map(function(entry) { return entry.sourceUrl; })
+        );
+        const specsToLoad = [];
+        const queuedUrls = new Set();
+        incomingSpecs.forEach(function(spec) {
+          if (!spec || !spec.sourceUrl || alreadyLoadedUrls.has(spec.sourceUrl) || queuedUrls.has(spec.sourceUrl)) return;
+          queuedUrls.add(spec.sourceUrl);
+          specsToLoad.push(spec);
         });
+        setRefImages(function(prev) {
+          var remainingSpecs = incomingSpecs.slice();
+          var kept = [];
+          prev.forEach(function(entry) {
+            if (!entry || entry.origin !== 'canvas') {
+              kept.push(entry);
+              return;
+            }
+            var specIdx = remainingSpecs.findIndex(function(spec) {
+              return spec && spec.sourceUrl === entry.sourceUrl;
+            });
+            if (specIdx >= 0) {
+              var matchedSpec = remainingSpecs.splice(specIdx, 1)[0];
+              var updated = entry.name === matchedSpec.name ? entry : Object.assign({}, entry, { name: matchedSpec.name });
+              kept.push(updated);
+            } else if (entry.previewUrl) {
+              revokePreviewUrl(entry.previewUrl);
+            }
+          });
+          var slotsLeft = Math.max(0, MAX_REFERENCE_IMAGES - kept.length);
+          var added = remainingSpecs.slice(0, slotsLeft).map(function(spec) {
+            return {
+              id: nextRefImageId(),
+              file: null,
+              name: spec.name,
+              previewUrl: spec.sourceUrl,
+              sourceUrl: spec.sourceUrl,
+              pending: true,
+              origin: 'canvas',
+            };
+          });
+          return kept.concat(added).slice(0, MAX_REFERENCE_IMAGES);
+        });
+        if (!specsToLoad.length) return;
         const loaded = await Promise.allSettled(
-          immediateEntries.map(async function(item) {
-            const response = await fetch(item.sourceUrl, { credentials: 'include' });
+          specsToLoad.map(async function(spec) {
+            const response = await fetch(spec.sourceUrl, { credentials: 'include' });
             if (!response.ok) throw new Error('load_reference_failed');
             const blob = await response.blob();
-            const ext = blob.type && blob.type.indexOf('/') > -1 ? blob.type.split('/')[1] : 'png';
-            const safeName = item.name && /\.[a-z0-9]+$/i.test(item.name) ? item.name : ((item.name || 'reference') + '.' + ext);
-            const file = new File([blob], safeName, { type: blob.type || 'image/png' });
-            return Object.assign({}, item, { file: file, pending: false });
+            return { sourceUrl: spec.sourceUrl, blob: blob };
           })
         );
         if (!alive) {
           return;
         }
-        setCanvasRefImages(function(prev) {
+        const blobByUrl = new Map();
+        loaded.forEach(function(result) {
+          if (result && result.status === 'fulfilled' && result.value && result.value.sourceUrl) {
+            blobByUrl.set(result.value.sourceUrl, result.value.blob);
+          }
+        });
+        setRefImages(function(prev) {
           return prev.map(function(entry) {
-            if (!entry || !entry.sourceUrl) return entry;
-            const match = loaded.find(function(result) {
-              return result && result.status === 'fulfilled' && result.value && result.value.sourceUrl === entry.sourceUrl;
-            });
-            if (match && match.status === 'fulfilled') return match.value;
+            if (!entry || entry.origin !== 'canvas' || !entry.sourceUrl || !queuedUrls.has(entry.sourceUrl)) return entry;
+            const blob = blobByUrl.get(entry.sourceUrl);
+            if (blob) {
+              const ext = blob.type && blob.type.indexOf('/') > -1 ? blob.type.split('/')[1] : 'png';
+              const safeName = entry.name && /\.[a-z0-9]+$/i.test(entry.name) ? entry.name : ((entry.name || 'reference') + '.' + ext);
+              const file = new File([blob], safeName, { type: blob.type || 'image/png' });
+              return Object.assign({}, entry, { file: file, pending: false });
+            }
             return Object.assign({}, entry, { pending: false });
           });
         });
@@ -2819,11 +2877,7 @@ const Composer = ({ onSend, onStop, onParseTable, onSmartDistribute, isLoading, 
     return function() {
       alive = false;
     };
-  }, [canvasReferenceSelection, revokePreviewUrl]);
-
-  const refImages = React.useMemo(function() {
-    return canvasRefImages.concat(manualRefImages).slice(0, MAX_REFERENCE_IMAGES);
-  }, [canvasRefImages, manualRefImages]);
+  }, [canvasReferenceSelection, nextRefImageId, revokePreviewUrl]);
 
   // —— 角色卡 ——
   const selectedCharacters = React.useMemo(function() {
@@ -3477,37 +3531,100 @@ const Composer = ({ onSend, onStop, onParseTable, onSmartDistribute, isLoading, 
   };
 
   const removeRefImage = (idx) => {
-    const target = refImages[idx];
-    if (!target) return;
-    if (target.origin === 'canvas') {
-      setCanvasRefImages(function(prev) {
-        const hitIndex = prev.findIndex(function(item) {
-          return item && target && item.sourceUrl === target.sourceUrl && item.previewUrl === target.previewUrl;
-        });
-        if (hitIndex >= 0) revokePreviewUrl(prev[hitIndex]?.previewUrl);
-        return prev.filter(function(_, i) { return i !== hitIndex; });
-      });
-      return;
-    }
-    setManualRefImages(function(prev) {
-      const hitIndex = prev.findIndex(function(item) {
-        return item && target && item.previewUrl === target.previewUrl;
-      });
-      if (hitIndex >= 0) revokePreviewUrl(prev[hitIndex]?.previewUrl);
-      return prev.filter(function(_, i) { return i !== hitIndex; });
+    setRefImages(function(prev) {
+      const target = prev[idx];
+      if (!target) return prev;
+      revokePreviewUrl(target.previewUrl);
+      return prev.filter(function(_, i) { return i !== idx; });
     });
   };
 
-  const clearRefImages = () => {
-    setCanvasRefImages(function(prev) {
-      prev.forEach(function(r) { revokePreviewUrl(r.previewUrl); });
+  const clearRefImages = React.useCallback(() => {
+    setRefImages(function(prev) {
+      prev.forEach(function(r) { if (r && r.previewUrl) revokePreviewUrl(r.previewUrl); });
       return [];
     });
-    setManualRefImages(function(prev) {
-      prev.forEach(function(r) { revokePreviewUrl(r.previewUrl); });
-      return [];
+  }, [revokePreviewUrl]);
+
+  // ---------- 参考图拖拽排序 ----------
+  const REF_REORDER_DRAG_TYPE = 'application/x-designflow-ref-reorder';
+
+  const resetRefDragState = React.useCallback(() => {
+    draggingRefIdRef.current = null;
+    refDropTargetRef.current = null;
+    setDraggingRefId(null);
+    setRefDropTarget(null);
+  }, []);
+
+  const commitRefReorder = React.useCallback((draggedId, target) => {
+    if (!draggedId || !target) return;
+    setRefImages(function(prev) {
+      const fromIdx = prev.findIndex(function(item) { return item && item.id === draggedId; });
+      if (fromIdx < 0) return prev;
+      const insertAt = target.position === 'before' ? target.index : (target.index + 1);
+      if (insertAt === fromIdx || insertAt === fromIdx + 1) return prev;
+      const next = prev.slice();
+      const moved = next.splice(fromIdx, 1)[0];
+      const adjustedInsert = insertAt > fromIdx ? insertAt - 1 : insertAt;
+      next.splice(Math.max(0, Math.min(next.length, adjustedInsert)), 0, moved);
+      return next;
     });
-  };
+  }, []);
+
+  const handleRefDragStart = React.useCallback((e, img) => {
+    if (refImages.length <= 1 || !img || !img.id) {
+      e.preventDefault();
+      return;
+    }
+    if (e.target && e.target.closest && e.target.closest('button')) {
+      e.preventDefault();
+      return;
+    }
+    draggingRefIdRef.current = img.id;
+    refDropTargetRef.current = null;
+    setDraggingRefId(img.id);
+    setRefDropTarget(null);
+    if (e.dataTransfer) {
+      e.dataTransfer.effectAllowed = 'move';
+      try {
+        e.dataTransfer.setData(REF_REORDER_DRAG_TYPE, img.id);
+      } catch (err) {}
+    }
+  }, [refImages.length]);
+
+  const handleRefItemDragOver = React.useCallback((e, idx) => {
+    if (!draggingRefIdRef.current) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+    const rect = e.currentTarget.getBoundingClientRect();
+    const position = (e.clientX - rect.left) < rect.width / 2 ? 'before' : 'after';
+    const prevTarget = refDropTargetRef.current;
+    if (!prevTarget || prevTarget.index !== idx || prevTarget.position !== position) {
+      const nextTarget = { index: idx, position: position };
+      refDropTargetRef.current = nextTarget;
+      setRefDropTarget(nextTarget);
+    }
+  }, []);
+
+  const handleRefStripDragOver = React.useCallback((e) => {
+    if (!draggingRefIdRef.current) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+  }, []);
+
+  const handleRefDrop = React.useCallback((e) => {
+    if (!draggingRefIdRef.current) return;
+    e.preventDefault();
+    e.stopPropagation();
+    commitRefReorder(draggingRefIdRef.current, refDropTargetRef.current);
+    resetRefDragState();
+  }, [commitRefReorder, resetRefDragState]);
+
+  const handleRefDragEnd = React.useCallback(() => {
+    resetRefDragState();
+  }, [resetRefDragState]);
 
   // ---------- 拖拽上传图片 ----------
   const [isDraggingOver, setIsDraggingOver] = React.useState(false);
@@ -3517,16 +3634,25 @@ const Composer = ({ onSend, onStop, onParseTable, onSmartDistribute, isLoading, 
   const addImageFiles = React.useCallback((files) => {
     const images = Array.from(files || []).filter(f => f && f.type && f.type.startsWith('image/'));
     if (!images.length) return 0;
-    setManualRefImages(prev => {
-      const remaining = Math.max(0, MAX_REFERENCE_IMAGES - canvasRefImages.length - prev.length);
+    setRefImages(prev => {
+      const remaining = Math.max(0, MAX_REFERENCE_IMAGES - prev.length);
       if (remaining <= 0) return prev;
-      const toAdd = images.slice(0, remaining).map(file => ({ file, name: file.name, previewUrl: URL.createObjectURL(file), sourceUrl: '', pending: false, origin: 'manual' }));
+      const toAdd = images.slice(0, remaining).map(file => ({
+        id: nextRefImageId(),
+        file,
+        name: file.name,
+        previewUrl: URL.createObjectURL(file),
+        sourceUrl: '',
+        pending: false,
+        origin: 'manual',
+      }));
       return [...prev, ...toAdd];
     });
-    return Math.min(images.length, Math.max(0, MAX_REFERENCE_IMAGES - canvasRefImages.length - manualRefImages.length));
-  }, [canvasRefImages.length, manualRefImages.length]);
+    return Math.min(images.length, Math.max(0, MAX_REFERENCE_IMAGES - refImages.length));
+  }, [nextRefImageId, refImages.length]);
 
   const handleDragEnter = (e) => {
+    if (draggingRefIdRef.current) return;
     if (!e.dataTransfer || !Array.from(e.dataTransfer.types || []).includes('Files')) return;
     e.preventDefault();
     dragCounterRef.current += 1;
@@ -3534,12 +3660,14 @@ const Composer = ({ onSend, onStop, onParseTable, onSmartDistribute, isLoading, 
   };
 
   const handleDragOver = (e) => {
+    if (draggingRefIdRef.current) return;
     if (!e.dataTransfer || !Array.from(e.dataTransfer.types || []).includes('Files')) return;
     e.preventDefault();
     e.dataTransfer.dropEffect = 'copy';
   };
 
   const handleDragLeave = (e) => {
+    if (draggingRefIdRef.current) return;
     if (!e.dataTransfer || !Array.from(e.dataTransfer.types || []).includes('Files')) return;
     e.preventDefault();
     dragCounterRef.current = Math.max(0, dragCounterRef.current - 1);
@@ -3547,6 +3675,11 @@ const Composer = ({ onSend, onStop, onParseTable, onSmartDistribute, isLoading, 
   };
 
   const handleDrop = (e) => {
+    if (draggingRefIdRef.current) {
+      e.preventDefault();
+      resetRefDragState();
+      return;
+    }
     if (!e.dataTransfer) return;
     e.preventDefault();
     dragCounterRef.current = 0;
@@ -4938,48 +5071,111 @@ const Composer = ({ onSend, onStop, onParseTable, onSmartDistribute, isLoading, 
 
         {/* Reference images preview */ }
         {refImages.length > 0 && (
-          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-            {refImages.map((img, idx) => (
-              <div key={idx} style={{ position: 'relative', display: 'inline-flex' }} title={referenceFileSize(img) > MAX_REFERENCE_IMAGE_BYTES ? '超过 5MB，发送前需去掉' : undefined}>
-                <img
-                  src={img.previewUrl}
-                  alt={`参考图${idx + 1}`}
-                  style={{ width: 44, height: 44, objectFit: 'cover', borderRadius: 6, border: referenceFileSize(img) > MAX_REFERENCE_IMAGE_BYTES ? '1px solid var(--danger)' : '1px solid var(--line)' }}
-                />
-                {referenceFileSize(img) > MAX_REFERENCE_IMAGE_BYTES && (
-                  <span style={{
-                    position: 'absolute', top: 2, left: 2,
-                    padding: '1px 3px', borderRadius: 3,
-                    background: 'var(--danger)', color: 'white',
-                    fontSize: 11, fontWeight: 700, lineHeight: 1, pointerEvents: 'none',
-                  }}>5MB</span>
-                )}
-                <button
-                  type="button"
-                  onClick={() => insertRefTag(idx)}
-                  title={`点击在 Prompt 中插入 @图片${idx + 1}`}
+          <div
+            onDragOver={handleRefStripDragOver}
+            onDrop={handleRefDrop}
+            style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}
+          >
+            {refImages.map((img, idx) => {
+              const isOversized = referenceFileSize(img) > MAX_REFERENCE_IMAGE_BYTES;
+              const isDraggingThis = Boolean(draggingRefId && draggingRefId === img.id);
+              const showBeforeLine = Boolean(
+                draggingRefId &&
+                draggingRefId !== img.id &&
+                refDropTarget &&
+                refDropTarget.index === idx &&
+                refDropTarget.position === 'before'
+              );
+              const showAfterLine = Boolean(
+                draggingRefId &&
+                draggingRefId !== img.id &&
+                refDropTarget &&
+                refDropTarget.index === idx &&
+                refDropTarget.position === 'after'
+              );
+              const canReorder = refImages.length > 1;
+              return (
+                <div
+                  key={img.id || idx}
+                  draggable={canReorder}
+                  onDragStart={(e) => handleRefDragStart(e, img)}
+                  onDragOver={(e) => handleRefItemDragOver(e, idx)}
+                  onDrop={handleRefDrop}
+                  onDragEnd={handleRefDragEnd}
                   style={{
-                    position: 'absolute', bottom: 2, left: 2,
-                    padding: '1px 3px', borderRadius: 4,
-                    background: 'rgba(20, 22, 40, 0.72)', color: 'white',
-                    fontSize: 11, fontWeight: 600, lineHeight: 1, cursor: 'pointer',
-                    backdropFilter: 'blur(4px)', border: 'none',
+                    position: 'relative',
+                    display: 'inline-flex',
+                    cursor: canReorder ? (draggingRefId ? 'grabbing' : 'grab') : 'default',
+                    opacity: isDraggingThis ? 0.38 : 1,
+                    transform: isDraggingThis ? 'scale(0.94)' : 'none',
+                    transition: 'opacity 120ms ease, transform 120ms ease',
+                    userSelect: 'none',
                   }}
-                >@{idx + 1}</button>
-                <button
-                  type="button"
-                  onClick={() => removeRefImage(idx)}
-                  style={{
-                    position: 'absolute', top: 0, right: 0,
-                    transform: 'translate(50%, -50%)',
-                    width: 16, height: 16, padding: 0, borderRadius: 99,
-                    background: 'var(--ink)', color: 'white',
-                    display: 'grid', placeItems: 'center',
-                    cursor: 'pointer', border: 'none',
-                  }}
-                ><I.close size={9} stroke={2.4}/></button>
-              </div>
-            ))}
+                  title={isOversized ? '超过 5MB，发送前需去掉' : (canReorder ? '拖拽可调整参考图顺序' : undefined)}
+                >
+                  {showBeforeLine && (
+                    <span style={{
+                      position: 'absolute', top: -1, bottom: -1, left: -4,
+                      width: 2.5, borderRadius: 2,
+                      background: 'var(--accent, #2563eb)',
+                      boxShadow: '0 0 0 1px rgba(255,255,255,0.85)',
+                      pointerEvents: 'none', zIndex: 3,
+                    }} />
+                  )}
+                  {showAfterLine && (
+                    <span style={{
+                      position: 'absolute', top: -1, bottom: -1, right: -4,
+                      width: 2.5, borderRadius: 2,
+                      background: 'var(--accent, #2563eb)',
+                      boxShadow: '0 0 0 1px rgba(255,255,255,0.85)',
+                      pointerEvents: 'none', zIndex: 3,
+                    }} />
+                  )}
+                  <img
+                    src={img.previewUrl}
+                    alt={`参考图${idx + 1}`}
+                    draggable={false}
+                    style={{ width: 44, height: 44, objectFit: 'cover', borderRadius: 6, border: isOversized ? '1px solid var(--danger)' : '1px solid var(--line)', pointerEvents: 'none' }}
+                  />
+                  {isOversized && (
+                    <span style={{
+                      position: 'absolute', top: 2, left: 2,
+                      padding: '1px 3px', borderRadius: 3,
+                      background: 'var(--danger)', color: 'white',
+                      fontSize: 11, fontWeight: 700, lineHeight: 1, pointerEvents: 'none',
+                    }}>5MB</span>
+                  )}
+                  <button
+                    type="button"
+                    draggable={false}
+                    onMouseDown={(e) => e.stopPropagation()}
+                    onClick={() => insertRefTag(idx)}
+                    title={`点击在 Prompt 中插入 @图片${idx + 1}`}
+                    style={{
+                      position: 'absolute', bottom: 2, left: 2,
+                      padding: '1px 3px', borderRadius: 4,
+                      background: 'rgba(20, 22, 40, 0.72)', color: 'white',
+                      fontSize: 11, fontWeight: 600, lineHeight: 1, cursor: 'pointer',
+                      backdropFilter: 'blur(4px)', border: 'none',
+                    }}
+                  >@{idx + 1}</button>
+                  <button
+                    type="button"
+                    draggable={false}
+                    onMouseDown={(e) => e.stopPropagation()}
+                    onClick={() => removeRefImage(idx)}
+                    style={{
+                      position: 'absolute', top: 0, right: 0,
+                      transform: 'translate(50%, -50%)',
+                      width: 16, height: 16, padding: 0, borderRadius: 99,
+                      background: 'var(--ink)', color: 'white',
+                      display: 'grid', placeItems: 'center',
+                      cursor: 'pointer', border: 'none',
+                    }}
+                  ><I.close size={9} stroke={2.4}/></button>
+                </div>
+              );
+            })}
             <span style={{ fontSize: 11, color: 'var(--ink-3)' }}>{refImages.length}/{MAX_REFERENCE_IMAGES}</span>
           </div>
         )}
