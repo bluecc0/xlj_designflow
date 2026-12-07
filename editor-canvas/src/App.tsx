@@ -153,6 +153,7 @@ export function App() {
   const mousePosRef = useRef<{ x: number; y: number } | null>(null)
   const snapshotHydratedRef = useRef(false)
   const pendingSystemCopyRef = useRef<CanvasClipboardPayload | null>(null)
+  const systemClipboardWrittenRef = useRef(false)
   const pendingHostCommandsRef = useRef<any[]>([])
   const isConflictRef = useRef(false)
   const isResolvingConflictRef = useRef(false)
@@ -792,12 +793,30 @@ export function App() {
 
   const writeCanvasClipboardToSystem = useCallback((payload: CanvasClipboardPayload) => {
     pendingSystemCopyRef.current = payload
+    systemClipboardWrittenRef.current = false
+    const prevActive = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    const textarea = document.createElement('textarea')
+    textarea.value = ' '
+    textarea.setAttribute('readonly', '')
+    textarea.style.position = 'fixed'
+    textarea.style.left = '-9999px'
+    textarea.style.top = '-9999px'
+    textarea.style.opacity = '0'
+    document.body.appendChild(textarea)
     try {
+      textarea.focus({ preventScroll: true })
+      textarea.select()
       document.execCommand('copy')
     } catch {
       // 忽略系统剪贴板写入失败，仍可使用内存剪贴板在画板间粘贴
     } finally {
       pendingSystemCopyRef.current = null
+      textarea.remove()
+      if (prevActive && prevActive.isConnected) {
+        try {
+          prevActive.focus({ preventScroll: true })
+        } catch {}
+      }
     }
   }, [])
 
@@ -810,6 +829,7 @@ export function App() {
         clipboardEvent.preventDefault()
         clipboardEvent.clipboardData.setData(CANVAS_CLIPBOARD_MIME, serialized)
         clipboardEvent.clipboardData.setData('text/plain', '')
+        systemClipboardWrittenRef.current = true
       } else {
         writeCanvasClipboardToSystem(payload)
       }
@@ -933,7 +953,17 @@ export function App() {
       // 复制到画布剪贴板（支持跨画板粘贴）
       if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && (e.key === 'c' || e.key === 'C')) {
         const hasDomSelection = Boolean(window.getSelection()?.toString())
-        if (!hasDomSelection && selectedIds.length > 0 && !quickEditImage && !importModalState.visible && !propertiesModalImage && !compareImages) {
+        if (
+          !hasDomSelection &&
+          selectedIds.length > 0 &&
+          !quickEditImage &&
+          !importModalState.visible &&
+          !propertiesModalImage &&
+          !compareImages &&
+          !(publishInspirationImages && publishInspirationImages.length > 0) &&
+          !outpaintingImageId &&
+          !useTeamStore.getState().switching
+        ) {
           e.preventDefault()
           handleCopySelected()
           return
@@ -1036,6 +1066,19 @@ export function App() {
       mousePosRef.current = null
     }
 
+    const isCanvasClipboardBlocked = () =>
+      Boolean(
+        outfitImage ||
+          viewAngleImage ||
+          quickEditImage ||
+          importModalState.visible ||
+          propertiesModalImage ||
+          compareImages ||
+          (publishInspirationImages && publishInspirationImages.length > 0) ||
+          outpaintingImageId ||
+          useTeamStore.getState().switching,
+      )
+
     // 剪贴板复制处理（支持 Ctrl+C 与右键复制写入自定义画布数据）
     const onCopyWindow = (e: ClipboardEvent) => {
       if (pendingSystemCopyRef.current && e.clipboardData) {
@@ -1045,10 +1088,11 @@ export function App() {
           serializeClipboardPayload(pendingSystemCopyRef.current),
         )
         e.clipboardData.setData('text/plain', '')
+        systemClipboardWrittenRef.current = true
         return
       }
       if (!snapshotHydratedRef.current) return
-      if (outfitImage || viewAngleImage || quickEditImage || importModalState.visible || propertiesModalImage || compareImages) {
+      if (isCanvasClipboardBlocked()) {
         return
       }
       const target = e.target as HTMLElement | null
@@ -1064,7 +1108,7 @@ export function App() {
     // 剪贴板粘贴图片处理
     const onPasteWindow = async (e: ClipboardEvent) => {
       if (!snapshotHydratedRef.current) return
-      if (outfitImage || viewAngleImage || quickEditImage || importModalState.visible || propertiesModalImage || compareImages) {
+      if (isCanvasClipboardBlocked()) {
         return
       }
       const target = e.target as HTMLElement | null
@@ -1176,8 +1220,13 @@ export function App() {
         return
       }
 
-      // 3. 兜底：当系统剪贴板没有外部图片或文本时，使用画布内存剪贴板
-      if (!isInput && imageFiles.length === 0 && !text && useCanvasStore.getState().clipboard) {
+      // 3. 兜底：系统剪贴板无外部图片文件/图片 URL 时，若剪贴板为空或上次未能写入系统剪贴板，则回落到画布内存剪贴板
+      if (
+        !isInput &&
+        imageFiles.length === 0 &&
+        (!text || !systemClipboardWrittenRef.current) &&
+        useCanvasStore.getState().clipboard
+      ) {
         e.preventDefault()
         e.stopPropagation()
         handlePasteCanvasPayload(null)
@@ -1208,6 +1257,8 @@ export function App() {
     importModalState.visible,
     propertiesModalImage,
     compareImages,
+    publishInspirationImages,
+    outpaintingImageId,
     selectedIds,
     selectedType,
     images,

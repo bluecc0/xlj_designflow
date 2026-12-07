@@ -5,6 +5,7 @@ export const CANVAS_CLIPBOARD_MIME = 'application/x-designflow-canvas'
 export interface CanvasClipboardPayload {
   kind: 'designflow-canvas-clipboard'
   version: 1
+  copyId: string
   sourcePageId: string
   sourceCanvasKey: string
   frames: CanvasFrame[]
@@ -35,6 +36,19 @@ function makeId(prefix: string): string {
   return `${prefix}-${Math.random().toString(36).slice(2, 10)}`
 }
 
+export function createClipboardCopyId(): string {
+  return `copy-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
+}
+
+function stripTransientLayoutMeta(meta: CanvasImage['meta']): CanvasImage['meta'] {
+  if (!meta || typeof meta !== 'object') return meta
+  const next = { ...meta }
+  delete next.designflowLayoutOrder
+  delete next.designflowLayoutAnchorX
+  delete next.designflowLayoutAnchorY
+  return next
+}
+
 export function serializeClipboardPayload(payload: CanvasClipboardPayload): string {
   return JSON.stringify(payload)
 }
@@ -52,6 +66,7 @@ export function parseClipboardPayload(raw: string | null | undefined): CanvasCli
     return {
       kind: 'designflow-canvas-clipboard',
       version: 1,
+      copyId: typeof data.copyId === 'string' && data.copyId ? data.copyId : createClipboardCopyId(),
       sourcePageId: typeof data.sourcePageId === 'string' ? data.sourcePageId : '',
       sourceCanvasKey: typeof data.sourceCanvasKey === 'string' ? data.sourceCanvasKey : 'personal',
       frames,
@@ -136,6 +151,7 @@ export function computePastedItems(
       frameId: mappedFrameId,
       x: Math.round(cloned.x + dx),
       y: Math.round(cloned.y + dy),
+      meta: stripTransientLayoutMeta(cloned.meta),
     }
   })
 

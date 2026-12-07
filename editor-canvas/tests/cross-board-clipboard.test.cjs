@@ -207,3 +207,92 @@ test('剪贴板序列化与反序列化校验', () => {
     null,
   )
 })
+
+test('经 JSON 反序列化后的新对象连续粘贴：同画板与跨画板均按 30px 递增偏移', () => {
+  state().setSelected(['img-2'], 'image')
+  const payload = state().copySelected('personal')
+  const raw = serializeClipboardPayload(payload)
+
+  // 同画板：每次传入全新反序列化对象（模拟真实 Ctrl+V）
+  state().pasteClipboard({ payload: parseClipboardPayload(raw), targetCanvasKey: 'personal' })
+  state().pasteClipboard({ payload: parseClipboardPayload(raw), targetCanvasKey: 'personal' })
+
+  const sameBoardPasted = state().images.filter(
+    (im) => im.pageId === 'page-1' && im.id !== 'img-1' && im.id !== 'img-2',
+  )
+  assert.equal(sameBoardPasted.length, 2)
+  assert.equal(sameBoardPasted[0].x, 490)
+  assert.equal(sameBoardPasted[0].y, 150)
+  assert.equal(sameBoardPasted[1].x, 520)
+  assert.equal(sameBoardPasted[1].y, 180)
+
+  // 跨画板：每次传入全新反序列化对象，围绕视口中心按 30px 递增级联偏移
+  state().switchPage('page-2')
+  state().pasteClipboard({
+    payload: parseClipboardPayload(raw),
+    targetCanvasKey: 'personal',
+    targetCenter: { x: 500, y: 500 },
+  })
+  state().pasteClipboard({
+    payload: parseClipboardPayload(raw),
+    targetCanvasKey: 'personal',
+    targetCenter: { x: 500, y: 500 },
+  })
+
+  const crossBoardPasted = state().images.filter((im) => im.pageId === 'page-2')
+  assert.equal(crossBoardPasted.length, 2)
+  assert.equal(crossBoardPasted[0].x, 350)
+  assert.equal(crossBoardPasted[0].y, 300)
+  assert.equal(crossBoardPasted[1].x, 380)
+  assert.equal(crossBoardPasted[1].y, 330)
+})
+
+test('copySelectedToPage 不覆写已有剪贴板内容和粘贴计数', () => {
+  state().setSelected(['img-1'], 'image')
+  const originalClipboard = state().copySelected('personal')
+  state().pasteClipboard({ targetCanvasKey: 'personal' })
+  assert.equal(state().clipboardPasteCount, 1)
+
+  state().setSelected(['img-2'], 'image')
+  const res = state().copySelectedToPage('page-2')
+  assert.ok(res)
+  assert.equal(state().clipboard.copyId, originalClipboard.copyId)
+  assert.equal(state().clipboard.images[0].id, 'img-1')
+  assert.equal(state().clipboardPasteCount, 1)
+})
+
+test('粘贴图片时清理源画板的流式排版锚点与序号，保留其他元数据', () => {
+  useCanvasStore.setState((s) => ({
+    images: s.images.map((im) =>
+      im.id === 'img-1'
+        ? {
+            ...im,
+            meta: {
+              ...im.meta,
+              model: 'gpt-image-2.6',
+              designflowLayoutOrder: 7,
+              designflowLayoutAnchorX: 5000,
+              designflowLayoutAnchorY: 3200,
+              designflowOriginalWidth: 1024,
+              designflowOriginalHeight: 1536,
+            },
+          }
+        : im,
+    ),
+  }))
+
+  state().setSelected(['img-1'], 'image')
+  state().copySelected('personal')
+  state().switchPage('page-2')
+  state().pasteClipboard({ targetCanvasKey: 'personal', targetCenter: { x: 500, y: 500 } })
+
+  const pasted = state().images.find((im) => im.pageId === 'page-2')
+  assert.ok(pasted)
+  assert.equal(pasted.meta.prompt, 'prompt-img-1')
+  assert.equal(pasted.meta.model, 'gpt-image-2.6')
+  assert.equal(pasted.meta.designflowOriginalWidth, 1024)
+  assert.equal(pasted.meta.designflowOriginalHeight, 1536)
+  assert.equal('designflowLayoutOrder' in pasted.meta, false)
+  assert.equal('designflowLayoutAnchorX' in pasted.meta, false)
+  assert.equal('designflowLayoutAnchorY' in pasted.meta, false)
+})

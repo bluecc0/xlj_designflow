@@ -4,6 +4,7 @@ import { useHistoryStore } from './historyStore'
 import { getTextBoundingBox } from '../utils/textBounds'
 import {
   computePastedItems,
+  createClipboardCopyId,
   getPayloadBounds,
   type CanvasClipboardPayload,
 } from '../utils/canvasClipboard'
@@ -504,6 +505,49 @@ function withMutation<T extends Partial<CanvasState>>(
     isDirty: true,
     editSequence: (s.editSequence || 0) + 1,
     lastSaveIntent: intent === 'user_delete' ? 'user_delete' : (patch.lastSaveIntent || s.lastSaveIntent || 'update'),
+  }
+}
+
+function buildClipboardPayloadFromSelection(
+  state: Pick<CanvasState, 'selectedIds' | 'selectedType' | 'frames' | 'images' | 'texts' | 'activePageId'>,
+  sourceCanvasKey: string,
+): CanvasClipboardPayload | null {
+  const { selectedIds, selectedType, frames, images, texts, activePageId } = state
+  if (selectedIds.length === 0 || !selectedType) return null
+  const idSet = new Set(selectedIds)
+  const clone = <T,>(value: T): T => JSON.parse(JSON.stringify(value))
+
+  let copiedFrames: CanvasFrame[] = []
+  let copiedImages: CanvasImage[] = []
+  let copiedTexts: CanvasText[] = []
+
+  if (selectedType === 'frame') {
+    copiedFrames = frames.filter((f) => idSet.has(f.id) && f.pageId === activePageId).map(clone)
+    const frameIdSet = new Set(copiedFrames.map((f) => f.id))
+    copiedImages = images.filter((im) => im.frameId && frameIdSet.has(im.frameId)).map(clone)
+    copiedTexts = texts.filter((t) => t.frameId && frameIdSet.has(t.frameId)).map(clone)
+  } else if (selectedType === 'mixed') {
+    copiedImages = images.filter((im) => idSet.has(im.id) && im.pageId === activePageId).map(clone)
+    copiedTexts = texts.filter((t) => idSet.has(t.id) && t.pageId === activePageId).map(clone)
+  } else if (selectedType === 'image') {
+    copiedImages = images.filter((im) => idSet.has(im.id) && im.pageId === activePageId).map(clone)
+  } else if (selectedType === 'text') {
+    copiedTexts = texts.filter((t) => idSet.has(t.id) && t.pageId === activePageId).map(clone)
+  }
+
+  if (copiedFrames.length === 0 && copiedImages.length === 0 && copiedTexts.length === 0) {
+    return null
+  }
+
+  return {
+    kind: 'designflow-canvas-clipboard',
+    version: 1,
+    copyId: createClipboardCopyId(),
+    sourcePageId: activePageId,
+    sourceCanvasKey,
+    frames: copiedFrames,
+    images: copiedImages,
+    texts: copiedTexts,
   }
 }
 
@@ -1149,42 +1193,8 @@ export const useCanvasStore = create<CanvasState>((set, get) => ({
   },
 
   copySelected: (sourceCanvasKey = 'personal') => {
-    const { selectedIds, selectedType, frames, images, texts, activePageId } = get()
-    if (selectedIds.length === 0 || !selectedType) return null
-    const idSet = new Set(selectedIds)
-    const clone = <T,>(value: T): T => JSON.parse(JSON.stringify(value))
-
-    let copiedFrames: CanvasFrame[] = []
-    let copiedImages: CanvasImage[] = []
-    let copiedTexts: CanvasText[] = []
-
-    if (selectedType === 'frame') {
-      copiedFrames = frames.filter((f) => idSet.has(f.id) && f.pageId === activePageId).map(clone)
-      const frameIdSet = new Set(copiedFrames.map((f) => f.id))
-      copiedImages = images.filter((im) => im.frameId && frameIdSet.has(im.frameId)).map(clone)
-      copiedTexts = texts.filter((t) => t.frameId && frameIdSet.has(t.frameId)).map(clone)
-    } else if (selectedType === 'mixed') {
-      copiedImages = images.filter((im) => idSet.has(im.id) && im.pageId === activePageId).map(clone)
-      copiedTexts = texts.filter((t) => idSet.has(t.id) && t.pageId === activePageId).map(clone)
-    } else if (selectedType === 'image') {
-      copiedImages = images.filter((im) => idSet.has(im.id) && im.pageId === activePageId).map(clone)
-    } else if (selectedType === 'text') {
-      copiedTexts = texts.filter((t) => idSet.has(t.id) && t.pageId === activePageId).map(clone)
-    }
-
-    if (copiedFrames.length === 0 && copiedImages.length === 0 && copiedTexts.length === 0) {
-      return null
-    }
-
-    const payload: CanvasClipboardPayload = {
-      kind: 'designflow-canvas-clipboard',
-      version: 1,
-      sourcePageId: activePageId,
-      sourceCanvasKey,
-      frames: copiedFrames,
-      images: copiedImages,
-      texts: copiedTexts,
-    }
+    const payload = buildClipboardPayloadFromSelection(get(), sourceCanvasKey)
+    if (!payload) return null
 
     set({
       clipboard: payload,
@@ -1203,9 +1213,11 @@ export const useCanvasStore = create<CanvasState>((set, get) => ({
     const targetCanvasKey = options.targetCanvasKey ?? 'personal'
     const targetPageId = state.activePageId
     const targetKey = `${targetCanvasKey}:${targetPageId}`
-    const usingSameInternalPayload = !options.payload || options.payload === state.clipboard
+    const isSameCopy =
+      !options.payload ||
+      (Boolean(state.clipboard?.copyId) && options.payload.copyId === state.clipboard?.copyId)
     const nextPasteCount =
-      usingSameInternalPayload && state.clipboardLastTargetKey === targetKey
+      isSameCopy && state.clipboardLastTargetKey === targetKey
         ? state.clipboardPasteCount + 1
         : 1
 
@@ -1246,7 +1258,7 @@ export const useCanvasStore = create<CanvasState>((set, get) => ({
     const targetPage = state.pages.find((p) => p.id === targetPageId && !p.archived)
     if (!targetPage) return null
 
-    const payload = state.copySelected('personal')
+    const payload = buildClipboardPayloadFromSelection(state, 'personal')
     if (!payload) return null
 
     let resolvedCenter = targetCenter
