@@ -17,6 +17,12 @@ import {
 import { TextShape } from './components/TextShape'
 import { SelectionOverlay } from './components/SelectionOverlay'
 import { getTextBoundingBox } from './utils/textBounds'
+import {
+  CANVAS_CLIPBOARD_MIME,
+  parseClipboardPayload,
+  serializeClipboardPayload,
+  type CanvasClipboardPayload,
+} from './utils/canvasClipboard'
 import { CanvasZoomBar } from './components/CanvasZoomBar'
 import { Minimap } from './components/Minimap'
 import { TopBar } from './components/TopBar'
@@ -117,6 +123,9 @@ export function App() {
     clearSelection,
     deleteSelected,
     duplicateSelected,
+    copySelected,
+    pasteClipboard,
+    copySelectedToPage,
     selectAll,
     createPage,
     renamePage,
@@ -143,6 +152,8 @@ export function App() {
   const lastMousePosRef = useRef({ x: 0, y: 0 })
   const mousePosRef = useRef<{ x: number; y: number } | null>(null)
   const snapshotHydratedRef = useRef(false)
+  const pendingSystemCopyRef = useRef<CanvasClipboardPayload | null>(null)
+  const systemClipboardWrittenRef = useRef(false)
   const pendingHostCommandsRef = useRef<any[]>([])
   const isConflictRef = useRef(false)
   const isResolvingConflictRef = useRef(false)
@@ -759,6 +770,122 @@ export function App() {
     [viewAngleImage, placeOutfitResult, updateOutfitTask, dismissOutfitTask]
   )
 
+  const getCurrentCanvasKey = useCallback(() => {
+    const src = useTeamStore.getState().source
+    return src.kind === 'team' ? `team:${src.id}` : 'personal'
+  }, [])
+
+  const formatClipboardSummary = useCallback(
+    (counts: { imageCount: number; textCount: number; frameCount: number; count: number }) => {
+      if (counts.frameCount > 0 && counts.imageCount === 0 && counts.textCount === 0) {
+        return `${counts.frameCount} 个画板`
+      }
+      if (counts.imageCount > 0 && counts.textCount === 0 && counts.frameCount === 0) {
+        return `${counts.imageCount} 张图片`
+      }
+      if (counts.textCount > 0 && counts.imageCount === 0 && counts.frameCount === 0) {
+        return `${counts.textCount} 段文本`
+      }
+      return `${counts.count} 个元素`
+    },
+    [],
+  )
+
+  const writeCanvasClipboardToSystem = useCallback((payload: CanvasClipboardPayload) => {
+    pendingSystemCopyRef.current = payload
+    systemClipboardWrittenRef.current = false
+    const prevActive = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    const textarea = document.createElement('textarea')
+    textarea.value = ' '
+    textarea.setAttribute('readonly', '')
+    textarea.style.position = 'fixed'
+    textarea.style.left = '-9999px'
+    textarea.style.top = '-9999px'
+    textarea.style.opacity = '0'
+    document.body.appendChild(textarea)
+    try {
+      textarea.focus({ preventScroll: true })
+      textarea.select()
+      document.execCommand('copy')
+    } catch {
+      // 忽略系统剪贴板写入失败，仍可使用内存剪贴板在画板间粘贴
+    } finally {
+      pendingSystemCopyRef.current = null
+      textarea.remove()
+      if (prevActive && prevActive.isConnected) {
+        try {
+          prevActive.focus({ preventScroll: true })
+        } catch {}
+      }
+    }
+  }, [])
+
+  const handleCopySelected = useCallback(
+    (clipboardEvent?: ClipboardEvent) => {
+      const payload = copySelected(getCurrentCanvasKey())
+      if (!payload) return false
+      const serialized = serializeClipboardPayload(payload)
+      if (clipboardEvent?.clipboardData) {
+        clipboardEvent.preventDefault()
+        clipboardEvent.clipboardData.setData(CANVAS_CLIPBOARD_MIME, serialized)
+        clipboardEvent.clipboardData.setData('text/plain', '')
+        systemClipboardWrittenRef.current = true
+      } else {
+        writeCanvasClipboardToSystem(payload)
+      }
+      const label = formatClipboardSummary({
+        imageCount: payload.images.length,
+        textCount: payload.texts.length,
+        frameCount: payload.frames.length,
+        count: payload.images.length + payload.texts.length + payload.frames.length,
+      })
+      feedback.show(`已复制 ${label}，可切换画板粘贴`, { tone: 'ok', key: 'canvas-clipboard' })
+      return true
+    },
+    [copySelected, formatClipboardSummary, getCurrentCanvasKey, writeCanvasClipboardToSystem],
+  )
+
+  const handlePasteCanvasPayload = useCallback(
+    (payload: CanvasClipboardPayload | null, explicitTargetCenter?: { x: number; y: number } | null) => {
+      const effectivePayload = payload ?? useCanvasStore.getState().clipboard
+      if (!effectivePayload) return false
+      const targetCanvasKey = getCurrentCanvasKey()
+      const currentPageId = useCanvasStore.getState().activePageId
+      const isCrossBoard =
+        effectivePayload.sourcePageId !== currentPageId ||
+        effectivePayload.sourceCanvasKey !== targetCanvasKey
+
+      let targetCenter = explicitTargetCenter ?? null
+      if (!targetCenter && isCrossBoard) {
+        targetCenter = screenToCanvas({
+          x: window.innerWidth / 2,
+          y: window.innerHeight / 2,
+        })
+      }
+
+      const result = pasteClipboard({
+        payload: effectivePayload,
+        targetCanvasKey,
+        targetCenter,
+      })
+      if (!result) return false
+      const label = formatClipboardSummary(result)
+      feedback.show(`已粘贴 ${label}`, { tone: 'ok', key: 'canvas-clipboard' })
+      return true
+    },
+    [formatClipboardSummary, getCurrentCanvasKey, pasteClipboard, screenToCanvas],
+  )
+
+  const handleCopyToPage = useCallback(
+    (targetPageId: string) => {
+      const result = copySelectedToPage(targetPageId)
+      if (!result) return
+      const label = formatClipboardSummary(result)
+      feedback.show(`已复制 ${label} 到「${result.targetPageName}」`, { tone: 'ok', key: 'canvas-clipboard' })
+    },
+    [copySelectedToPage, formatClipboardSummary],
+  )
+
   // 1. 快捷键监听
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -821,6 +948,26 @@ export function App() {
         const doc = getDocument()
         const next = redo(doc)
         if (next) restoreHistoryDocument(next)
+      }
+
+      // 复制到画布剪贴板（支持跨画板粘贴）
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && (e.key === 'c' || e.key === 'C')) {
+        const hasDomSelection = Boolean(window.getSelection()?.toString())
+        if (
+          !hasDomSelection &&
+          selectedIds.length > 0 &&
+          !quickEditImage &&
+          !importModalState.visible &&
+          !propertiesModalImage &&
+          !compareImages &&
+          !(publishInspirationImages && publishInspirationImages.length > 0) &&
+          !outpaintingImageId &&
+          !useTeamStore.getState().switching
+        ) {
+          e.preventDefault()
+          handleCopySelected()
+          return
+        }
       }
 
       // 复制
@@ -919,9 +1066,51 @@ export function App() {
       mousePosRef.current = null
     }
 
+    const isCanvasClipboardBlocked = () =>
+      Boolean(
+        outfitImage ||
+          viewAngleImage ||
+          quickEditImage ||
+          importModalState.visible ||
+          propertiesModalImage ||
+          compareImages ||
+          (publishInspirationImages && publishInspirationImages.length > 0) ||
+          outpaintingImageId ||
+          useTeamStore.getState().switching,
+      )
+
+    // 剪贴板复制处理（支持 Ctrl+C 与右键复制写入自定义画布数据）
+    const onCopyWindow = (e: ClipboardEvent) => {
+      if (pendingSystemCopyRef.current && e.clipboardData) {
+        e.preventDefault()
+        e.clipboardData.setData(
+          CANVAS_CLIPBOARD_MIME,
+          serializeClipboardPayload(pendingSystemCopyRef.current),
+        )
+        e.clipboardData.setData('text/plain', '')
+        systemClipboardWrittenRef.current = true
+        return
+      }
+      if (!snapshotHydratedRef.current) return
+      if (isCanvasClipboardBlocked()) {
+        return
+      }
+      const target = e.target as HTMLElement | null
+      const isInput =
+        target &&
+        (['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName) || target.isContentEditable)
+      if (isInput) return
+      if (window.getSelection()?.toString()) return
+      if (selectedIds.length === 0) return
+      handleCopySelected(e)
+    }
+
     // 剪贴板粘贴图片处理
     const onPasteWindow = async (e: ClipboardEvent) => {
       if (!snapshotHydratedRef.current) return
+      if (isCanvasClipboardBlocked()) {
+        return
+      }
       const target = e.target as HTMLElement | null
       const isInput =
         target &&
@@ -929,6 +1118,16 @@ export function App() {
 
       const clipboardData = e.clipboardData
       if (!clipboardData) return
+
+      // 0. 优先处理画布内复制的跨画板元素数据
+      const canvasClipboardRaw = clipboardData.getData(CANVAS_CLIPBOARD_MIME)
+      const canvasPayload = parseClipboardPayload(canvasClipboardRaw)
+      if (canvasPayload && !isInput) {
+        e.preventDefault()
+        e.stopPropagation()
+        handlePasteCanvasPayload(canvasPayload)
+        return
+      }
 
       const items = Array.from(clipboardData.items || [])
       const files = Array.from(clipboardData.files || [])
@@ -1018,6 +1217,19 @@ export function App() {
           notifyError('这张图片暂时无法读取，请检查链接，或保存图片后重新上传。')
         }
         img.src = text
+        return
+      }
+
+      // 3. 兜底：系统剪贴板无外部图片文件/图片 URL 时，若剪贴板为空或上次未能写入系统剪贴板，则回落到画布内存剪贴板
+      if (
+        !isInput &&
+        imageFiles.length === 0 &&
+        (!text || !systemClipboardWrittenRef.current) &&
+        useCanvasStore.getState().clipboard
+      ) {
+        e.preventDefault()
+        e.stopPropagation()
+        handlePasteCanvasPayload(null)
       }
     }
 
@@ -1025,6 +1237,7 @@ export function App() {
     window.addEventListener('mouseup', onMouseUpWindow)
     window.addEventListener('blur', onBlurWindow)
     window.addEventListener('mouseleave', onMouseLeaveWindow)
+    window.addEventListener('copy', onCopyWindow)
     window.addEventListener('paste', onPasteWindow)
 
     return () => {
@@ -1034,16 +1247,25 @@ export function App() {
       window.removeEventListener('mouseup', onMouseUpWindow)
       window.removeEventListener('blur', onBlurWindow)
       window.removeEventListener('mouseleave', onMouseLeaveWindow)
+      window.removeEventListener('copy', onCopyWindow)
       window.removeEventListener('paste', onPasteWindow)
     }
   }, [
     outfitImage,
     viewAngleImage,
+    quickEditImage,
+    importModalState.visible,
+    propertiesModalImage,
+    compareImages,
+    publishInspirationImages,
+    outpaintingImageId,
     selectedIds,
     selectedType,
     images,
     deleteSelected,
     duplicateSelected,
+    handleCopySelected,
+    handlePasteCanvasPayload,
     selectAll,
     setSpacePressed,
     setIsPanning,
@@ -2238,6 +2460,13 @@ export function App() {
         onPublishInspiration={(imgs) => {
           if (imgs.length > 0) setPublishInspirationImages(imgs)
         }}
+        onCopySelected={() => {
+          handleCopySelected()
+        }}
+        onPasteAt={(canvasPos) => {
+          handlePasteCanvasPayload(null, canvasPos)
+        }}
+        onCopyToPage={handleCopyToPage}
       />
 
       {/* 导入产品图输入弹窗 */}

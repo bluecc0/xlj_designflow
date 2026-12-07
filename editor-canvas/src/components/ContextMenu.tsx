@@ -1,6 +1,9 @@
 import React, { memo, useEffect, useRef, useState } from 'react'
 import {
   ExternalLink,
+  Copy,
+  ClipboardPaste,
+  FolderInput,
   Files,
   Trash2,
   ChevronRight,
@@ -31,6 +34,7 @@ import {
   Download,
 } from 'lucide-react'
 import { useCanvasStore } from '../store/canvasStore'
+import { useTeamStore } from '../store/teamStore'
 import { useViewportStore } from '../store/viewportStore'
 import type { CanvasImage } from '../types'
 import { getOriginalImageViewerUrl } from '../utils/imageViewer'
@@ -54,6 +58,9 @@ interface Props {
   onOpenOutfitChange?: (image: CanvasImage) => void
   onOpenViewAngle?: (image: CanvasImage) => void
   onPublishInspiration?: (images: CanvasImage[]) => void
+  onCopySelected?: () => void
+  onPasteAt?: (canvasPos: { x: number; y: number }) => void
+  onCopyToPage?: (targetPageId: string) => void
 }
 
 const isMac = typeof navigator !== 'undefined' && navigator.platform.toUpperCase().indexOf('MAC') >= 0
@@ -69,6 +76,9 @@ export const ContextMenu = memo(function ContextMenu({
   onOpenOutfitChange,
   onOpenViewAngle,
   onPublishInspiration,
+  onCopySelected,
+  onPasteAt,
+  onCopyToPage,
 }: Props) {
   const menuRef = useRef<HTMLDivElement>(null)
   const [activeSubmenu, setActiveSubmenu] = useState<string | null>(null)
@@ -77,7 +87,10 @@ export const ContextMenu = memo(function ContextMenu({
   const selectedType = useCanvasStore((s) => s.selectedType)
   const images = useCanvasStore((s) => s.images)
   const frames = useCanvasStore((s) => s.frames)
+  const pages = useCanvasStore((s) => s.pages)
   const activePageId = useCanvasStore((s) => s.activePageId)
+  const clipboard = useCanvasStore((s) => s.clipboard)
+  const source = useTeamStore((s) => s.source)
 
   const deleteSelected = useCanvasStore((s) => s.deleteSelected)
   const duplicateSelected = useCanvasStore((s) => s.duplicateSelected)
@@ -104,7 +117,10 @@ export const ContextMenu = memo(function ContextMenu({
         onClose()
       }
     }
-    const handleScrollOrWheel = () => onClose()
+    const handleScrollOrWheel = (e: WheelEvent) => {
+      if (menuRef.current && menuRef.current.contains(e.target as Node)) return
+      onClose()
+    }
     document.addEventListener('mousedown', handleClick)
     window.addEventListener('wheel', handleScrollOrWheel, { passive: true })
     return () => {
@@ -117,8 +133,8 @@ export const ContextMenu = memo(function ContextMenu({
 
   // 边界防溢出计算
   const menuWidth = 196
-  // 单图菜单含快捷编辑 / AI 换装 / 属性，比通用菜单更高
-  const menuHeight = selectedType === 'image' && selectedIds.length === 1 ? 368 : 256
+  // 单图菜单含快捷编辑 / AI 换装 / 属性 / 复制到画板，比通用菜单更高
+  const menuHeight = selectedType === 'image' && selectedIds.length === 1 ? 428 : 316
   const winW = window.innerWidth
   const winH = window.innerHeight
 
@@ -133,6 +149,10 @@ export const ContextMenu = memo(function ContextMenu({
   const singleFrame = selectedType === 'frame' && selectedIds.length === 1
     ? frames.find((f) => f.id === selectedIds[0]) || null
     : null
+  const otherPersonalPages =
+    source.kind === 'personal'
+      ? pages.filter((p) => !p.archived && p.id !== activePageId)
+      : []
 
   // 创建画板
   const handleCreateFrame = (w = 1080, h = 1080) => {
@@ -257,6 +277,92 @@ export const ContextMenu = memo(function ContextMenu({
               <ExternalLink size={14} color="#687083" strokeWidth={1.8} style={{ pointerEvents: 'none' }} />
               <span style={{ flex: 1 }}>查看原图</span>
             </a>
+          )}
+          {onCopySelected && (
+            <div
+              data-action="copy-selected"
+              onClick={() => {
+                onCopySelected()
+                onClose()
+              }}
+              style={menuItemStyle}
+              onMouseEnter={(e) => (e.currentTarget.style.backgroundColor = '#f1f4f8')}
+              onMouseLeave={(e) => (e.currentTarget.style.backgroundColor = 'transparent')}
+            >
+              <Copy size={14} color="#687083" strokeWidth={1.8} style={{ pointerEvents: 'none' }} />
+              <span style={{ flex: 1 }}>复制</span>
+              <span style={shortcutStyle}>{MOD}C</span>
+            </div>
+          )}
+          {onCopyToPage && otherPersonalPages.length > 0 && (
+            <div
+              onMouseEnter={() => setActiveSubmenu('copy-to-page')}
+              onMouseLeave={() => setActiveSubmenu(null)}
+              style={{ position: 'relative' }}
+            >
+              <div
+                data-action="copy-to-page"
+                style={{
+                  ...menuItemStyle,
+                  backgroundColor: activeSubmenu === 'copy-to-page' ? '#f1f4f8' : 'transparent',
+                }}
+              >
+                <FolderInput size={14} color="#687083" strokeWidth={1.8} style={{ pointerEvents: 'none' }} />
+                <span style={{ flex: 1 }}>复制到画板</span>
+                <ChevronRight size={13} color="#949dae" style={{ pointerEvents: 'none' }} />
+              </div>
+
+              {activeSubmenu === 'copy-to-page' && (
+                <div
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onMouseUp={(e) => e.stopPropagation()}
+                  onClick={(e) => e.stopPropagation()}
+                  onWheel={(e) => e.stopPropagation()}
+                  style={{
+                    position: 'absolute',
+                    left: '100%',
+                    top: -5,
+                    marginLeft: 4,
+                    width: 184,
+                    maxHeight: 260,
+                    overflowY: 'auto',
+                    padding: '5px',
+                    backgroundColor: 'rgba(255, 255, 255, 0.96)',
+                    backdropFilter: 'blur(28px)',
+                    WebkitBackdropFilter: 'blur(28px)',
+                    borderRadius: 12,
+                    border: '1px solid #e5e8ee',
+                    boxShadow: '0 18px 46px rgba(20, 47, 95, 0.16)',
+                    zIndex: 1000,
+                  }}
+                >
+                  {otherPersonalPages.map((page) => (
+                    <div
+                      key={page.id}
+                      onClick={() => {
+                        onCopyToPage(page.id)
+                        onClose()
+                      }}
+                      style={menuItemStyle}
+                      onMouseEnter={(e) => (e.currentTarget.style.backgroundColor = '#f1f4f8')}
+                      onMouseLeave={(e) => (e.currentTarget.style.backgroundColor = 'transparent')}
+                      title={page.name}
+                    >
+                      <span
+                        style={{
+                          flex: 1,
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          whiteSpace: 'nowrap',
+                        }}
+                      >
+                        {page.name}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
           )}
           <div
             onClick={() => {
@@ -703,6 +809,29 @@ export const ContextMenu = memo(function ContextMenu({
       ) : (
         /* ─── 空白画布菜单项 ─── */
         <>
+          {/* 粘贴画布剪贴板内容 */}
+          {clipboard && onPasteAt && (
+            <>
+              <div
+                data-action="paste-clipboard"
+                onClick={(e) => {
+                  e.stopPropagation()
+                  const pt = screenToCanvas({ x: menuState.x, y: menuState.y })
+                  onPasteAt(pt)
+                  onClose()
+                }}
+                style={menuItemStyle}
+                onMouseEnter={(e) => (e.currentTarget.style.backgroundColor = '#f1f4f8')}
+                onMouseLeave={(e) => (e.currentTarget.style.backgroundColor = 'transparent')}
+              >
+                <ClipboardPaste size={14} color="#687083" strokeWidth={1.8} style={{ pointerEvents: 'none' }} />
+                <span style={{ flex: 1 }}>粘贴</span>
+                <span style={shortcutStyle}>{MOD}V</span>
+              </div>
+              <div style={dividerStyle} />
+            </>
+          )}
+
           {/* 导入产品图 */}
           <div
             data-action="import-product"
