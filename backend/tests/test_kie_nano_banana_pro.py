@@ -68,7 +68,7 @@ class KieNanoBananaProTest(unittest.IsolatedAsyncioTestCase):
         with patch.object(ai_image, "_ai_image_client_kwargs", self._client_kwargs(transport)), \
              patch.object(ai_image, "_download_final_image", AsyncMock(return_value="/ai-images/out.png")) as download:
             result = await ai_image.generate_kie_async(
-                model="nano-banana-pro", prompt="把@图1 放到桌面上", images=[(b"img", "a.png")] * 9,
+                model="nano-banana-pro", prompt="把@图1 放到桌面上", images=[(b"img", "a.png")] * 8,
                 size="21:9", resolution="4K", user_id="u1", on_accepted=accepted.append,
             )
         uploads = [r for r in requests if r.url.path == "/api/file-stream-upload"]
@@ -85,6 +85,15 @@ class KieNanoBananaProTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(download.call_args.kwargs["image_url"], "https://files.kie.test/out.png")
         self.assertEqual(result["task_id"], "kie-task")
         self.assertEqual(result["url"], "/ai-images/out.png")
+
+    async def test_excess_references_rejected_before_upload_or_paid_submission(self):
+        requests = []
+        with patch.object(ai_image, "_ai_image_client_kwargs", self._client_kwargs(self._transport(requests))):
+            with self.assertRaisesRegex(ValueError, "不能截断参考图"):
+                await ai_image.generate_kie_async(
+                    model="nano-banana-pro", prompt="保留所有商品", images=[(b"img", "a.png")] * 9,
+                )
+        self.assertEqual(requests, [])
 
     async def test_unsupported_ratio_falls_back_to_auto(self):
         requests = []

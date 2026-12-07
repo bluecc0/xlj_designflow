@@ -92,17 +92,22 @@ async def execute_single_image_job(
     )
     if not gates.claim_action_idempotency(idem_key, deps.session_id, deps.user_id, deps.turn_id):
         await deps.bus.emit_trace("idempotency.skipped", {"key": idem_key, "index": task.index})
+        existing_job_id = store.idempotency_job_id(idem_key, deps.session_id, deps.user_id)
+        existing_job = load_ai_image_job(existing_job_id) if existing_job_id else None
         return receipts.DeliveryItemReceipt(
             index=task.index,
             label=task.label,
             status="duplicate_skipped",
             model=task.model,
             error="该图片任务已提交过，已跳过重复付费。",
+            job_id=existing_job_id or None,
+            **receipts.job_reference_details(existing_job),
         )
 
     uid = deps.user_id
     job_id = uuid.uuid4().hex
     meta: dict[str, Any] = {
+        **(extra_meta or {}),
         "source": "agent3",
         "session_id": deps.session_id,
         "turn_id": deps.turn_id,
@@ -118,14 +123,17 @@ async def execute_single_image_job(
         "quality": "auto",
         "reference_storage_job_id": job_id,
         "reference_names": [name for _data, name in task.ref_bytes],
-        "reference_image_ids": task.ref_ids,
+        "reference_image_ids": [
+            task.ref_ids[i] if i < len(task.ref_ids) else None
+            for i in range(len(task.ref_bytes))
+        ],
+        "reference_count": len(task.ref_bytes),
         "compiled_roles": task.compiled_roles,
         "isolated_action_reference_ids": task.isolated_ref_ids,
         "repair_of": task.repair_of,
         "root_id": task.root_id,
         "user_requirements": task.user_requirements,
         "plan_step_id": task.plan_step_id,
-        **(extra_meta or {}),
     }
     if task.model in gates.GPT_IMAGE_26_MODELS and not task.ref_bytes and wants_gif_output(task.compiled_prompt):
         meta["output_format"] = "gif"
@@ -180,6 +188,7 @@ async def execute_single_image_job(
                     model=task.model,
                     job_id=job_id,
                     error="生成超时，任务仍在后台处理，完成后会自动补回到会话里",
+                    **receipts.job_reference_details(job),
                 )
             progress = int((job or {}).get("progress") or 0)
             if progress != last_progress:
@@ -217,6 +226,7 @@ async def execute_single_image_job(
             model=task.model,
             job_id=job_id,
             error=err_msg,
+            **receipts.job_reference_details(job),
         )
 
     registered = receipts.create_job_artifact(job)
@@ -263,6 +273,7 @@ async def execute_single_image_job(
         url=art_url,
         model=task.model,
         job_id=job_id,
+        **receipts.job_reference_details(job),
     )
 
 
@@ -285,8 +296,9 @@ def register(agent: Agent[WorkspaceDeps, object]) -> None:
         - `model` 可选值：`gpt-image-2.6`、`gpt-image-2.5`、`gpt-image-2`、`nano-banana-pro`（香蕉 Pro）、`nano-banana-2.1`、`seedream-5-5`（即梦）；留空自动按默认模型策略选择。
         - `aspect_ratio`：常规支持 `auto/1:1/3:4/4:3/2:3/3:2/9:16/16:9/4:5/5:4`；`2:1/1:2/21:9` 仅 `seedream-5-5` 支持。
         - `resolution`：常规支持 `1K/2K/4K`；`seedream-5-5` 支持 `1K/1.5K/2K`（不支持 `4K`）。
-        - 整批共用参考图可放顶层 `references`；每张不同（如动作包或分别返修）放进各自的 `references`。
+        - 顶层 `references` 共用到每张；各张的 `references` 追加在共用图之后，绝不覆盖共用图。按 ID 去重，保留首次角色、合并备注和隔离标记。只想部分图片使用某图时，将它放入那些图片各自的 `references`。
         - 只需提供稳定图片 ID（img_xxx）和明确 `role`，系统自动编译顺序、编号和动作图隔离。
+        - 回执 `reference_image_ids` / `reference_count` 是编译后执行输入的顺序和张数；`isolated_reference_image_ids` 表示源图实际以动作隔离版本发送。null 表示来源未知；失败或待完成回执不证明上游已受理。回答用了哪些图时以回执为准，不以调用入参推测。
         """
         deps = ctx.deps
         call_id = ctx.tool_call_id or f"gen_{uuid.uuid4().hex[:10]}"
