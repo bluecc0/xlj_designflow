@@ -16,6 +16,16 @@ const DEFAULT_RATIO_OPTIONS = [
   ['9:16', '9:16'], ['16:9', '16:9'], ['5:4', '5:4'],
 ];
 const DEFAULT_RESOLUTION_OPTIONS = [['1K', '1K'], ['2K', '2K'], ['4K', '4K']];
+const CANVAS_SPEED_MIN = 0.5;
+const CANVAS_SPEED_MAX = 10.0;
+const CANVAS_SPEED_STEP = 0.1;
+const CANVAS_SPEED_DEFAULT = 1.0;
+
+const clampCanvasSpeed = function(raw) {
+  const num = Number(raw);
+  if (!Number.isFinite(num)) return CANVAS_SPEED_DEFAULT;
+  return Math.round(Math.max(CANVAS_SPEED_MIN, Math.min(CANVAS_SPEED_MAX, num)) * 10) / 10;
+};
 
 const userDisplayName = function(user) {
   // 自己界面上显示昵称，没设置就用登录名；真实姓名只给同事和管理后台看
@@ -103,6 +113,57 @@ const SettingsSelect = ({ value, options, onChange, disabled, label }) => (
   </span>
 );
 
+const SettingsSlider = ({ label, value, min, max, step, defaultValue, onChange, onCommit, disabled }) => {
+  const safeVal = clampCanvasSpeed(value);
+  const isDefault = Math.abs(safeVal - (defaultValue == null ? CANVAS_SPEED_DEFAULT : defaultValue)) < 0.05;
+  return (
+    <div style={{ display: 'flex', alignItems: 'center', gap: 8, width: 196, flexShrink: 0 }}>
+      <input
+        type="range"
+        aria-label={label}
+        min={min == null ? CANVAS_SPEED_MIN : min}
+        max={max == null ? CANVAS_SPEED_MAX : max}
+        step={step == null ? CANVAS_SPEED_STEP : step}
+        value={safeVal}
+        disabled={disabled}
+        onChange={function(e) { onChange(clampCanvasSpeed(e.target.value)); }}
+        onMouseUp={function(e) { if (onCommit) onCommit(clampCanvasSpeed(e.target.value)); }}
+        onTouchEnd={function(e) { if (onCommit) onCommit(clampCanvasSpeed(e.target.value)); }}
+        onKeyUp={function(e) { if (onCommit) onCommit(clampCanvasSpeed(e.target.value)); }}
+        style={{
+          flex: 1, minWidth: 0, cursor: disabled ? 'not-allowed' : 'pointer',
+          accentColor: 'var(--ink)', height: 4, margin: 0,
+        }}
+      />
+      <span className="mono" style={{
+        width: 40, textAlign: 'right', fontSize: 11.5, fontWeight: 600,
+        color: isDefault ? 'var(--ink-2)' : 'var(--ink)', flexShrink: 0,
+      }}>
+        {safeVal.toFixed(1) + 'x'}
+      </span>
+      <button
+        type="button"
+        disabled={disabled || isDefault}
+        title="恢复默认 (1.0x)"
+        onClick={function() {
+          const def = defaultValue == null ? CANVAS_SPEED_DEFAULT : defaultValue;
+          onChange(def);
+          if (onCommit) onCommit(def);
+        }}
+        style={{
+          border: 0, background: 'none', padding: 0, fontSize: 11, flexShrink: 0,
+          color: isDefault ? 'transparent' : 'var(--accent-ink)',
+          cursor: isDefault ? 'default' : 'pointer',
+          pointerEvents: isDefault ? 'none' : 'auto',
+          width: 24, textAlign: 'right',
+        }}
+      >
+        重置
+      </button>
+    </div>
+  );
+};
+
 // 设置改完即保存，标题旁显示保存状态，让用户知道已经生效
 const SaveStatus = ({ state }) => {
   const text = state === 'saving' ? '保存中…' : state === 'saved' ? '已保存' : '修改后自动保存';
@@ -167,6 +228,18 @@ const PersonalSettingsModal = ({ user, onClose, onUserChange }) => {
   const [savingName, setSavingName] = React.useState(false);
   const [avatarBusy, setAvatarBusy] = React.useState(false);
   const [savingPrefs, setSavingPrefs] = React.useState({});
+  const [canvasZoomSpeed, setCanvasZoomSpeed] = React.useState(clampCanvasSpeed(prefs.canvas_zoom_speed));
+  const [canvasPanSpeed, setCanvasPanSpeed] = React.useState(clampCanvasSpeed(prefs.canvas_pan_speed));
+  const sliderTimersRef = React.useRef({});
+  const pendingSliderValuesRef = React.useRef({});
+
+  React.useEffect(function() {
+    setCanvasZoomSpeed(clampCanvasSpeed(prefs.canvas_zoom_speed));
+  }, [prefs.canvas_zoom_speed]);
+
+  React.useEffect(function() {
+    setCanvasPanSpeed(clampCanvasSpeed(prefs.canvas_pan_speed));
+  }, [prefs.canvas_pan_speed]);
   const [passwordOpen, setPasswordOpen] = React.useState(false);
   const [oldPassword, setOldPassword] = React.useState('');
   const [newPassword, setNewPassword] = React.useState('');
@@ -265,6 +338,44 @@ const PersonalSettingsModal = ({ user, onClose, onUserChange }) => {
       setSavingPrefs(function(prev) { return Object.assign({}, prev, { [key]: false }); });
     }
   };
+
+  const commitSliderPref = function(key, value) {
+    const clean = clampCanvasSpeed(value);
+    if (sliderTimersRef.current[key]) {
+      clearTimeout(sliderTimersRef.current[key]);
+      delete sliderTimersRef.current[key];
+    }
+    delete pendingSliderValuesRef.current[key];
+    const currentVal = clampCanvasSpeed(((userRef.current && userRef.current.preferences) || {})[key]);
+    if (Math.abs(currentVal - clean) < 0.01) return;
+    savePref(key, clean);
+  };
+
+  const scheduleSliderPref = function(key, value, setter) {
+    const clean = clampCanvasSpeed(value);
+    setter(clean);
+    pendingSliderValuesRef.current[key] = clean;
+    if (sliderTimersRef.current[key]) clearTimeout(sliderTimersRef.current[key]);
+    sliderTimersRef.current[key] = setTimeout(function() {
+      commitSliderPref(key, clean);
+    }, 280);
+  };
+
+  React.useEffect(function() {
+    return function() {
+      Object.keys(sliderTimersRef.current).forEach(function(key) {
+        clearTimeout(sliderTimersRef.current[key]);
+      });
+      const pending = pendingSliderValuesRef.current;
+      Object.keys(pending).forEach(function(key) {
+        const val = pending[key];
+        const currentVal = clampCanvasSpeed(((userRef.current && userRef.current.preferences) || {})[key]);
+        if (Math.abs(currentVal - val) >= 0.01) {
+          actions.savePreference(key, val).catch(function() {});
+        }
+      });
+    };
+  }, [actions]);
 
   const passwordError = newPassword && newPassword !== newPassword.trim()
     ? '新密码首尾不能有空格'
@@ -410,6 +521,25 @@ const PersonalSettingsModal = ({ user, onClose, onUserChange }) => {
           <SettingsRow label="默认清晰度" hint="模型不支持时自动换成它支持的最接近选项">
             <SettingsSegmented value={prefs.default_resolution || '1K'} options={DEFAULT_RESOLUTION_OPTIONS}
               disabled={!!savingPrefs.default_resolution} onChange={function(v) { savePref('default_resolution', v); }}/>
+          </SettingsRow>
+        </SettingsSection>
+
+        <SettingsSection title="画布操作">
+          <SettingsRow label="画板缩放速度" hint="滚轮 / 触控板捏合缩放灵敏度（0.5x 较慢 · 1.0x 默认 · 10.0x 极快）">
+            <SettingsSlider
+              label="画板缩放速度"
+              value={canvasZoomSpeed}
+              onChange={function(v) { scheduleSliderPref('canvas_zoom_speed', v, setCanvasZoomSpeed); }}
+              onCommit={function(v) { commitSliderPref('canvas_zoom_speed', v); }}
+            />
+          </SettingsRow>
+          <SettingsRow label="画板移动速度" hint="滚轮 / 触控板滑动及拖拽平移速度（0.5x 较慢 · 1.0x 默认 · 10.0x 极快）">
+            <SettingsSlider
+              label="画板移动速度"
+              value={canvasPanSpeed}
+              onChange={function(v) { scheduleSliderPref('canvas_pan_speed', v, setCanvasPanSpeed); }}
+              onCommit={function(v) { commitSliderPref('canvas_pan_speed', v); }}
+            />
           </SettingsRow>
         </SettingsSection>
 

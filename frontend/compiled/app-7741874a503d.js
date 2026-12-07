@@ -937,6 +937,15 @@ const MOD_KEY_LABEL = IS_MAC ? '⌘' : 'Ctrl';
 const DEFAULT_MODEL_OPTIONS = [['gpt-image-2.6', 'GPT Image 2.6'], ['gpt-image-2', 'GPT Image 2'], ['nano-banana-pro', 'Nano Banana Pro'], ['nano-banana-2.1', 'Nano Banana 2.1'], ['seedream-5-5', 'Seedream 5.5']];
 const DEFAULT_RATIO_OPTIONS = [['auto', '自动'], ['1:1', '1:1'], ['3:4', '3:4'], ['4:3', '4:3'], ['2:3', '2:3'], ['3:2', '3:2'], ['9:16', '9:16'], ['16:9', '16:9'], ['5:4', '5:4']];
 const DEFAULT_RESOLUTION_OPTIONS = [['1K', '1K'], ['2K', '2K'], ['4K', '4K']];
+const CANVAS_SPEED_MIN = 0.5;
+const CANVAS_SPEED_MAX = 10.0;
+const CANVAS_SPEED_STEP = 0.1;
+const CANVAS_SPEED_DEFAULT = 1.0;
+const clampCanvasSpeed = function (raw) {
+  const num = Number(raw);
+  if (!Number.isFinite(num)) return CANVAS_SPEED_DEFAULT;
+  return Math.round(Math.max(CANVAS_SPEED_MIN, Math.min(CANVAS_SPEED_MAX, num)) * 10) / 10;
+};
 const userDisplayName = function (user) {
   // 自己界面上显示昵称，没设置就用登录名；真实姓名只给同事和管理后台看
   return user && (user.nickname || user.username) || '';
@@ -1136,6 +1145,88 @@ const SettingsSelect = ({
     pointerEvents: 'none'
   }
 }));
+const SettingsSlider = ({
+  label,
+  value,
+  min,
+  max,
+  step,
+  defaultValue,
+  onChange,
+  onCommit,
+  disabled
+}) => {
+  const safeVal = clampCanvasSpeed(value);
+  const isDefault = Math.abs(safeVal - (defaultValue == null ? CANVAS_SPEED_DEFAULT : defaultValue)) < 0.05;
+  return /*#__PURE__*/React.createElement("div", {
+    style: {
+      display: 'flex',
+      alignItems: 'center',
+      gap: 8,
+      width: 196,
+      flexShrink: 0
+    }
+  }, /*#__PURE__*/React.createElement("input", {
+    type: "range",
+    "aria-label": label,
+    min: min == null ? CANVAS_SPEED_MIN : min,
+    max: max == null ? CANVAS_SPEED_MAX : max,
+    step: step == null ? CANVAS_SPEED_STEP : step,
+    value: safeVal,
+    disabled: disabled,
+    onChange: function (e) {
+      onChange(clampCanvasSpeed(e.target.value));
+    },
+    onMouseUp: function (e) {
+      if (onCommit) onCommit(clampCanvasSpeed(e.target.value));
+    },
+    onTouchEnd: function (e) {
+      if (onCommit) onCommit(clampCanvasSpeed(e.target.value));
+    },
+    onKeyUp: function (e) {
+      if (onCommit) onCommit(clampCanvasSpeed(e.target.value));
+    },
+    style: {
+      flex: 1,
+      minWidth: 0,
+      cursor: disabled ? 'not-allowed' : 'pointer',
+      accentColor: 'var(--ink)',
+      height: 4,
+      margin: 0
+    }
+  }), /*#__PURE__*/React.createElement("span", {
+    className: "mono",
+    style: {
+      width: 40,
+      textAlign: 'right',
+      fontSize: 11.5,
+      fontWeight: 600,
+      color: isDefault ? 'var(--ink-2)' : 'var(--ink)',
+      flexShrink: 0
+    }
+  }, safeVal.toFixed(1) + 'x'), /*#__PURE__*/React.createElement("button", {
+    type: "button",
+    disabled: disabled || isDefault,
+    title: "\u6062\u590D\u9ED8\u8BA4 (1.0x)",
+    onClick: function () {
+      const def = defaultValue == null ? CANVAS_SPEED_DEFAULT : defaultValue;
+      onChange(def);
+      if (onCommit) onCommit(def);
+    },
+    style: {
+      border: 0,
+      background: 'none',
+      padding: 0,
+      fontSize: 11,
+      flexShrink: 0,
+      color: isDefault ? 'transparent' : 'var(--accent-ink)',
+      cursor: isDefault ? 'default' : 'pointer',
+      pointerEvents: isDefault ? 'none' : 'auto',
+      width: 24,
+      textAlign: 'right'
+    }
+  }, "\u91CD\u7F6E"));
+};
 
 // 设置改完即保存，标题旁显示保存状态，让用户知道已经生效
 const SaveStatus = ({
@@ -1238,6 +1329,16 @@ const PersonalSettingsModal = ({
   const [savingName, setSavingName] = React.useState(false);
   const [avatarBusy, setAvatarBusy] = React.useState(false);
   const [savingPrefs, setSavingPrefs] = React.useState({});
+  const [canvasZoomSpeed, setCanvasZoomSpeed] = React.useState(clampCanvasSpeed(prefs.canvas_zoom_speed));
+  const [canvasPanSpeed, setCanvasPanSpeed] = React.useState(clampCanvasSpeed(prefs.canvas_pan_speed));
+  const sliderTimersRef = React.useRef({});
+  const pendingSliderValuesRef = React.useRef({});
+  React.useEffect(function () {
+    setCanvasZoomSpeed(clampCanvasSpeed(prefs.canvas_zoom_speed));
+  }, [prefs.canvas_zoom_speed]);
+  React.useEffect(function () {
+    setCanvasPanSpeed(clampCanvasSpeed(prefs.canvas_pan_speed));
+  }, [prefs.canvas_pan_speed]);
   const [passwordOpen, setPasswordOpen] = React.useState(false);
   const [oldPassword, setOldPassword] = React.useState('');
   const [newPassword, setNewPassword] = React.useState('');
@@ -1375,6 +1476,41 @@ const PersonalSettingsModal = ({
       });
     }
   };
+  const commitSliderPref = function (key, value) {
+    const clean = clampCanvasSpeed(value);
+    if (sliderTimersRef.current[key]) {
+      clearTimeout(sliderTimersRef.current[key]);
+      delete sliderTimersRef.current[key];
+    }
+    delete pendingSliderValuesRef.current[key];
+    const currentVal = clampCanvasSpeed((userRef.current && userRef.current.preferences || {})[key]);
+    if (Math.abs(currentVal - clean) < 0.01) return;
+    savePref(key, clean);
+  };
+  const scheduleSliderPref = function (key, value, setter) {
+    const clean = clampCanvasSpeed(value);
+    setter(clean);
+    pendingSliderValuesRef.current[key] = clean;
+    if (sliderTimersRef.current[key]) clearTimeout(sliderTimersRef.current[key]);
+    sliderTimersRef.current[key] = setTimeout(function () {
+      commitSliderPref(key, clean);
+    }, 280);
+  };
+  React.useEffect(function () {
+    return function () {
+      Object.keys(sliderTimersRef.current).forEach(function (key) {
+        clearTimeout(sliderTimersRef.current[key]);
+      });
+      const pending = pendingSliderValuesRef.current;
+      Object.keys(pending).forEach(function (key) {
+        const val = pending[key];
+        const currentVal = clampCanvasSpeed((userRef.current && userRef.current.preferences || {})[key]);
+        if (Math.abs(currentVal - val) >= 0.01) {
+          actions.savePreference(key, val).catch(function () {});
+        }
+      });
+    };
+  }, [actions]);
   const passwordError = newPassword && newPassword !== newPassword.trim() ? '新密码首尾不能有空格' : newPassword && newPassword.length < 6 ? '新密码至少 6 位' : confirmPassword && confirmPassword !== newPassword ? '两次输入的新密码不一致' : '';
   const canSavePassword = oldPassword && newPassword && confirmPassword && !passwordError && !savingPassword;
   const savePassword = async function (e) {
@@ -1680,6 +1816,32 @@ const PersonalSettingsModal = ({
     disabled: !!savingPrefs.default_resolution,
     onChange: function (v) {
       savePref('default_resolution', v);
+    }
+  }))), /*#__PURE__*/React.createElement(SettingsSection, {
+    title: "\u753B\u5E03\u64CD\u4F5C"
+  }, /*#__PURE__*/React.createElement(SettingsRow, {
+    label: "\u753B\u677F\u7F29\u653E\u901F\u5EA6",
+    hint: "\u6EDA\u8F6E / \u89E6\u63A7\u677F\u634F\u5408\u7F29\u653E\u7075\u654F\u5EA6\uFF080.5x \u8F83\u6162 \xB7 1.0x \u9ED8\u8BA4 \xB7 10.0x \u6781\u5FEB\uFF09"
+  }, /*#__PURE__*/React.createElement(SettingsSlider, {
+    label: "\u753B\u677F\u7F29\u653E\u901F\u5EA6",
+    value: canvasZoomSpeed,
+    onChange: function (v) {
+      scheduleSliderPref('canvas_zoom_speed', v, setCanvasZoomSpeed);
+    },
+    onCommit: function (v) {
+      commitSliderPref('canvas_zoom_speed', v);
+    }
+  })), /*#__PURE__*/React.createElement(SettingsRow, {
+    label: "\u753B\u677F\u79FB\u52A8\u901F\u5EA6",
+    hint: "\u6EDA\u8F6E / \u89E6\u63A7\u677F\u6ED1\u52A8\u53CA\u62D6\u62FD\u5E73\u79FB\u901F\u5EA6\uFF080.5x \u8F83\u6162 \xB7 1.0x \u9ED8\u8BA4 \xB7 10.0x \u6781\u5FEB\uFF09"
+  }, /*#__PURE__*/React.createElement(SettingsSlider, {
+    label: "\u753B\u677F\u79FB\u52A8\u901F\u5EA6",
+    value: canvasPanSpeed,
+    onChange: function (v) {
+      scheduleSliderPref('canvas_pan_speed', v, setCanvasPanSpeed);
+    },
+    onCommit: function (v) {
+      commitSliderPref('canvas_pan_speed', v);
     }
   }))), /*#__PURE__*/React.createElement(SettingsSection, {
     title: "\u8D26\u53F7\u5B89\u5168"
@@ -3353,7 +3515,8 @@ const Canvas = ({
   pendingImages,
   onUseReferenceImages,
   onQuickEditGenerate,
-  userId
+  userId,
+  preferences
 }) => {
   const t = template;
   const hasResult = resultTemplate != null;
@@ -3362,6 +3525,8 @@ const Canvas = ({
   const pendingMessagesRef = React.useRef([]);
   const latestPendingImagesRef = React.useRef([]);
   latestPendingImagesRef.current = Array.isArray(pendingImages) ? pendingImages : [];
+  const latestPreferencesRef = React.useRef(preferences || {});
+  latestPreferencesRef.current = preferences || {};
   const [iframeNonce, setIframeNonce] = React.useState(0);
   const [editorInsertState, setEditorInsertState] = React.useState(null);
   React.useEffect(() => {
@@ -3407,7 +3572,20 @@ const Canvas = ({
         items: latestPendingImagesRef.current
       });
     }
+    const prefs = latestPreferencesRef.current || {};
+    postToEditor({
+      type: 'designflow:canvas-preferences',
+      canvas_zoom_speed: prefs.canvas_zoom_speed,
+      canvas_pan_speed: prefs.canvas_pan_speed
+    });
   }, [postToEditor]);
+  React.useEffect(() => {
+    postToEditor({
+      type: 'designflow:canvas-preferences',
+      canvas_zoom_speed: preferences && preferences.canvas_zoom_speed,
+      canvas_pan_speed: preferences && preferences.canvas_pan_speed
+    });
+  }, [preferences && preferences.canvas_zoom_speed, preferences && preferences.canvas_pan_speed, postToEditor]);
   React.useEffect(() => {
     if (!editorReadyRef.current) return;
     postToEditor({
@@ -21051,7 +21229,8 @@ const App = () => {
       pendingImages: pendingCanvasImages,
       onUseReferenceImages: handleUseCanvasReferences,
       onQuickEditGenerate: handleQuickEditGenerate,
-      userId: currentUser.id
+      userId: currentUser.id,
+      preferences: currentUser.preferences
     }),
     childrenB: /*#__PURE__*/React.createElement(InspirationPanel, {
       open: inspirationOpen,

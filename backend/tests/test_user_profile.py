@@ -49,9 +49,22 @@ class UserProfileTest(unittest.TestCase):
         self.assertEqual(saved["default_ratio"], "3:4")
         self.assertEqual(saved["default_model"], "gpt-image-2.6")
         self.assertEqual(user_profile.save_preferences("u1", {"default_resolution": "2K"})["send_shortcut"], "mod_enter")
-        for bad in ({"send_shortcut": "space"}, {"theme": "dark"}, {}):
+        for bad in (
+            {"send_shortcut": "space"},
+            {"theme": "dark"},
+            {"canvas_zoom_speed": 0.1},
+            {"canvas_zoom_speed": 10.5},
+            {"canvas_zoom_speed": True},
+            {"canvas_pan_speed": "fast"},
+            {},
+        ):
             with self.assertRaises(HTTPException):
                 user_profile.save_preferences("u1", bad)
+        saved_canvas = user_profile.save_preferences("u1", {"canvas_zoom_speed": 8.44, "canvas_pan_speed": 1.6})
+        self.assertEqual(saved_canvas["canvas_zoom_speed"], 8.4)
+        self.assertEqual(saved_canvas["canvas_pan_speed"], 1.6)
+        self.assertEqual(user_profile.load_preferences("u1")["canvas_zoom_speed"], 8.4)
+        self.assertEqual(user_profile.load_preferences("u1")["canvas_pan_speed"], 1.6)
         self.assertEqual(user_profile.load_preferences("u2"), user_profile.PREFERENCE_DEFAULTS)
 
     def test_legacy_seedream_preference_is_upgraded_without_database_migration(self) -> None:
