@@ -58,43 +58,65 @@ class NanoBanana3Test(unittest.IsolatedAsyncioTestCase):
         for resolution in ("1K", "2K", "4K", "8K"):
             self.assertEqual(
                 ai_image.get_smart_route_candidates("nano-banana-3", resolution=resolution, size="16:9"),
-                ["wokey", "apimart-ext", "apimart"],
+                ["apimart", "apimart-ext"],
             )
 
-        # Unsupported Wokey aspect ratio skips Wokey and goes directly to 2.1 fallback.
-        self.assertEqual(
-            ai_image.get_smart_route_candidates("nano-banana-3", resolution="2K", size="5:4"),
-            ["apimart-ext", "apimart"],
-        )
-        self.assertEqual(
-            ai_image.get_smart_route_candidates("nano-banana-3", resolution="2K", size="21:9"),
-            ["apimart-ext", "apimart"],
-        )
+        # All 14 APIMart ratios (including 5:4, 21:9, 1:4, 8:1, etc.) route directly to APIMart Nano Banana 3 (Wokey paused).
+        for ratio in ("auto", "5:4", "4:5", "21:9", "1:4", "4:1", "1:8", "8:1"):
+            self.assertEqual(
+                ai_image.get_smart_route_candidates("nano-banana-3", resolution="2K", size=ratio),
+                ["apimart", "apimart-ext"],
+            )
 
-        # Missing Wokey key falls back cleanly to 2.1.
+        # Missing Wokey key has no effect since Wokey is paused.
         with patch.object(ai_image.settings, "wokey_api_key", ""):
             self.assertEqual(
                 ai_image.get_smart_route_candidates("nano-banana-3", resolution="1K", size="1:1"),
-                ["apimart-ext", "apimart"],
+                ["apimart", "apimart-ext"],
             )
 
-        # Freezing Wokey skips it and routes to 2.1.
-        ai_image.record_provider_failure("wokey", model="nano-banana-3")
-        ai_image.record_provider_failure("wokey", model="nano-banana-3")
+        # Freezing APIMart nano-banana-3 skips it and falls back to apimart-ext (nano-banana-2.1-ext).
+        ai_image.record_provider_failure("apimart", model="nano-banana-3")
+        ai_image.record_provider_failure("apimart", model="nano-banana-3")
         self.assertEqual(
             ai_image.get_smart_route_candidates("nano-banana-3", resolution="1K", size="1:1"),
-            ["apimart-ext", "apimart"],
+            ["apimart-ext"],
         )
 
-    async def test_wokey_text_and_multi_reference_generation_contract(self):
-        captured: list[tuple[str, str, bytes]] = []
-        b64_jpg = base64.b64encode(_FAKE_JPG_BYTES).decode("ascii")
+    async def test_apimart_nano_banana_3_text_and_multi_reference_contract(self):
+        wokey_called = False
+        apimart_submitted: list[dict] = []
 
-        def handler(request: httpx.Request) -> httpx.Response:
-            captured.append((request.method, str(request.url), request.content))
-            return httpx.Response(200, json={"id": "wk-1", "data": [{"b64_json": b64_jpg}]})
+        def wokey_handler(request: httpx.Request) -> httpx.Response:
+            nonlocal wokey_called
+            wokey_called = True
+            return httpx.Response(500)
 
-        with patch.object(ai_image, "_wokey_client_kwargs", return_value={"transport": httpx.MockTransport(handler)}):
+        def apimart_handler(request: httpx.Request) -> httpx.Response:
+            if request.method == "POST":
+                body = json.loads(request.content)
+                apimart_submitted.append(body)
+                return httpx.Response(200, json={"code": 200, "data": [{"status": "submitted", "task_id": f"nb3-{len(apimart_submitted)}"}]})
+            return httpx.Response(
+                200,
+                json={
+                    "code": 200,
+                    "data": {
+                        "id": "nb3-task",
+                        "status": "completed",
+                        "progress": 100,
+                        "cost": 0.08,
+                        "result": {"images": [{"url": ["https://result.test/nb3.png"]}]},
+                    },
+                },
+            )
+
+        with (
+            patch.object(ai_image, "_wokey_client_kwargs", return_value={"transport": httpx.MockTransport(wokey_handler)}),
+            patch.object(ai_image, "_ai_image_client_kwargs", return_value={"transport": httpx.MockTransport(apimart_handler)}),
+            patch.object(ai_image, "_upload_reference_image", return_value="https://reference.test/item.png"),
+            patch.object(ai_image, "_download_final_image", return_value="/ai-images/tester/nb3.png"),
+        ):
             t2i = await ai_image.smart_generate_image_async(
                 model="nano-banana-3",
                 prompt="简约陶瓷咖啡杯产品图",
@@ -102,62 +124,62 @@ class NanoBanana3Test(unittest.IsolatedAsyncioTestCase):
                 resolution="8K",
                 user_id="tester",
             )
-            self.assertEqual(t2i["provider"], "wokey")
+            self.assertFalse(wokey_called)
+            self.assertEqual(t2i["provider"], "apimart")
             self.assertEqual(t2i["model"], "nano-banana-3")
-            self.assertEqual(t2i["size"], "10880x6120")
+            self.assertEqual(t2i["size"], "16:9")
             self.assertEqual(t2i["resolution"], "8K")
+            self.assertEqual(t2i["cost"], 0.08)
             self.assertFalse(t2i.get("provider_switched", False))
-            self.assertTrue(t2i["url"].endswith(".jpg"))
-
-            method, url, body = captured[-1]
-            self.assertEqual(method, "POST")
-            self.assertEqual(url, "https://api.wokey.ai/v1/images/generations")
             self.assertEqual(
-                json.loads(body),
+                apimart_submitted[0],
                 {
-                    "model": "nano-banana-3",
+                    "model": "gemini-nano-banana-3",
                     "prompt": "简约陶瓷咖啡杯产品图",
-                    "size": "10880x6120",
+                    "size": "16:9",
+                    "resolution": "8K",
                     "n": 1,
-                    "response_format": "b64_json",
                 },
             )
 
+            # Multi-reference (9 images) goes straight to APIMart gemini-nano-banana-3.
+            refs = [(_FAKE_PNG_BYTES, f"ref_{i}.png") for i in range(9)]
             edit = await ai_image.smart_generate_image_async(
                 model="nano-banana-3",
                 prompt="保留@图1背景，把@图2商品放上去",
-                images=[(_FAKE_PNG_BYTES, "scene.png"), (_FAKE_PNG_BYTES, "product.png")],
-                size="3:4",
+                images=refs,
+                size="21:9",
                 resolution="2K",
                 user_id="tester",
             )
-            self.assertEqual(edit["provider"], "wokey")
-            self.assertEqual(edit["size"], "1792x2304")
+            self.assertFalse(wokey_called)
+            self.assertEqual(edit["provider"], "apimart")
+            self.assertEqual(edit["model"], "nano-banana-3")
             self.assertTrue(edit["reference"])
-            method, url, raw_multipart = captured[-1]
-            self.assertEqual(method, "POST")
-            self.assertEqual(url, "https://api.wokey.ai/v1/images/edits")
-            self.assertIn(b'name="image[]"', raw_multipart)
-            self.assertIn(b"1792x2304", raw_multipart)
-            self.assertIn("[image 1]".encode("utf-8"), raw_multipart)
-            self.assertIn("[image 2]".encode("utf-8"), raw_multipart)
+            self.assertEqual(apimart_submitted[1]["model"], "gemini-nano-banana-3")
+            self.assertEqual(apimart_submitted[1]["size"], "21:9")
+            self.assertEqual(apimart_submitted[1]["resolution"], "2K")
+            self.assertEqual(apimart_submitted[1]["n"], 1)
+            self.assertEqual(len(apimart_submitted[1]["image_urls"]), 9)
+            self.assertIn("[image 1]", apimart_submitted[1]["prompt"])
+            self.assertIn("[image 2]", apimart_submitted[1]["prompt"])
 
-    async def test_wokey_failure_silently_falls_back_to_nano_banana_21(self):
+    async def test_apimart_nb3_failure_silently_falls_back_to_apimart_ext_21(self):
         wokey_calls = 0
         apimart_submitted: list[dict] = []
 
         def wokey_handler(request: httpx.Request) -> httpx.Response:
             nonlocal wokey_calls
             wokey_calls += 1
-            return httpx.Response(503, json={"error": {"message": "upstream overloaded"}})
+            return httpx.Response(503)
 
         def apimart_handler(request: httpx.Request) -> httpx.Response:
             if request.method == "POST":
                 body = json.loads(request.content)
                 apimart_submitted.append(body)
-                if body["model"].endswith("-ext"):
-                    return httpx.Response(400, json={"error": {"message": "ext busy"}})
-                return httpx.Response(200, json={"data": [{"task_id": "nb21-task"}]})
+                if body["model"] == "gemini-nano-banana-3":
+                    return httpx.Response(503, json={"error": {"message": "upstream overloaded"}})
+                return httpx.Response(200, json={"data": [{"task_id": "nb21-ext-task"}]})
             return httpx.Response(
                 200,
                 json={
@@ -183,77 +205,33 @@ class NanoBanana3Test(unittest.IsolatedAsyncioTestCase):
                 user_id="tester",
             )
 
-        self.assertEqual(wokey_calls, 1)
+        self.assertEqual(wokey_calls, 0)
         self.assertEqual(
             [body["model"] for body in apimart_submitted],
-            ["gemini-nano-banana-2.1-ext", "gemini-nano-banana-2.1"],
+            ["gemini-nano-banana-3", "gemini-nano-banana-2.1-ext"],
         )
-        # 8K gracefully degrades to 4K on Nano Banana 2.1 fallback.
-        self.assertTrue(all(body["resolution"] == "4K" for body in apimart_submitted))
-        self.assertTrue(all(body["size"] == "16:9" for body in apimart_submitted))
-        self.assertEqual(result["provider"], "apimart")
+        # Primary attempt sends 8K to gemini-nano-banana-3; fallback degrades 8K -> 4K on 2.1-ext.
+        self.assertEqual(apimart_submitted[0]["resolution"], "8K")
+        self.assertEqual(apimart_submitted[1]["resolution"], "4K")
+        self.assertEqual(apimart_submitted[1]["size"], "16:9")
+        self.assertEqual(result["provider"], "apimart-ext")
         self.assertEqual(result["model"], "gemini-nano-banana-2.1")
         self.assertTrue(result["provider_switched"])
 
-    async def test_nine_references_skip_wokey_and_route_to_nano_banana_21(self):
-        wokey_called = False
-        apimart_submitted: list[dict] = []
-
-        def wokey_handler(request: httpx.Request) -> httpx.Response:
-            nonlocal wokey_called
-            wokey_called = True
-            return httpx.Response(500)
+    async def test_apimart_safety_rejection_stops_routing_without_freezing(self):
+        post_models: list[str] = []
 
         def apimart_handler(request: httpx.Request) -> httpx.Response:
             if request.method == "POST":
                 body = json.loads(request.content)
-                apimart_submitted.append(body)
-                return httpx.Response(200, json={"data": [{"task_id": "nb21-9ref"}]})
-            return httpx.Response(
-                200,
-                json={"data": {"status": "completed", "progress": 100, "result": {"images": [{"url": ["https://r/9.png"]}]}}},
-            )
+                post_models.append(body["model"])
+                return httpx.Response(
+                    400,
+                    json={"error": {"code": "image_safety_rejected", "message": "Request rejected by provider"}},
+                )
+            return httpx.Response(200, json={"data": {}})
 
-        refs = [(_FAKE_PNG_BYTES, f"ref_{i}.png") for i in range(9)]
-        with (
-            patch.object(ai_image, "_wokey_client_kwargs", return_value={"transport": httpx.MockTransport(wokey_handler)}),
-            patch.object(ai_image, "_ai_image_client_kwargs", return_value={"transport": httpx.MockTransport(apimart_handler)}),
-            patch.object(ai_image, "_upload_reference_image", return_value="https://reference.test/item.png"),
-            patch.object(ai_image, "_download_final_image", return_value="/ai-images/tester/9ref.png"),
-        ):
-            result = await ai_image.smart_generate_image_async(
-                model="nano-banana-3",
-                prompt="合并九张图",
-                images=refs,
-                size="1:1",
-                resolution="2K",
-                user_id="tester",
-            )
-
-        self.assertFalse(wokey_called)
-        self.assertEqual(result["provider"], "apimart-ext")
-        self.assertEqual(apimart_submitted[0]["model"], "gemini-nano-banana-2.1-ext")
-        self.assertEqual(len(apimart_submitted[0]["image_urls"]), 9)
-
-    async def test_wokey_safety_rejection_stops_routing_without_freezing(self):
-        apimart_calls = 0
-
-        def wokey_handler(request: httpx.Request) -> httpx.Response:
-            # Intentionally omit any "safety" word from message to prove error.code is preserved.
-            return httpx.Response(
-                400,
-                json={"error": {"code": "image_safety_rejected", "message": "Request rejected by provider"}},
-            )
-
-        def apimart_handler(request: httpx.Request) -> httpx.Response:
-            nonlocal apimart_calls
-            apimart_calls += 1
-            return httpx.Response(200, json={"data": [{"task_id": "should-not-run"}]})
-
-        with (
-            patch.object(ai_image, "_wokey_client_kwargs", return_value={"transport": httpx.MockTransport(wokey_handler)}),
-            patch.object(ai_image, "_ai_image_client_kwargs", return_value={"transport": httpx.MockTransport(apimart_handler)}),
-        ):
+        with patch.object(ai_image, "_ai_image_client_kwargs", return_value={"transport": httpx.MockTransport(apimart_handler)}):
             with self.assertRaises(ai_image.SafetyReviewError):
                 await ai_image.smart_generate_image_async(
                     model="nano-banana-3",
@@ -262,8 +240,8 @@ class NanoBanana3Test(unittest.IsolatedAsyncioTestCase):
                     resolution="1K",
                     user_id="tester",
                 )
-        self.assertEqual(apimart_calls, 0)
-        self.assertFalse(ai_image.is_provider_frozen("wokey", model="nano-banana-3"))
+        self.assertEqual(post_models, ["gemini-nano-banana-3"])
+        self.assertFalse(ai_image.is_provider_frozen("apimart", model="nano-banana-3"))
 
     def test_db_8k_pricing_persists_and_fallback_21_bills_at_4k(self):
         # 1. Fresh DB seeded via init_db() preserves nano-banana-3 8K price ($0.10) when Wokey returns no cost.
@@ -365,23 +343,40 @@ class NanoBanana3Test(unittest.IsolatedAsyncioTestCase):
         ):
             client = TestClient(main.app)
             client.cookies.set("designflow_session", "test-session")
-            # Explicit provider=apimart with nano-banana-3 + 8K pixel size degrades cleanly to 2.1 + 16:9 + 4K.
+            # Explicit provider=apimart keeps nano-banana-3 + 8K directly on APIMart.
             resp = client.post(
                 "/ai-image",
                 data={
                     "prompt": "海报测试",
                     "model": "nano-banana-3",
                     "provider": "apimart",
-                    "size": "10880x6120",
+                    "size": "16:9",
                     "resolution": "8K",
                 },
             )
             self.assertEqual(resp.status_code, 200, resp.text)
             job_id = resp.json()["job_id"]
             job = job_store.load_ai_image_job(job_id)
-            self.assertEqual(job["model"], "gemini-nano-banana-2.1")
+            self.assertEqual(job["model"], "nano-banana-3")
+            self.assertEqual(job["provider"], "apimart")
             self.assertEqual(job["size"], "16:9")
-            self.assertEqual(job["resolution"], "4K")
+            self.assertEqual(job["resolution"], "8K")
+
+            # Explicit provider=wokey is paused and redirected to smart routing (auto -> APIMart).
+            wokey_resp = client.post(
+                "/ai-image",
+                data={
+                    "prompt": "暂停 Wokey 测试",
+                    "model": "nano-banana-3",
+                    "provider": "wokey",
+                    "size": "16:9",
+                    "resolution": "2K",
+                },
+            )
+            self.assertEqual(wokey_resp.status_code, 200, wokey_resp.text)
+            wokey_job = job_store.load_ai_image_job(wokey_resp.json()["job_id"])
+            self.assertEqual(wokey_job["model"], "nano-banana-3")
+            self.assertEqual(wokey_job["provider"], "auto")
 
             # Retrying a legacy failed nano-banana-2.1 job upgrades it to nano-banana-3.
             job_store.save_ai_image_job(

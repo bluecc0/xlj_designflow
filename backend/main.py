@@ -6891,7 +6891,10 @@ async def ai_image_endpoint(
         and not (resolved_provider == PROVIDER_SUB2API and gpt_image_26_on_sub2api(resolution or "1K", quality))
     ):
         resolved = "gpt-image-2.5"
-    if resolved in NANO_BANANA_3_MODELS and resolved_provider not in (PROVIDER_AUTO, PROVIDER_WOKEY):
+    # Wokey 线路暂停使用，统一交由智能路由（APIMart）处理
+    if resolved_provider == PROVIDER_WOKEY:
+        resolved_provider = PROVIDER_AUTO
+    if resolved in NANO_BANANA_3_MODELS and resolved_provider not in (PROVIDER_AUTO, PROVIDER_APIMART):
         resolved = normalize_model_name("nano-banana-2.1")
         size, resolution = _fallback_nano_banana_21_params(size, resolution)
     can_free_img = can_route_image_via_sub2api(

@@ -457,7 +457,12 @@ _normalize_model_name = normalize_model_name
 _APIMART_GPT_IMAGE_25_MODELS = {"gpt-image-2.5-flare", "gpt-image-2.5-sunburst"}
 _GPT_IMAGE_26_VARIANT_MODELS = {"gpt-image-2.6-flare", "gpt-image-2.6-sunburst"}
 _APIMART_NANO_BANANA_21_MODEL = "gemini-nano-banana-2.1"
+_APIMART_NANO_BANANA_3_MODEL = "gemini-nano-banana-3"
 _NANO_BANANA_21_EXTRA_RATIOS = {"4:5", "1:4", "4:1", "1:8", "8:1", "21:9"}
+_NANO_BANANA_3_RATIOS = {
+    "auto", "1:1", "1:4", "1:8", "2:3", "3:2", "3:4", "4:1", "4:3", "4:5", "5:4", "8:1", "9:16", "16:9", "21:9",
+}
+_NANO_BANANA_3_RESOLUTIONS = {"1K", "2K", "4K", "8K"}
 _SEEDREAM_5_MODELS = {SEEDREAM_MODEL}
 _SEEDREAM_5_RATIOS = {"auto", "1:1", "4:3", "3:4", "16:9", "9:16", "3:2", "2:3", "2:1", "1:2", "21:9"}
 _SEEDREAM_5_RESOLUTIONS = {"1K", "1.5K", "2K"}
@@ -487,6 +492,8 @@ def _normalize_seedream_size(size: str, resolution: str) -> tuple[str, str]:
 def _apimart_model_name(model: str, variant: str = "") -> str:
     """将逻辑模型和类型映射为 APIMart 文档要求的实际模型名。"""
     model_name = _normalize_model_name(model)
+    if model_name in NANO_BANANA_3_MODELS:
+        return _APIMART_NANO_BANANA_3_MODEL
     if model_name == "gpt-image-2.6":
         requested_variant = (variant or "").strip().lower()
         return f"gpt-image-2.6-{requested_variant if requested_variant in {'flare', 'sunburst'} else 'flare'}"
@@ -500,6 +507,29 @@ def _apimart_model_name(model: str, variant: str = "") -> str:
         logger.warning("未知的 AI_IMAGE_GPT_25_MODEL=%s，回退到 gpt-image-2.5-flare", configured)
         return "gpt-image-2.5-flare"
     return configured
+
+
+def _normalize_nano_banana_3_size(size: str, resolution: str = "") -> tuple[str, str]:
+    """APIMart Gemini Nano Banana 3 仅接受宽高比或 auto（禁止像素尺寸）及 1K/2K/4K/8K。"""
+    clean = (size or "auto").strip()
+    clean_lower = clean.replace("×", "x").replace("X", "x").lower()
+    explicit_res = (resolution or "").strip().upper()
+    if explicit_res and explicit_res not in _NANO_BANANA_3_RESOLUTIONS:
+        raise ValueError(f"Nano Banana 3 不支持该分辨率: {resolution}")
+
+    if clean_lower in _WOKEY_NANO_BANANA_3_PIXEL_META:
+        ratio, inferred_tier = _WOKEY_NANO_BANANA_3_PIXEL_META[clean_lower]
+        return ratio, explicit_res or inferred_tier
+
+    if clean in _SIZE_MAP:
+        mapped_ratio, mapped_res = _SIZE_MAP[clean]
+        return mapped_ratio, explicit_res or mapped_res
+
+    ratio_candidate = "auto" if clean_lower == "auto" else clean_lower.replace("x", ":")
+    if ratio_candidate in _NANO_BANANA_3_RATIOS:
+        return ratio_candidate, explicit_res or "1K"
+
+    return "1:1", explicit_res or "1K"
 
 
 def _normalize_size(size: str, resolution: str = "") -> tuple[str, str]:
@@ -528,7 +558,13 @@ def _extract_error_text(resp: httpx.Response) -> str:
     if isinstance(data, dict):
         error = data.get("error")
         if isinstance(error, dict):
-            return str(error.get("message") or error.get("detail") or data)[:160]
+            code = str(error.get("code") or "").strip()
+            msg = str(error.get("message") or error.get("detail") or "").strip()
+            if code and msg:
+                detail = msg if code.lower() in msg.lower() else f"{code}: {msg}"
+            else:
+                detail = msg or code or str(data)
+            return detail[:160]
         return str(data.get("message") or data.get("detail") or data)[:160]
     return str(data)[:160]
 
@@ -997,8 +1033,14 @@ async def _submit_generation_task(
 ) -> str:
     model_name = _apimart_model_name(model, variant)
     is_seedream_5 = model_name in _SEEDREAM_5_MODELS
+    is_nano_banana_3 = model_name == _APIMART_NANO_BANANA_3_MODEL
     is_gpt_26_ext = apimart_ext and model_name in _GPT_IMAGE_26_VARIANT_MODELS
-    ratio, resolution = _normalize_seedream_size(size, resolution) if is_seedream_5 else _normalize_size(size, resolution)
+    if is_seedream_5:
+        ratio, resolution = _normalize_seedream_size(size, resolution)
+    elif is_nano_banana_3:
+        ratio, resolution = _normalize_nano_banana_3_size(size, resolution)
+    else:
+        ratio, resolution = _normalize_size(size, resolution)
     is_nano_banana_21 = model_name in {_APIMART_NANO_BANANA_21_MODEL, f"{_APIMART_NANO_BANANA_21_MODEL}-ext"}
     if is_nano_banana_21 and size.strip() in _NANO_BANANA_21_EXTRA_RATIOS:
         ratio = size.strip()
@@ -1023,6 +1065,18 @@ async def _submit_generation_task(
         # 档位直接用 size；只有宽高比写法传 resolution，精确像素不能附带它。
         if ratio in _SEEDREAM_5_RATIOS and ratio != "auto":
             payload["resolution"] = resolution
+    elif is_nano_banana_3:
+        if apimart_ext:
+            raise ValueError("Nano Banana 3 仅支持 APIMart 普通线路")
+        if len(reference_urls or []) > 14:
+            raise ValueError("Nano Banana 3 最多支持 14 张参考图")
+        payload = {
+            "model": _APIMART_NANO_BANANA_3_MODEL,
+            "prompt": final_prompt,
+            "size": ratio,
+            "resolution": resolution.upper(),
+            "n": 1,
+        }
     elif is_nano_banana_21:
         payload = {
             "model": f"{_APIMART_NANO_BANANA_21_MODEL}-ext" if apimart_ext else model_name,
@@ -3139,7 +3193,9 @@ def get_smart_route_candidates(
             active = primary
         return active + fallback
 
-    # Nano Banana 3：Wokey 优先，失败（或未配置 / 比例不兼容）时静默路由到 APIMart Nano Banana 2.1。
+    # Nano Banana 3：切换到 APIMart 官方线路（gemini-nano-banana-3）；
+    # Wokey 暂停使用（需要恢复时加回 PROVIDER_WOKEY）。
+    # 失败或熔断时静默回退到 APIMart Ext（gemini-nano-banana-2.1-ext）。
     if model_name in NANO_BANANA_3_MODELS:
         fallback_size, fallback_res = _fallback_nano_banana_21_params(size, res_upper)
         fallback = get_smart_route_candidates(
@@ -3147,13 +3203,11 @@ def get_smart_route_candidates(
             filter_frozen=filter_frozen, now=now,
         )
         primary_nb3: list[str] = []
-        if (
-            settings.wokey_base_url
-            and settings.wokey_api_key
-            and _wokey_supports_nano_banana_3_request(size, resolution)
-        ):
-            primary_nb3.append(PROVIDER_WOKEY)
-        fallback = [p for p in fallback if p != PROVIDER_WOKEY]
+        if settings.ai_image_api_key:
+            primary_nb3.append(PROVIDER_APIMART)
+        # PROVIDER_APIMART 在执行层走 gemini-nano-banana-3，只能按 nano-banana-3 冻结状态进入；
+        # 兜底列表仅保留非 APIMart 普通线路（即 APIMart Ext -> nano-banana-2.1-ext），并跳过暂停的 Wokey。
+        fallback = [p for p in fallback if p not in (PROVIDER_APIMART, PROVIDER_WOKEY)]
         active_nb3 = [p for p in primary_nb3 if not (filter_frozen and is_provider_frozen(p, model=model_name, now=now))]
         if not active_nb3 and not fallback:
             active_nb3 = primary_nb3
@@ -3258,7 +3312,7 @@ SMART_ROUTE_HIGH_RES_ATTEMPT_SECONDS = 300
 async def _bounded_route_attempt(call, *, size: str = "", resolution: str = ""):
     raw_res = str(resolution or "").strip().upper()
     clean_size = str(size or "").strip().replace("×", "x").replace("X", "x").lower()
-    if raw_res in {"2K", "4K", "8K"}:
+    if raw_res in {"1K", "2K", "4K", "8K"}:
         normalized_resolution = raw_res
     elif clean_size in _WOKEY_NANO_BANANA_3_PIXEL_META:
         normalized_resolution = _WOKEY_NANO_BANANA_3_PIXEL_META[clean_size][1]
@@ -3343,8 +3397,6 @@ async def smart_generate_image_async(
             variant=variant,
             quality=quality,
         )
-        if len(images or []) > _WOKEY_MAX_REFERENCES and PROVIDER_WOKEY in candidates:
-            candidates = [p for p in candidates if p != PROVIDER_WOKEY]
     # 若用户已达每日付费限额，智能路由只允许走免费 Sub2API，严禁 Failover 到付费线路
     # 排除当前已入库的 routing_job_id，防止本条刚落库的 processing 任务把自己算成超额在途
     from .usage_quota import QuotaExceededError, SUB2API_IMAGE_HINT, check_user_quota, is_user_quota_exceeded
@@ -3419,7 +3471,7 @@ async def smart_generate_image_async(
         normalized_req_model = _normalize_model_name(model).lower()
         if normalized_req_model in GPT_IMAGE_26_MODELS and provider not in (PROVIDER_SUB2API, PROVIDER_APIMART, PROVIDER_APIMART_26_EXT):
             circuit_model = "gpt-image-2.5"
-        elif normalized_req_model in NANO_BANANA_3_MODELS and provider != PROVIDER_WOKEY:
+        elif normalized_req_model in NANO_BANANA_3_MODELS and provider != PROVIDER_APIMART:
             circuit_model = "nano-banana-2.1"
         attempt_started = time.time()
         attempt_id = uuid.uuid4().hex
@@ -3443,9 +3495,9 @@ async def smart_generate_image_async(
                 else:
                     provider_model = "gpt-image-2.5"
             elif canonical_model in NANO_BANANA_3_MODELS:
-                # Wokey 走 Nano Banana 3；其他候选线路静默回退到 Nano Banana 2.1。
-                if provider == PROVIDER_WOKEY:
-                    provider_model = WOKEY_NANO_BANANA_3_MODEL
+                # APIMart 普通线路走 gemini-nano-banana-3；其他候选线路（如 APIMart Ext）静默回退到 Nano Banana 2.1。
+                if provider == PROVIDER_APIMART:
+                    provider_model = "nano-banana-3"
                 else:
                     provider_model = "nano-banana-2.1"
                     attempt_size, attempt_resolution = _fallback_nano_banana_21_params(size, resolution)
