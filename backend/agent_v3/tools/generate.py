@@ -293,9 +293,9 @@ def register(agent: Agent[WorkspaceDeps, object]) -> None:
         """生成图片（文生图、多参考图生图、套图或局部返修）。
 
         - `images` 中每一项生成一张图，各自可带独立 `references` / `prompt` / `model`。
-        - `model` 可选值：`gpt-image-2.6`、`gpt-image-2.5`、`gpt-image-2`、`nano-banana-pro`（香蕉 Pro）、`nano-banana-2.1`、`seedream-5-5`（即梦）；留空自动按默认模型策略选择。
+        - `model` 可选值：`gpt-image-2.6`、`gpt-image-2.5`、`gpt-image-2`、`nano-banana-pro`（香蕉 Pro）、`nano-banana-3`（香蕉 3）、`nano-banana-2.1`、`seedream-5-5`（即梦）；留空自动按默认模型策略选择。
         - `aspect_ratio`：常规支持 `auto/1:1/3:4/4:3/2:3/3:2/9:16/16:9/4:5/5:4`；`2:1/1:2/21:9` 仅 `seedream-5-5` 支持。
-        - `resolution`：常规支持 `1K/2K/4K`；`seedream-5-5` 支持 `1K/1.5K/2K`（不支持 `4K`）。
+        - `resolution`：常规支持 `1K/2K/4K`；`nano-banana-3` 额外支持 `8K`；`seedream-5-5` 支持 `1K/1.5K/2K`（不支持 `4K`）。
         - 顶层 `references` 共用到每张；各张的 `references` 追加在共用图之后，绝不覆盖共用图。按 ID 去重，保留首次角色、合并备注和隔离标记。只想部分图片使用某图时，将它放入那些图片各自的 `references`。
         - 只需提供稳定图片 ID（img_xxx）和明确 `role`，系统自动编译顺序、编号和动作图隔离。
         - 回执 `reference_image_ids` / `reference_count` 是编译后执行输入的顺序和张数；`isolated_reference_image_ids` 表示源图实际以动作隔离版本发送。null 表示来源未知；失败或待完成回执不证明上游已受理。回答用了哪些图时以回执为准，不以调用入参推测。

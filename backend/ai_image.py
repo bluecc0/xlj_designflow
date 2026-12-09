@@ -35,6 +35,7 @@ logger = logging.getLogger(__name__)
 
 _sub2api_slots = asyncio.Semaphore(max(1, int(settings.cliproxy_max_concurrency)))
 _tuzi_slots = asyncio.Semaphore(max(1, int(settings.tuzi_max_concurrency)))
+_wokey_slots = asyncio.Semaphore(max(1, int(settings.wokey_max_concurrency)))
 
 
 class TransientTaskStatusError(RuntimeError):
@@ -84,6 +85,11 @@ _HTTP_ERRORS: dict[int, str] = {
 SUPPORTED_MODELS: dict[str, str] = {
     "nano-banana-pro": "gemini-3-pro-image-preview",
     "nano-banana-2.1": "gemini-nano-banana-2.1",
+    "nano-banana-3": "nano-banana-3",
+    "gemini-nano-banana-3": "nano-banana-3",
+    "gemini-nano-banana-3-preview": "nano-banana-3",
+    "google/nano-banana-3": "nano-banana-3",
+    "google/gemini-nano-banana-3": "nano-banana-3",
     **SEEDREAM_ALIASES,
     "gpt-image-2": "gpt-image-2",
     "gpt-image-2.5": "gpt-image-2.5",
@@ -102,6 +108,7 @@ APIMART_ASYNC_PROVIDERS = {PROVIDER_APIMART, PROVIDER_APIMART_EXT, PROVIDER_APIM
 PROVIDER_ADOBE2API = "adobe2api"
 PROVIDER_TUZI = "tuzi"
 PROVIDER_KIE = "kie"
+PROVIDER_WOKEY = "wokey"
 # 按上游任务号恢复的线路：重启后只查询原任务，不重复提交。
 TASK_RESUMABLE_PROVIDERS = APIMART_ASYNC_PROVIDERS | {PROVIDER_KIE}
 
@@ -427,6 +434,8 @@ def normalize_provider(provider: str | None = None) -> str:
         return PROVIDER_ADOBE2API
     if clean in ("tuzi", "tu-zi", "兔子", "兔子api"):
         return PROVIDER_TUZI
+    if clean in ("wokey", "wokey.ai", "wokey-ai"):
+        return PROVIDER_WOKEY
     raise ValueError(f"未知生图线路: {provider}")
 
 
@@ -1543,6 +1552,10 @@ async def resume_image_async(*, provider: str, model: str, user_id: str,
         local_url = await _download_tuzi_image(
             result_url, user_id=user_id, api_key=settings.tuzi_api_key,
         )
+    elif result_url and provider == PROVIDER_WOKEY:
+        local_url = await _download_wokey_image(
+            result_url, user_id=user_id, api_key=settings.wokey_api_key,
+        )
     elif result_url and provider == PROVIDER_ADOBE2API:
         async with httpx.AsyncClient(**_ai_image_client_kwargs(180)) as client:
             local_url = await _download_final_image(
@@ -2279,6 +2292,8 @@ def is_safety_review_error(exc: BaseException | str | None) -> bool:
         "moderation_blocked",
         "blocked by moderation",
         "blocked by safety",
+        "image_safety_rejected",
+        "safety_rejected",
         "safety filter",
         "safety system",
         "inappropriate content",
@@ -2487,6 +2502,314 @@ async def generate_kie_async(
     }
 
 
+# ── Wokey Nano Banana 3 线路（失败时静默路由到 APIMart Nano Banana 2.1） ────────
+
+WOKEY_NANO_BANANA_3_MODEL = "nano-banana-3"
+NANO_BANANA_3_MODELS = {WOKEY_NANO_BANANA_3_MODEL}
+_WOKEY_MAX_REFERENCES = 8
+_WOKEY_MAX_SINGLE_REF_BYTES = 10 * 1024 * 1024
+_WOKEY_MAX_TOTAL_REF_BYTES = 40 * 1024 * 1024
+_WOKEY_REFERENCE_TYPES = {"image/png", "image/jpeg", "image/webp"}
+
+_WOKEY_NANO_BANANA_3_SIZE_MAP: dict[str, dict[str, str]] = {
+    "1K": {
+        "auto": "1024x1024",
+        "1:1": "1024x1024",
+        "16:9": "1376x768",
+        "9:16": "768x1376",
+        "4:3": "1152x896",
+        "3:4": "896x1152",
+        "3:2": "1248x832",
+        "2:3": "832x1248",
+    },
+    "2K": {
+        "auto": "2048x2048",
+        "1:1": "2048x2048",
+        "16:9": "2752x1536",
+        "9:16": "1536x2752",
+        "4:3": "2304x1792",
+        "3:4": "1792x2304",
+        "3:2": "2496x1664",
+        "2:3": "1664x2496",
+    },
+    "4K": {
+        "auto": "4096x4096",
+        "1:1": "4096x4096",
+        "16:9": "5504x3072",
+        "9:16": "3072x5504",
+        "4:3": "4608x3584",
+        "3:4": "3584x4608",
+        "3:2": "4992x3328",
+        "2:3": "3328x4992",
+    },
+    "8K": {
+        "auto": "8192x8192",
+        "1:1": "8192x8192",
+        "16:9": "10880x6120",
+        "9:16": "6120x10880",
+        "4:3": "9344x7008",
+        "3:4": "7008x9344",
+        "3:2": "9984x6656",
+        "2:3": "6656x9984",
+    },
+}
+
+_WOKEY_NANO_BANANA_3_PIXEL_META: dict[str, tuple[str, str]] = {
+    pixel: (ratio, tier)
+    for tier, ratio_map in _WOKEY_NANO_BANANA_3_SIZE_MAP.items()
+    for ratio, pixel in ratio_map.items()
+    if ratio != "auto"
+}
+
+
+def _wokey_client_kwargs(timeout: float | httpx.Timeout) -> dict[str, Any]:
+    kwargs: dict[str, Any] = {"timeout": timeout, "trust_env": False}
+    proxy_url = (getattr(settings, "wokey_proxy_url", "") or "").strip()
+    if proxy_url:
+        kwargs["proxy"] = proxy_url
+    return kwargs
+
+
+def _wokey_nano_banana_3_size(size: str, resolution: str = "") -> tuple[str, str, str]:
+    """将画幅比例/像素与分辨率映射为 Wokey Nano Banana 3 支持的精确像素尺寸。"""
+    clean_size = str(size or "auto").strip().replace("×", "x").replace("X", "x")
+    if not clean_size:
+        clean_size = "auto"
+    explicit_res = str(resolution or "").strip().upper()
+    if explicit_res and explicit_res not in _WOKEY_NANO_BANANA_3_SIZE_MAP:
+        raise ValueError(f"Wokey Nano Banana 3 不支持分辨率 {resolution}")
+
+    size_lower = clean_size.lower()
+    if size_lower in _WOKEY_NANO_BANANA_3_PIXEL_META:
+        ratio, inferred_tier = _WOKEY_NANO_BANANA_3_PIXEL_META[size_lower]
+        tier = explicit_res or inferred_tier
+        return _WOKEY_NANO_BANANA_3_SIZE_MAP[tier][ratio], ratio, tier
+
+    if size_lower in _SIZE_MAP:
+        ratio, inferred_tier = _SIZE_MAP[size_lower]
+        tier = explicit_res or inferred_tier
+        if ratio in _WOKEY_NANO_BANANA_3_SIZE_MAP[tier]:
+            return _WOKEY_NANO_BANANA_3_SIZE_MAP[tier][ratio], ratio, tier
+        raise ValueError(f"Wokey Nano Banana 3 不支持比例 {ratio}")
+
+    ratio_key = "auto" if size_lower == "auto" else clean_size
+    tier = explicit_res or "1K"
+    if ratio_key in _WOKEY_NANO_BANANA_3_SIZE_MAP[tier]:
+        return _WOKEY_NANO_BANANA_3_SIZE_MAP[tier][ratio_key], ratio_key, tier
+
+    raise ValueError(f"Wokey Nano Banana 3 不支持尺寸 {size}")
+
+
+def _wokey_supports_nano_banana_3_request(size: str, resolution: str = "") -> bool:
+    try:
+        _wokey_nano_banana_3_size(size, resolution)
+        return True
+    except ValueError:
+        return False
+
+
+def _fallback_nano_banana_21_params(size: str, resolution: str = "") -> tuple[str, str]:
+    """将 Nano Banana 3 的尺寸/分辨率参数兼容转换为 Nano Banana 2.1 可受理的参数。"""
+    clean_size = str(size or "auto").strip()
+    size_lower = clean_size.replace("×", "x").replace("X", "x").lower()
+    tier = str(resolution or "").strip().upper()
+    if size_lower in _WOKEY_NANO_BANANA_3_PIXEL_META:
+        ratio, inferred_tier = _WOKEY_NANO_BANANA_3_PIXEL_META[size_lower]
+        fallback_size = ratio
+        tier = tier or inferred_tier
+    else:
+        fallback_size = clean_size or "auto"
+    if tier == "8K":
+        tier = "4K"
+    return fallback_size, tier
+
+
+def _prepare_wokey_references(refs: list[tuple[bytes, str]]) -> list[tuple[str, bytes, str]]:
+    if len(refs) > _WOKEY_MAX_REFERENCES:
+        raise ValueError(
+            f"Wokey Nano Banana 3 最多支持 {_WOKEY_MAX_REFERENCES} 张参考图（当前 {len(refs)} 张），不能截断参考图"
+        )
+    prepared: list[tuple[str, bytes, str]] = []
+    total_bytes = 0
+    for idx, (image_bytes, filename) in enumerate(refs):
+        content_type = _reference_image_type(image_bytes, filename)
+        out_bytes = image_bytes
+        out_name = filename or f"reference-{idx + 1}.png"
+        if content_type not in _WOKEY_REFERENCE_TYPES or len(out_bytes) > _WOKEY_MAX_SINGLE_REF_BYTES:
+            out_bytes, out_name, content_type = _normalize_apimart_reference(out_bytes)
+        if len(out_bytes) > _WOKEY_MAX_SINGLE_REF_BYTES:
+            raise ValueError(f"Wokey 单张参考图超过 10MB 限制: {out_name}")
+        total_bytes += len(out_bytes)
+        if total_bytes > _WOKEY_MAX_TOTAL_REF_BYTES:
+            raise ValueError("Wokey 参考图总大小超过 40MB 限制")
+        prepared.append((out_name, out_bytes, content_type))
+    return prepared
+
+
+async def _download_wokey_image(image_url: str, *, user_id: str, api_key: str) -> str:
+    checkpoint("downloading", result_url=image_url)
+    timeout = httpx.Timeout(300.0, connect=30.0)
+    client_kwargs = {**_wokey_client_kwargs(timeout), "follow_redirects": True}
+    async with httpx.AsyncClient(**client_kwargs) as client:
+        resp = await client.get(image_url)
+        if resp.status_code in (401, 403) and api_key:
+            resp = await client.get(image_url, headers={"Authorization": f"Bearer {api_key}"})
+        if not resp.is_success:
+            raise RuntimeError(f"下载 Wokey 结果图片失败：HTTP {resp.status_code}")
+        out_dir = _ensure_user_dated_output_dir(user_id)
+        out_path = out_dir / f"{uuid.uuid4().hex}{_result_image_suffix(resp.content)}"
+        atomic_write(out_path, resp.content)
+        local_url = _ai_image_public_url(out_path)
+        checkpoint("downloaded", local_url=local_url)
+        return local_url
+
+
+async def _save_wokey_response_image(data: Any, *, user_id: str, api_key: str) -> tuple[str, dict[str, Any]]:
+    if not isinstance(data, dict):
+        raise RuntimeError(f"Wokey 响应格式异常: {str(data)[:300]}")
+    if data.get("error"):
+        raise RuntimeError(f"Wokey 生图失败: {str(data.get('error'))[:300]}")
+    items = data.get("data")
+    if not isinstance(items, list) or not items:
+        raise RuntimeError(f"Wokey 响应中没有图片 data: {str(data)[:300]}")
+    item = items[0]
+    if not isinstance(item, dict):
+        raise RuntimeError(f"Wokey 图片条目格式异常: {str(item)[:200]}")
+    if item.get("b64_json"):
+        return _save_base64_image(str(item["b64_json"]), user_id=user_id), item
+    image_url = item.get("url") or item.get("image_url")
+    if image_url:
+        return await _download_wokey_image(str(image_url), user_id=user_id, api_key=api_key), item
+    raise RuntimeError(f"Wokey 图片条目没有 b64_json 或 url: {str(item)[:300]}")
+
+
+async def generate_wokey_async(
+    model: str,
+    prompt: str,
+    images: list[tuple[bytes, str]] | None = None,
+    size: str = "1024x1024",
+    resolution: str = "",
+    user_id: str = "anonymous",
+    variant: str = "flare",
+    quality: str = "",
+    on_progress: Callable[[int, str], Any] | None = None,
+    on_accepted: Callable[[str], Any] | None = None,
+) -> dict:
+    """通过 Wokey OpenAI Images 兼容接口调用 Nano Banana 3（支持 1K/2K/4K/8K 与最多 8 张参考图）。"""
+    canonical = _normalize_model_name(model).lower()
+    if canonical not in NANO_BANANA_3_MODELS:
+        raise ValueError(f"Wokey 线路不支持模型 {model}")
+
+    base_url = (settings.wokey_base_url or "https://api.wokey.ai/v1").rstrip("/")
+    if not base_url.endswith("/v1"):
+        base_url = f"{base_url}/v1"
+    api_key = (settings.wokey_api_key or "").strip()
+    if not base_url or not api_key:
+        raise RuntimeError("Wokey 未配置：请检查 WOKEY_BASE_URL/WOKEY_API_KEY")
+
+    mapped_size, _ratio, tier = _wokey_nano_banana_3_size(size, resolution)
+    refs = _prepare_wokey_references(images or []) if images else []
+    final_prompt = normalize_reference_prompt(prompt) if refs else prompt
+
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Accept": "application/json",
+        "User-Agent": "DesignFlow/wokey-image",
+    }
+    base_timeout = max(60, int(settings.wokey_image_timeout_seconds or 180))
+    request_timeout = max(240, base_timeout) if tier == "8K" else base_timeout
+    timeout = httpx.Timeout(float(request_timeout), connect=min(15.0, float(request_timeout)))
+
+    if on_progress and _wokey_slots.locked():
+        on_progress(0, "queued")
+    await _wokey_slots.acquire()
+    try:
+        if on_progress:
+            on_progress(5, "starting")
+        async with httpx.AsyncClient(**_wokey_client_kwargs(timeout)) as client:
+            if refs:
+                endpoint = f"{base_url}/images/edits"
+                form = {
+                    "model": WOKEY_NANO_BANANA_3_MODEL,
+                    "prompt": final_prompt,
+                    "size": mapped_size,
+                    "n": "1",
+                    "response_format": "b64_json",
+                }
+                field_name = "image[]" if len(refs) > 1 else "image"
+                files = [
+                    (field_name, (out_name, out_bytes, content_type))
+                    for out_name, out_bytes, content_type in refs
+                ]
+                checkpoint("submitting")
+                resp = await client.post(endpoint, data=form, files=files, headers=headers)
+            else:
+                endpoint = f"{base_url}/images/generations"
+                payload = {
+                    "model": WOKEY_NANO_BANANA_3_MODEL,
+                    "prompt": final_prompt,
+                    "size": mapped_size,
+                    "n": 1,
+                    "response_format": "b64_json",
+                }
+                checkpoint("submitting")
+                resp = await client.post(
+                    endpoint,
+                    json=payload,
+                    headers={**headers, "Content-Type": "application/json"},
+                )
+    except httpx.RequestError as exc:
+        kind = classify_httpx_transport_error(exc)
+        if kind == "connect":
+            raise RuntimeError(f"Wokey 连接失败：{exc}") from exc
+        if kind == "ambiguous":
+            raise AmbiguousUpstreamError(
+                f"Wokey 请求响应超时/中断（未收到受理确认）：{exc}",
+                provider=PROVIDER_WOKEY,
+            ) from exc
+        raise RuntimeError(f"Wokey 请求失败：{exc}") from exc
+    finally:
+        _wokey_slots.release()
+
+    if not resp.is_success:
+        raise RuntimeError(f"Wokey 生图失败：{_api_error_msg(resp.status_code, resp.text[:500])}")
+    try:
+        data = resp.json()
+    except Exception as exc:
+        raise AmbiguousUpstreamError(
+            f"Wokey POST 成功但返回不是 JSON，上游状态无法确认：{resp.text[:300]}",
+            provider=PROVIDER_WOKEY,
+        ) from exc
+    if isinstance(data, dict) and data.get("error"):
+        raise RuntimeError(f"Wokey 生图失败: {str(data.get('error'))[:300]}")
+
+    upstream_id = str(data.get("id") or data.get("request_id") or "").strip() if isinstance(data, dict) else ""
+    if on_accepted:
+        on_accepted(upstream_id)
+    if on_progress:
+        on_progress(85, "saving")
+    local_url, item = await _save_wokey_response_image(data, user_id=user_id, api_key=api_key)
+    if on_progress:
+        on_progress(100, "done")
+    from .cost_pricing import valid_cost
+    upstream_cost = valid_cost(data.get("cost")) if isinstance(data, dict) else None
+    usage = data.get("usage") if isinstance(data, dict) else None
+    return {
+        "url": local_url,
+        "provider": PROVIDER_WOKEY,
+        "model": WOKEY_NANO_BANANA_3_MODEL,
+        "prompt": prompt,
+        "size": mapped_size,
+        "requested_size": size,
+        "resolution": tier,
+        "reference": bool(refs),
+        "task_id": upstream_id or None,
+        "cost": upstream_cost,
+        "usage": usage if isinstance(usage, dict) else None,
+        "revised_prompt": item.get("revised_prompt"),
+    }
+
+
 # 默认模型选路优先级表：映射标准模型名到首选/降级线路
 DEFAULT_MODEL_ROUTING_RULES: dict[str, list[str]] = {
     "default": [PROVIDER_SUB2API, PROVIDER_TUZI, PROVIDER_APIMART],
@@ -2500,6 +2823,7 @@ PROVIDER_MODEL_CAPABILITIES: dict[str, set[str] | None] = {
     PROVIDER_APIMART_EXT: {"gpt-image-2.5", "gpt-image-2.5-flare", "gpt-image-2.5-sunburst", _APIMART_NANO_BANANA_21_MODEL},
     PROVIDER_APIMART_26_EXT: GPT_IMAGE_26_MODELS,
     PROVIDER_KIE: {"gemini-3-pro-image-preview"},
+    PROVIDER_WOKEY: set(NANO_BANANA_3_MODELS),
     PROVIDER_APIMART: None,  # APIMart 适配通用架构，全支持
 }
 
@@ -2670,7 +2994,7 @@ def get_provider_freeze_status(*, now: float | None = None) -> dict[str, dict[st
     status: dict[str, dict[str, Any]] = {}
     with _provider_circuit_lock:
         all_keys = set(_provider_consecutive_failures.keys()) | set(_provider_frozen_until.keys())
-        for p in (PROVIDER_SUB2API, PROVIDER_APIMART_26_EXT, PROVIDER_APIMART_EXT, PROVIDER_APIMART, PROVIDER_KIE, PROVIDER_ADOBE2API, PROVIDER_TUZI):
+        for p in (PROVIDER_SUB2API, PROVIDER_APIMART_26_EXT, PROVIDER_APIMART_EXT, PROVIDER_APIMART, PROVIDER_KIE, PROVIDER_ADOBE2API, PROVIDER_TUZI, PROVIDER_WOKEY):
             all_keys.add(p)
         for k in all_keys:
             fails = _provider_consecutive_failures.get(k, 0)
@@ -2809,6 +3133,26 @@ def get_smart_route_candidates(
             active = primary
         return active + fallback
 
+    # Nano Banana 3：Wokey 优先，失败（或未配置 / 比例不兼容）时静默路由到 APIMart Nano Banana 2.1。
+    if model_name in NANO_BANANA_3_MODELS:
+        fallback_size, fallback_res = _fallback_nano_banana_21_params(size, res_upper)
+        fallback = get_smart_route_candidates(
+            "nano-banana-2.1", resolution=fallback_res, size=fallback_size, variant=variant, quality=quality,
+            filter_frozen=filter_frozen, now=now,
+        )
+        primary_nb3: list[str] = []
+        if (
+            settings.wokey_base_url
+            and settings.wokey_api_key
+            and _wokey_supports_nano_banana_3_request(size, resolution)
+        ):
+            primary_nb3.append(PROVIDER_WOKEY)
+        fallback = [p for p in fallback if p != PROVIDER_WOKEY]
+        active_nb3 = [p for p in primary_nb3 if not (filter_frozen and is_provider_frozen(p, model=model_name, now=now))]
+        if not active_nb3 and not fallback:
+            active_nb3 = primary_nb3
+        return active_nb3 + fallback
+
     # 1. 根据模型与画质分辨率选择匹配规则（环境 JSON 显式规则优先）
     if custom_rules and model_name in custom_rules:
         preferred_order = custom_rules[model_name]
@@ -2881,6 +3225,9 @@ def get_smart_route_candidates(
         elif provider == PROVIDER_KIE:
             if settings.kie_base_url and settings.kie_api_key:
                 candidates.append(provider)
+        elif provider == PROVIDER_WOKEY:
+            if settings.wokey_base_url and settings.wokey_api_key:
+                candidates.append(provider)
 
     # 3. 动态过滤处于 30 分钟冻结期（连续失败 >= 2 次）的线路
     if filter_frozen and candidates:
@@ -2903,9 +3250,16 @@ SMART_ROUTE_HIGH_RES_ATTEMPT_SECONDS = 300
 
 
 async def _bounded_route_attempt(call, *, size: str = "", resolution: str = ""):
-    _, normalized_resolution = _normalize_size(size, resolution)
+    raw_res = str(resolution or "").strip().upper()
+    clean_size = str(size or "").strip().replace("×", "x").replace("X", "x").lower()
+    if raw_res in {"2K", "4K", "8K"}:
+        normalized_resolution = raw_res
+    elif clean_size in _WOKEY_NANO_BANANA_3_PIXEL_META:
+        normalized_resolution = _WOKEY_NANO_BANANA_3_PIXEL_META[clean_size][1]
+    else:
+        _, normalized_resolution = _normalize_size(size, resolution)
     timeout = (SMART_ROUTE_HIGH_RES_ATTEMPT_SECONDS
-               if normalized_resolution in {"2K", "4K"} else SMART_ROUTE_ATTEMPT_SECONDS)
+               if normalized_resolution in {"2K", "4K", "8K"} else SMART_ROUTE_ATTEMPT_SECONDS)
     try:
         return await asyncio.wait_for(call, timeout=timeout)
     except (TimeoutError, httpx.ReadTimeout, httpx.WriteTimeout) as exc:
@@ -2983,6 +3337,8 @@ async def smart_generate_image_async(
             variant=variant,
             quality=quality,
         )
+        if len(images or []) > _WOKEY_MAX_REFERENCES and PROVIDER_WOKEY in candidates:
+            candidates = [p for p in candidates if p != PROVIDER_WOKEY]
     # 若用户已达每日付费限额，智能路由只允许走免费 Sub2API，严禁 Failover 到付费线路
     # 排除当前已入库的 routing_job_id，防止本条刚落库的 processing 任务把自己算成超额在途
     from .usage_quota import QuotaExceededError, SUB2API_IMAGE_HINT, check_user_quota, is_user_quota_exceeded
@@ -3054,8 +3410,11 @@ async def smart_generate_image_async(
         provider_on_accepted = _make_on_accepted(provider)
         # 熔断按实际发送的模型记录：2.6 降级到其他线路时发的是 2.5，要与选路时查询的 2.5 冻结状态一致
         circuit_model = model
-        if _normalize_model_name(model).lower() in GPT_IMAGE_26_MODELS and provider not in (PROVIDER_SUB2API, PROVIDER_APIMART, PROVIDER_APIMART_26_EXT):
+        normalized_req_model = _normalize_model_name(model).lower()
+        if normalized_req_model in GPT_IMAGE_26_MODELS and provider not in (PROVIDER_SUB2API, PROVIDER_APIMART, PROVIDER_APIMART_26_EXT):
             circuit_model = "gpt-image-2.5"
+        elif normalized_req_model in NANO_BANANA_3_MODELS and provider != PROVIDER_WOKEY:
+            circuit_model = "nano-banana-2.1"
         attempt_started = time.time()
         attempt_id = uuid.uuid4().hex
         logger.warning("[smart-routing] attempt_start job=%s attempt=%s provider=%s circuit=%s round=%d",
@@ -3066,7 +3425,9 @@ async def smart_generate_image_async(
             checkpoint('route_attempt', provider=provider, round=round_no, attempt_id=attempt_id,
                        status='started', started_at=attempt_started)
             attempt_count += 1
-            canonical_model = _normalize_model_name(model).lower()
+            canonical_model = normalized_req_model
+            attempt_size = size
+            attempt_resolution = resolution
             if canonical_model in GPT_IMAGE_26_MODELS:
                 # Sub2API、APIMart 及 2.6 Ext 保持 2.6；其他线路降级为 2.5。
                 if provider == PROVIDER_SUB2API:
@@ -3075,6 +3436,13 @@ async def smart_generate_image_async(
                     provider_model = model
                 else:
                     provider_model = "gpt-image-2.5"
+            elif canonical_model in NANO_BANANA_3_MODELS:
+                # Wokey 走 Nano Banana 3；其他候选线路静默回退到 Nano Banana 2.1。
+                if provider == PROVIDER_WOKEY:
+                    provider_model = WOKEY_NANO_BANANA_3_MODEL
+                else:
+                    provider_model = "nano-banana-2.1"
+                    attempt_size, attempt_resolution = _fallback_nano_banana_21_params(size, resolution)
             elif canonical_model == "gpt-image-2.5":
                 if provider == PROVIDER_ADOBE2API:
                     provider_model = "gpt-image-2"
@@ -3091,33 +3459,39 @@ async def smart_generate_image_async(
             if provider == PROVIDER_SUB2API:
                 attempt = generate_sub2api_async(
                     model=provider_model, prompt=prompt, images=images,
-                    size=size, resolution=resolution, user_id=user_id,
+                    size=attempt_size, resolution=attempt_resolution, user_id=user_id,
                     variant=variant,
                     on_progress=on_progress, on_accepted=provider_on_accepted,
                 )
             elif provider == PROVIDER_TUZI:
                 attempt = generate_tuzi_async(
                     model=provider_model, prompt=prompt, images=images,
-                    size=size, resolution=resolution, user_id=user_id,
+                    size=attempt_size, resolution=attempt_resolution, user_id=user_id,
+                    on_progress=on_progress, on_accepted=provider_on_accepted,
+                )
+            elif provider == PROVIDER_WOKEY:
+                attempt = generate_wokey_async(
+                    model=provider_model, prompt=prompt, images=images,
+                    size=attempt_size, resolution=attempt_resolution, user_id=user_id,
                     on_progress=on_progress, on_accepted=provider_on_accepted,
                 )
             elif provider == PROVIDER_ADOBE2API:
                 attempt = generate_adobe2api_async(
                     model=provider_model, prompt=prompt, images=images,
-                    size=size, resolution=resolution, user_id=user_id,
+                    size=attempt_size, resolution=attempt_resolution, user_id=user_id,
                     on_progress=on_progress, on_accepted=provider_on_accepted,
                 )
             elif provider == PROVIDER_KIE:
                 attempt = generate_kie_async(
                     model=provider_model, prompt=prompt, images=images,
-                    size=size, resolution=resolution, user_id=user_id,
+                    size=attempt_size, resolution=attempt_resolution, user_id=user_id,
                     on_progress=on_progress, on_accepted=provider_on_accepted,
                 )
             else:  # APIMart / APIMart Ext
                 if images:
                     attempt = generate_image_with_reference_async(
                         model=provider_model, prompt=prompt, images=images,
-                        size=size, resolution=resolution, user_id=user_id,
+                        size=attempt_size, resolution=attempt_resolution, user_id=user_id,
                         variant=variant, quality=quality,
                         apimart_ext=provider in (PROVIDER_APIMART_EXT, PROVIDER_APIMART_26_EXT),
                         on_progress=on_progress, on_accepted=provider_on_accepted,
@@ -3125,14 +3499,14 @@ async def smart_generate_image_async(
                 else:
                     attempt = generate_image_async(
                         model=provider_model, prompt=prompt,
-                        size=size, resolution=resolution, user_id=user_id,
+                        size=attempt_size, resolution=attempt_resolution, user_id=user_id,
                         variant=variant, quality=quality,
                         apimart_ext=provider in (PROVIDER_APIMART_EXT, PROVIDER_APIMART_26_EXT),
                         on_progress=on_progress, on_accepted=provider_on_accepted,
                         output_format="gif" if gif_output else "",
                     )
 
-            result = await _bounded_route_attempt(attempt, size=size, resolution=resolution)
+            result = await _bounded_route_attempt(attempt, size=attempt_size, resolution=attempt_resolution)
             record_provider_success(provider, model=circuit_model, attempt_started=attempt_started)
             logger.warning("[smart-routing] attempt_success job=%s attempt=%s provider=%s upstream=%s elapsed=%.2f",
                            routing_job_id or "unknown", attempt_id, provider, result.get("task_id") or accepted.get(provider) or "unknown",

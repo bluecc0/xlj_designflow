@@ -11,6 +11,7 @@ def turn_inputs(events: list[dict], turn_id: str) -> list[dict]:
 
 _MODEL_PATTERNS = [
     (r"nano[\s-]*banana[\s-]*(?:pro?(?![a-z]))?|香蕉(?:\s*pro)?", "nano-banana-pro"),
+    (r"nano[\s-]*banana[\s-]*3(?![0-9.])|香蕉[\s-]*3(?![0-9.])", "nano-banana-3"),
     (r"nano[\s-]*banana[\s-]*2\.1(?![0-9.])", "nano-banana-2.1"),
     (r"gpt[\s-]*image[\s-]*2\.6(?![0-9.])", "gpt-image-2.6"),
     (r"gpt[\s-]*image[\s-]*2\.5(?![0-9.])", "gpt-image-2.5"),
@@ -43,9 +44,11 @@ def _extract_clause_models(part: str) -> set[str]:
     for pattern, model in _MODEL_PATTERNS:
         if re.search(pattern, part, re.I):
             models.add(model)
-    if "nano-banana-2.1" in models and re.search(_MODEL_PATTERNS[1][0], part, re.I):
+    if (models & {"nano-banana-3", "nano-banana-2.1"}) and (
+        re.search(_MODEL_PATTERNS[1][0], part, re.I) or re.search(_MODEL_PATTERNS[2][0], part, re.I)
+    ):
         # The generic Banana alias must not shadow its numbered variant.
-        if not re.search(r"banana[\s-]*pro?(?![a-z])", part, re.I):
+        if not re.search(r"(?:banana|香蕉)[\s-]*pro?(?![a-z])", part, re.I):
             models.discard("nano-banana-pro")
     return models
 

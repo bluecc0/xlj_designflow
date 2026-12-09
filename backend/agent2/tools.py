@@ -57,8 +57,8 @@ from . import repair_policy
 from .skill_workflow import active_context
 
 DEFAULT_IMAGE_MODEL = "gpt-image-2.6"
-IMAGE_MODELS = ["gpt-image-2.6", "gpt-image-2.5", "gpt-image-2", "nano-banana-pro", "nano-banana-2.1",
-                SEEDREAM_MODEL]
+IMAGE_MODELS = ["gpt-image-2.6", "gpt-image-2.5", "gpt-image-2", "nano-banana-pro", "nano-banana-3",
+                "nano-banana-2.1", SEEDREAM_MODEL]
 
 
 def resolve_default_image_model(user_id: str) -> str | None:
@@ -85,7 +85,7 @@ def resolve_default_image_model(user_id: str) -> str | None:
     if DEFAULT_IMAGE_MODEL not in forbidden:
         return DEFAULT_IMAGE_MODEL
     return None
-RESOLUTIONS = ["1K", "1.5K", "2K", "4K"]
+RESOLUTIONS = ["1K", "1.5K", "2K", "4K", "8K"]
 ASPECT_RATIOS = ["auto", "1:1", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9", "2:3", "3:2", "2:1", "1:2", "21:9"]
 MAX_IMAGES_PER_CALL = 6
 MAX_REFERENCES_PER_IMAGE = 9
@@ -491,6 +491,8 @@ async def _generate_image(ctx: ToolContext, args: dict, release) -> dict:
         return {"error": f"model 只能是 {', '.join(IMAGE_MODELS)}（收到 {', '.join(bad)}）"}
     if SEEDREAM_MODEL in models and resolution not in {"1K", "1.5K", "2K"}:
         return _capability_confirmation("Seedream 5.5 仅支持 1K、1.5K、2K", '允许改用2K')
+    if resolution == "8K" and any(m != "nano-banana-3" for m in models):
+        return _capability_confirmation("8K 分辨率仅适用于 Nano Banana 3", '允许改用Nano Banana 3，保持8K')
     if any(m != SEEDREAM_MODEL for m in models):
         if resolution == "1.5K":
             return _capability_confirmation("Agent 的 1.5K 分辨率仅适用于 Seedream 5.5，多模型比较需按模型分批生成", '允许改用Seedream 5.5，保持1.5K')
@@ -1300,7 +1302,7 @@ def build_tools() -> dict[str, Tool]:
                  "aspect_ratio": {"type": "string", "enum": ASPECT_RATIOS,
                                   "description": "2:1、1:2、21:9 在本工具中仅适用于 Seedream 5.5"},
                  "resolution": {"type": "string", "enum": RESOLUTIONS,
-                                "description": "默认 1K；只有用户指定分辨率时才改。1.5K 仅适用于 Seedream 5.5；Seedream 5.5 支持 1K/1.5K/2K，不支持 4K"},
+                                "description": "默认 1K；只有用户指定分辨率时才改。1.5K 仅适用于 Seedream 5.5；8K 仅适用于 Nano Banana 3；Seedream 5.5 支持 1K/1.5K/2K，不支持 4K/8K"},
                  "model": {"type": "string", "enum": IMAGE_MODELS,
                            "description": "可选；留空时按「用户记忆偏好 > 个人中心默认生图模型 > gpt-image-2.6」自动选择。只有用户本轮指定模型、记忆有场景条件或要生成 GIF 时才显式填写"},
                  "variant": {"type": "string", "enum": ["flare", "sunburst"],

@@ -8,7 +8,7 @@ const DEFAULT_MODEL_OPTIONS = [
   ['gpt-image-2.6', 'GPT Image 2.6'],
   ['gpt-image-2', 'GPT Image 2'],
   ['nano-banana-pro', 'Nano Banana Pro'],
-  ['nano-banana-2.1', 'Nano Banana 2.1'],
+  ['nano-banana-3', 'Nano Banana 3'],
   ['seedream-5-5', 'Seedream 5.5'],
 ];
 const DEFAULT_RATIO_OPTIONS = [

@@ -60,6 +60,7 @@ const ADMIN_PROVIDERS = {
   bfl: 'BFL 线路',
   blf: 'BFL 线路',
   tuzi: '兔子线路',
+  wokey: 'Wokey 线路',
   penpot: 'Penpot',
   local: '本地处理',
   ps_expand: 'Photoshop 原生扩图',
@@ -1813,7 +1814,7 @@ function AdminPage({ user, onBack }) {
             <option value="">全部用户</option>{users.map(function(item) { return <option value={item.id} key={item.id}>{adminUserLabel(item)}</option>; })}
           </select>
           <select className="df-admin-control" value={taskFilters.provider} onChange={function(e) { setTaskFilter('provider', e.target.value); }}>
-            <option value="">全部渠道</option><option value="apimart">默认线路</option><option value="sub2api">订阅线路</option><option value="adobe2api">Adobe 线路</option><option value="bfl">BFL 线路</option><option value="penpot">Penpot</option><option value="local">本地处理</option><option value="ps_expand">Photoshop 原生扩图</option>
+            <option value="">全部渠道</option><option value="apimart">默认线路</option><option value="sub2api">订阅线路</option><option value="wokey">Wokey 线路</option><option value="adobe2api">Adobe 线路</option><option value="bfl">BFL 线路</option><option value="penpot">Penpot</option><option value="local">本地处理</option><option value="ps_expand">Photoshop 原生扩图</option>
           </select>
           <select className="df-admin-control" value={taskFilters.reference} onChange={function(e) { setTaskFilter('reference', e.target.value); }}>
             <option value="">参考图不限</option><option value="yes">使用参考图</option><option value="no">未用参考图</option>

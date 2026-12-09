@@ -54,6 +54,7 @@ from .ai_image import (
     can_route_image_via_sub2api,
     PROVIDER_SUB2API,
     PROVIDER_TUZI,
+    PROVIDER_WOKEY,
     PROVIDER_ADOBE2API,
     PROVIDER_APIMART,
     PROVIDER_AUTO,
@@ -65,6 +66,7 @@ from .ai_image import (
     generate_image_with_reference_async,
     generate_sub2api_async,
     generate_tuzi_async,
+    generate_wokey_async,
     generate_adobe2api_async,
     smart_generate_image_async,
     resume_image_async,
@@ -79,6 +81,7 @@ from .ai_image import (
     compress_image_to_data_url,
     normalize_model_name,
     GPT_IMAGE_26_MODELS,
+    NANO_BANANA_3_MODELS,
     gpt_image_26_on_sub2api,
     wants_gif_output,
 )
@@ -4905,6 +4908,14 @@ async def _execute_ai_image_background(
                 variant=variant, quality=quality,
                 on_progress=on_progress, on_accepted=lambda tid: on_accepted(PROVIDER_TUZI, tid),
             )
+        elif provider == PROVIDER_WOKEY:
+            on_attempt(provider)
+            result = await generate_wokey_async(
+                model=model, prompt=prompt, images=refs if refs else None,
+                size=size, resolution=resolution, user_id=user_id,
+                variant=variant, quality=quality,
+                on_progress=on_progress, on_accepted=lambda tid: on_accepted(PROVIDER_WOKEY, tid),
+            )
         elif provider == PROVIDER_ADOBE2API:
             on_attempt(provider)
             result = await generate_adobe2api_async(
@@ -4961,7 +4972,7 @@ async def _execute_ai_image_background(
                 cost=result.get("cost"),
                 upstream_cost_unit=result.get("cost_unit"),
                 usage=usage if isinstance(usage, dict) else None,
-                model=model,
+                model=str(result.get("model") or model),
                 provider=actual_provider,
                 resolution=resolution,
                 size=size,
@@ -6877,6 +6888,8 @@ async def ai_image_endpoint(
         and not (resolved_provider == PROVIDER_SUB2API and gpt_image_26_on_sub2api(resolution or "1K", quality))
     ):
         resolved = "gpt-image-2.5"
+    if resolved in NANO_BANANA_3_MODELS and resolved_provider not in (PROVIDER_AUTO, PROVIDER_WOKEY):
+        resolved = normalize_model_name("nano-banana-2.1")
     can_free_img = can_route_image_via_sub2api(
         resolved,
         provider=resolved_provider,
