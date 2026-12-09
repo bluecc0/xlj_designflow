@@ -3192,8 +3192,15 @@ const Composer = ({ onSend, onStop, onParseTable, onSmartDistribute, isLoading, 
     '2:3': { label: '2:3', qualities: ['1K', '2K', '4K', '8K'], preview: '832×1248', px: { '1K': '832×1248', '2K': '1664×2496', '4K': '3328×4992', '8K': '6656×9984' } },
     '4:3': { label: '4:3', qualities: ['1K', '2K', '4K', '8K'], preview: '1152×896', px: { '1K': '1152×896', '2K': '2304×1792', '4K': '4608×3584', '8K': '9344×7008' } },
     '3:4': { label: '3:4', qualities: ['1K', '2K', '4K', '8K'], preview: '896×1152', px: { '1K': '896×1152', '2K': '1792×2304', '4K': '3584×4608', '8K': '7008×9344' } },
+    '5:4': { label: '5:4', qualities: ['1K', '2K', '4K', '8K'] },
+    '4:5': { label: '4:5', qualities: ['1K', '2K', '4K', '8K'] },
     '16:9':{ label: '16:9', qualities: ['1K', '2K', '4K', '8K'], preview: '1376×768', px: { '1K': '1376×768', '2K': '2752×1536', '4K': '5504×3072', '8K': '10880×6120' } },
     '9:16':{ label: '9:16', qualities: ['1K', '2K', '4K', '8K'], preview: '768×1376', px: { '1K': '768×1376', '2K': '1536×2752', '4K': '3072×5504', '8K': '6120×10880' } },
+    '21:9':{ label: '21:9', qualities: ['1K', '2K', '4K', '8K'] },
+    '1:4': { label: '1:4', qualities: ['1K', '2K', '4K', '8K'] },
+    '4:1': { label: '4:1', qualities: ['1K', '2K', '4K', '8K'] },
+    '1:8': { label: '1:8', qualities: ['1K', '2K', '4K', '8K'] },
+    '8:1': { label: '8:1', qualities: ['1K', '2K', '4K', '8K'] },
   };
   const seedreamOptions = {};
   ['auto', '1:1', '3:2', '2:3', '4:3', '3:4', '16:9', '9:16', '2:1', '1:2', '21:9'].forEach(function(ratio) {
@@ -5592,7 +5599,7 @@ const AGENT2_TOOL_LABELS = {
 const agent2StripNext = function(text) { return String(text || '').replace(/\[\[[\s\S]*$/, '').trimEnd(); };
 const AGENT2_MODEL_NAMES = {
   'gpt-image-2.6': 'GPT Image 2.6', 'gpt-image-2.5': 'GPT Image 2.5', 'gpt-image-2': 'GPT Image 2', 'nano-banana-pro': 'Nano Banana Pro',
-  'nano-banana-3': 'Nano Banana 3', 'gemini-nano-banana-3': 'Nano Banana 3', 'nano-banana-2.1': 'Nano Banana 2.1', 'seedream-5-5': 'Seedream 5.5', 'seedream-5.5': 'Seedream 5.5', 'seedream-5.0-pro': 'Seedream 5.0 Pro', 'seedream-5.0-flash': 'Seedream 5.0 Flash',
+  'nano-banana-3': 'Nano Banana 3', 'nano-banana-3-ext': 'Nano Banana 3', 'gemini-nano-banana-3': 'Nano Banana 3', 'nano-banana-2.1': 'Nano Banana 2.1', 'seedream-5-5': 'Seedream 5.5', 'seedream-5.5': 'Seedream 5.5', 'seedream-5.0-pro': 'Seedream 5.0 Pro', 'seedream-5.0-flash': 'Seedream 5.0 Flash',
 };
 const AGENT2_TERMINAL = { 'turn.finished': true, 'turn.failed': true, 'turn.cancelled': true, 'input.required': true };
 const agent2Sleep = function(ms) { return new Promise(function(resolve) { setTimeout(resolve, ms); }); };
@@ -6307,7 +6314,7 @@ const Chat = ({ template, onComposeComplete, user, onRequestSpecialTemplate, see
     if (!value) return '';
     if (/^seedream-5[.-](?:5|0-(?:pro|flash))$/.test(value)) return 'seedream-5-5';
     if (
-      value === 'nano-banana-3' || value === 'gemini-nano-banana-3' || value === 'gemini-nano-banana-3-preview' ||
+      value === 'nano-banana-3' || value === 'nano-banana-3-ext' || value === 'gemini-nano-banana-3' || value === 'gemini-nano-banana-3-preview' ||
       value === 'google/nano-banana-3' || value === 'google/gemini-nano-banana-3' ||
       value === 'nano-banana-2.1' || value === 'gemini-nano-banana-2.1' || value === 'gemini-nano-banana-2.1-ext'
     ) return 'nano-banana-3';

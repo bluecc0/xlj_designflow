@@ -86,6 +86,7 @@ SUPPORTED_MODELS: dict[str, str] = {
     "nano-banana-pro": "gemini-3-pro-image-preview",
     "nano-banana-2.1": "gemini-nano-banana-2.1",
     "nano-banana-3": "nano-banana-3",
+    "nano-banana-3-ext": "nano-banana-3",
     "gemini-nano-banana-3": "nano-banana-3",
     "gemini-nano-banana-3-preview": "nano-banana-3",
     "google/nano-banana-3": "nano-banana-3",
@@ -104,7 +105,8 @@ SLASH_MODEL_MAP = SUPPORTED_MODELS
 PROVIDER_APIMART = "apimart"
 PROVIDER_APIMART_EXT = "apimart-ext"
 PROVIDER_APIMART_26_EXT = "apimart-26-ext"
-APIMART_ASYNC_PROVIDERS = {PROVIDER_APIMART, PROVIDER_APIMART_EXT, PROVIDER_APIMART_26_EXT}
+PROVIDER_APIMART_NB3_EXT = "apimart-nb3-ext"
+APIMART_ASYNC_PROVIDERS = {PROVIDER_APIMART, PROVIDER_APIMART_EXT, PROVIDER_APIMART_26_EXT, PROVIDER_APIMART_NB3_EXT}
 PROVIDER_ADOBE2API = "adobe2api"
 PROVIDER_TUZI = "tuzi"
 PROVIDER_KIE = "kie"
@@ -458,6 +460,7 @@ _APIMART_GPT_IMAGE_25_MODELS = {"gpt-image-2.5-flare", "gpt-image-2.5-sunburst"}
 _GPT_IMAGE_26_VARIANT_MODELS = {"gpt-image-2.6-flare", "gpt-image-2.6-sunburst"}
 _APIMART_NANO_BANANA_21_MODEL = "gemini-nano-banana-2.1"
 _APIMART_NANO_BANANA_3_MODEL = "gemini-nano-banana-3"
+_APIMART_NANO_BANANA_3_EXT_MODEL = "nano-banana-3-ext"
 _NANO_BANANA_21_EXTRA_RATIOS = {"4:5", "1:4", "4:1", "1:8", "8:1", "21:9"}
 _NANO_BANANA_3_RATIOS = {
     "auto", "1:1", "1:4", "1:8", "2:3", "3:2", "3:4", "4:1", "4:3", "4:5", "5:4", "8:1", "9:16", "16:9", "21:9",
@@ -1066,17 +1069,24 @@ async def _submit_generation_task(
         if ratio in _SEEDREAM_5_RATIOS and ratio != "auto":
             payload["resolution"] = resolution
     elif is_nano_banana_3:
-        if apimart_ext:
-            raise ValueError("Nano Banana 3 仅支持 APIMart 普通线路")
         if len(reference_urls or []) > 14:
             raise ValueError("Nano Banana 3 最多支持 14 张参考图")
-        payload = {
-            "model": _APIMART_NANO_BANANA_3_MODEL,
-            "prompt": final_prompt,
-            "size": ratio,
-            "resolution": resolution.upper(),
-            "n": 1,
-        }
+        if apimart_ext:
+            # APIMart nano-banana-3-ext 规范：使用 aspect_ratio + resolution，提交时省略 n / quality / async。
+            payload = {
+                "model": _APIMART_NANO_BANANA_3_EXT_MODEL,
+                "prompt": final_prompt,
+                "aspect_ratio": ratio,
+                "resolution": resolution.upper(),
+            }
+        else:
+            payload = {
+                "model": _APIMART_NANO_BANANA_3_MODEL,
+                "prompt": final_prompt,
+                "size": ratio,
+                "resolution": resolution.upper(),
+                "n": 1,
+            }
     elif is_nano_banana_21:
         payload = {
             "model": f"{_APIMART_NANO_BANANA_21_MODEL}-ext" if apimart_ext else model_name,
@@ -1129,7 +1139,7 @@ async def _submit_generation_task(
         payload["image_urls"] = reference_urls
     endpoint = f"{base_url}/v1/images/generations"
     request_headers = dict(headers)
-    if apimart_ext and not is_nano_banana_21 and not is_gpt_26_ext:
+    if apimart_ext and not is_nano_banana_21 and not is_gpt_26_ext and not is_nano_banana_3:
         request_headers["X-APIMart-Response-Version"] = "2026-07-27"
         request_headers["Idempotency-Key"] = str(uuid.uuid4())
     checkpoint("submitting")
@@ -2882,6 +2892,7 @@ PROVIDER_MODEL_CAPABILITIES: dict[str, set[str] | None] = {
     PROVIDER_ADOBE2API: {"gemini-3-pro-image-preview", "gpt-image-2"},
     PROVIDER_APIMART_EXT: {"gpt-image-2.5", "gpt-image-2.5-flare", "gpt-image-2.5-sunburst", _APIMART_NANO_BANANA_21_MODEL},
     PROVIDER_APIMART_26_EXT: GPT_IMAGE_26_MODELS,
+    PROVIDER_APIMART_NB3_EXT: set(NANO_BANANA_3_MODELS),
     PROVIDER_KIE: {"gemini-3-pro-image-preview"},
     PROVIDER_WOKEY: set(NANO_BANANA_3_MODELS),
     PROVIDER_APIMART: None,  # APIMart 适配通用架构，全支持
@@ -3054,7 +3065,7 @@ def get_provider_freeze_status(*, now: float | None = None) -> dict[str, dict[st
     status: dict[str, dict[str, Any]] = {}
     with _provider_circuit_lock:
         all_keys = set(_provider_consecutive_failures.keys()) | set(_provider_frozen_until.keys())
-        for p in (PROVIDER_SUB2API, PROVIDER_APIMART_26_EXT, PROVIDER_APIMART_EXT, PROVIDER_APIMART, PROVIDER_KIE, PROVIDER_ADOBE2API, PROVIDER_TUZI, PROVIDER_WOKEY):
+        for p in (PROVIDER_SUB2API, PROVIDER_APIMART_26_EXT, PROVIDER_APIMART_NB3_EXT, PROVIDER_APIMART_EXT, PROVIDER_APIMART, PROVIDER_KIE, PROVIDER_ADOBE2API, PROVIDER_TUZI, PROVIDER_WOKEY):
             all_keys.add(p)
         for k in all_keys:
             fails = _provider_consecutive_failures.get(k, 0)
@@ -3193,7 +3204,7 @@ def get_smart_route_candidates(
             active = primary
         return active + fallback
 
-    # Nano Banana 3：切换到 APIMart 官方线路（gemini-nano-banana-3）；
+    # Nano Banana 3：APIMart Ext（nano-banana-3-ext）第一顺位 → APIMart 官方线路（gemini-nano-banana-3）；
     # Wokey 暂停使用（需要恢复时加回 PROVIDER_WOKEY）。
     # 失败或熔断时静默回退到 APIMart Ext（gemini-nano-banana-2.1-ext）。
     if model_name in NANO_BANANA_3_MODELS:
@@ -3204,10 +3215,11 @@ def get_smart_route_candidates(
         )
         primary_nb3: list[str] = []
         if settings.ai_image_api_key:
+            primary_nb3.append(PROVIDER_APIMART_NB3_EXT)
             primary_nb3.append(PROVIDER_APIMART)
-        # PROVIDER_APIMART 在执行层走 gemini-nano-banana-3，只能按 nano-banana-3 冻结状态进入；
-        # 兜底列表仅保留非 APIMart 普通线路（即 APIMart Ext -> nano-banana-2.1-ext），并跳过暂停的 Wokey。
-        fallback = [p for p in fallback if p not in (PROVIDER_APIMART, PROVIDER_WOKEY)]
+        # PROVIDER_APIMART_NB3_EXT / PROVIDER_APIMART 在执行层走 Nano Banana 3，只能按 nano-banana-3 冻结状态进入；
+        # 兜底列表仅保留非主线路（即 APIMart Ext -> gemini-nano-banana-2.1-ext），并跳过暂停的 Wokey。
+        fallback = [p for p in fallback if p not in (PROVIDER_APIMART_NB3_EXT, PROVIDER_APIMART, PROVIDER_WOKEY)]
         active_nb3 = [p for p in primary_nb3 if not (filter_frozen and is_provider_frozen(p, model=model_name, now=now))]
         if not active_nb3 and not fallback:
             active_nb3 = primary_nb3
@@ -3471,7 +3483,7 @@ async def smart_generate_image_async(
         normalized_req_model = _normalize_model_name(model).lower()
         if normalized_req_model in GPT_IMAGE_26_MODELS and provider not in (PROVIDER_SUB2API, PROVIDER_APIMART, PROVIDER_APIMART_26_EXT):
             circuit_model = "gpt-image-2.5"
-        elif normalized_req_model in NANO_BANANA_3_MODELS and provider != PROVIDER_APIMART:
+        elif normalized_req_model in NANO_BANANA_3_MODELS and provider not in (PROVIDER_APIMART_NB3_EXT, PROVIDER_APIMART):
             circuit_model = "nano-banana-2.1"
         attempt_started = time.time()
         attempt_id = uuid.uuid4().hex
@@ -3495,8 +3507,8 @@ async def smart_generate_image_async(
                 else:
                     provider_model = "gpt-image-2.5"
             elif canonical_model in NANO_BANANA_3_MODELS:
-                # APIMart 普通线路走 gemini-nano-banana-3；其他候选线路（如 APIMart Ext）静默回退到 Nano Banana 2.1。
-                if provider == PROVIDER_APIMART:
+                # APIMart NB3 Ext 与 APIMart 普通线路走 Nano Banana 3；其他候选线路（如 APIMart Ext）静默回退到 Nano Banana 2.1。
+                if provider in (PROVIDER_APIMART_NB3_EXT, PROVIDER_APIMART):
                     provider_model = "nano-banana-3"
                 else:
                     provider_model = "nano-banana-2.1"
@@ -3551,7 +3563,7 @@ async def smart_generate_image_async(
                         model=provider_model, prompt=prompt, images=images,
                         size=attempt_size, resolution=attempt_resolution, user_id=user_id,
                         variant=variant, quality=quality,
-                        apimart_ext=provider in (PROVIDER_APIMART_EXT, PROVIDER_APIMART_26_EXT),
+                        apimart_ext=provider in (PROVIDER_APIMART_EXT, PROVIDER_APIMART_26_EXT, PROVIDER_APIMART_NB3_EXT),
                         on_progress=on_progress, on_accepted=provider_on_accepted,
                     )
                 else:
@@ -3559,7 +3571,7 @@ async def smart_generate_image_async(
                         model=provider_model, prompt=prompt,
                         size=attempt_size, resolution=attempt_resolution, user_id=user_id,
                         variant=variant, quality=quality,
-                        apimart_ext=provider in (PROVIDER_APIMART_EXT, PROVIDER_APIMART_26_EXT),
+                        apimart_ext=provider in (PROVIDER_APIMART_EXT, PROVIDER_APIMART_26_EXT, PROVIDER_APIMART_NB3_EXT),
                         on_progress=on_progress, on_accepted=provider_on_accepted,
                         output_format="gif" if gif_output else "",
                     )
