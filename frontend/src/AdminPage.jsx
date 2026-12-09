@@ -1351,6 +1351,7 @@ function AdminPage({ user, onBack }) {
     price_1_5k: '0.05',
     price_2k: '0.06',
     price_4k: '0.08',
+    price_8k: '',
     input_per_1m: '1.0',
     output_per_1m: '4.0',
     note: '',
@@ -1506,6 +1507,7 @@ function AdminPage({ user, onBack }) {
             price_1_5k: String(it.price_1_5k != null ? it.price_1_5k : Number((p1 * 1.25).toFixed(4))),
             price_2k: String(it.price_2k != null ? it.price_2k : Number((p1 * 1.5).toFixed(4))),
             price_4k: String(it.price_4k != null ? it.price_4k : Number((p1 * 2.0).toFixed(4))),
+            price_8k: it.price_8k != null ? String(it.price_8k) : '',
             input_per_1m: it.input_per_1m != null ? String(it.input_per_1m) : '1.0',
             output_per_1m: it.output_per_1m != null ? String(it.output_per_1m) : '4.0',
             note: it.note || '',
@@ -1540,6 +1542,9 @@ function AdminPage({ user, onBack }) {
       payload.price_1_5k = Number(draft.price_1_5k || 0);
       payload.price_2k = Number(draft.price_2k || 0);
       payload.price_4k = Number(draft.price_4k || 0);
+      if (String(draft.price_8k == null ? '' : draft.price_8k).trim() !== '') {
+        payload.price_8k = Number(draft.price_8k);
+      }
     }
     return window.API.saveAdminCostPricing(payload)
       .then(function(res) {
@@ -1571,6 +1576,9 @@ function AdminPage({ user, onBack }) {
       payload.price_1_5k = Number(newPricing.price_1_5k || 0);
       payload.price_2k = Number(newPricing.price_2k || 0);
       payload.price_4k = Number(newPricing.price_4k || 0);
+      if (String(newPricing.price_8k == null ? '' : newPricing.price_8k).trim() !== '') {
+        payload.price_8k = Number(newPricing.price_8k);
+      }
     }
     return window.API.saveAdminCostPricing(payload)
       .then(function(res) {
@@ -2109,6 +2117,7 @@ function AdminPage({ user, onBack }) {
                   <input className="df-admin-control" type="number" step="0.0001" min="0" style={{ width: 82, boxSizing: 'border-box' }} placeholder="1.5K ($)" title="1.5K 单价 ($)" value={newPricing.price_1_5k} onChange={function(e) { setNewPricing(Object.assign({}, newPricing, { price_1_5k: e.target.value })); }} />
                   <input className="df-admin-control" type="number" step="0.0001" min="0" style={{ width: 82, boxSizing: 'border-box' }} placeholder="2K ($)" title="2K 单价 ($)" value={newPricing.price_2k} onChange={function(e) { setNewPricing(Object.assign({}, newPricing, { price_2k: e.target.value })); }} />
                   <input className="df-admin-control" type="number" step="0.0001" min="0" style={{ width: 82, boxSizing: 'border-box' }} placeholder="4K ($)" title="4K 单价 ($)" value={newPricing.price_4k} onChange={function(e) { setNewPricing(Object.assign({}, newPricing, { price_4k: e.target.value })); }} />
+                  <input className="df-admin-control" type="number" step="0.0001" min="0" style={{ width: 82, boxSizing: 'border-box' }} placeholder="8K ($)" title="8K 单价 ($)（可选）" value={newPricing.price_8k} onChange={function(e) { setNewPricing(Object.assign({}, newPricing, { price_8k: e.target.value })); }} />
                 </>
               ) : (
                 <>
@@ -2153,7 +2162,7 @@ function AdminPage({ user, onBack }) {
                     <th>模型</th>
                     <th>类型</th>
                     <th>状态</th>
-                    <th>单价设置 (USD · 1K / 1.5K / 2K / 4K 或 Token)</th>
+                    <th>单价设置 (USD · 1K / 1.5K / 2K / 4K / 8K 或 Token)</th>
                     <th>备注</th>
                     <th>最近更新</th>
                     <th>操作</th>
@@ -2198,6 +2207,8 @@ function AdminPage({ user, onBack }) {
                               <input className="df-admin-control" type="number" step="0.0001" min="0" style={{ width: 68, height: 28, boxSizing: 'border-box' }} value={draft.price_2k || ''} onChange={function(e) { setDraft('price_2k', e.target.value); }} />
                               <span className="df-admin-muted" style={{ fontSize: 10 }}>4K</span>
                               <input className="df-admin-control" type="number" step="0.0001" min="0" style={{ width: 68, height: 28, boxSizing: 'border-box' }} value={draft.price_4k || ''} onChange={function(e) { setDraft('price_4k', e.target.value); }} />
+                              <span className="df-admin-muted" style={{ fontSize: 10 }}>8K</span>
+                              <input className="df-admin-control" type="number" step="0.0001" min="0" placeholder="-" style={{ width: 68, height: 28, boxSizing: 'border-box' }} value={draft.price_8k || ''} onChange={function(e) { setDraft('price_8k', e.target.value); }} />
                               <span className="df-admin-muted" style={{ fontSize: 10, whiteSpace: 'nowrap' }}>$/次</span>
                             </div>
                           )}

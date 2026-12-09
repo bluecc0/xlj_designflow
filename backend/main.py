@@ -82,6 +82,7 @@ from .ai_image import (
     normalize_model_name,
     GPT_IMAGE_26_MODELS,
     NANO_BANANA_3_MODELS,
+    _fallback_nano_banana_21_params,
     gpt_image_26_on_sub2api,
     wants_gif_output,
 )
@@ -4974,8 +4975,8 @@ async def _execute_ai_image_background(
                 usage=usage if isinstance(usage, dict) else None,
                 model=str(result.get("model") or model),
                 provider=actual_provider,
-                resolution=resolution,
-                size=size,
+                resolution=str(result.get("resolution") or resolution),
+                size=str(result.get("size") or size),
             )
         except Exception:
             logger.exception("failed to persist ai_image_job cost: job_id=%s", job_id)
@@ -5873,6 +5874,8 @@ async def ai_image_retry(request: Request):
     effective_prompt = resolved_prompt or prompt
     prompt_trace = old_job.get("prompt_trace") or ""
     model = (old_job.get("model") or "gpt-image-2.5").strip()
+    if model.lower() in {"nano-banana-2.1", "gemini-nano-banana-2.1", "gemini-nano-banana-2.1-ext"}:
+        model = "nano-banana-3"
     # FLUX 换装任务的参考图已是 [人物图, 服装拼图]，重试必须仍走 BFL
     retry_provider = PROVIDER_BFL if model == FLUX_VTO_MODEL else PROVIDER_AUTO
     size = (old_job.get("size") or "1024x1024").strip()
@@ -6890,6 +6893,7 @@ async def ai_image_endpoint(
         resolved = "gpt-image-2.5"
     if resolved in NANO_BANANA_3_MODELS and resolved_provider not in (PROVIDER_AUTO, PROVIDER_WOKEY):
         resolved = normalize_model_name("nano-banana-2.1")
+        size, resolution = _fallback_nano_banana_21_params(size, resolution)
     can_free_img = can_route_image_via_sub2api(
         resolved,
         provider=resolved_provider,
@@ -8083,6 +8087,7 @@ def admin_save_cost_center_pricing(request: Request, body: dict):
             price_1_5k=body.get("price_1_5k"),
             price_2k=body.get("price_2k"),
             price_4k=body.get("price_4k"),
+            price_8k=body.get("price_8k"),
             input_per_1m=body.get("input_per_1m"),
             output_per_1m=body.get("output_per_1m"),
             resolution_2k_mult=body.get("resolution_2k_mult", 1.5),

@@ -168,7 +168,12 @@ def _api_error_msg(status: int, raw: str) -> str:
             body = _json.loads(raw)
             err = body.get("error") if isinstance(body, dict) else None
             if isinstance(err, dict):
-                detail = err.get("message") or err.get("code") or raw
+                code = str(err.get("code") or "").strip()
+                msg = str(err.get("message") or "").strip()
+                if code and msg:
+                    detail = msg if code.lower() in msg.lower() else f"{code}: {msg}"
+                else:
+                    detail = msg or code or raw
             elif isinstance(err, str):
                 detail = err
         except Exception:
@@ -2716,7 +2721,8 @@ async def generate_wokey_async(
         "Accept": "application/json",
         "User-Agent": "DesignFlow/wokey-image",
     }
-    base_timeout = max(60, int(settings.wokey_image_timeout_seconds or 180))
+    base_timeout = max(60, int(settings.wokey_image_timeout_seconds or 120))
+    # 智能路由外层对 1K 上限为 SMART_ROUTE_ATTEMPT_SECONDS (120s)，2K/4K/8K 上限为 300s。
     request_timeout = max(240, base_timeout) if tier == "8K" else base_timeout
     timeout = httpx.Timeout(float(request_timeout), connect=min(15.0, float(request_timeout)))
 

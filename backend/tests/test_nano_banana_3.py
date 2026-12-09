@@ -236,10 +236,24 @@ class NanoBanana3Test(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(apimart_submitted[0]["image_urls"]), 9)
 
     async def test_wokey_safety_rejection_stops_routing_without_freezing(self):
-        def wokey_handler(request: httpx.Request) -> httpx.Response:
-            return httpx.Response(400, json={"error": {"code": "image_safety_rejected", "message": "Blocked by safety"}})
+        apimart_calls = 0
 
-        with patch.object(ai_image, "_wokey_client_kwargs", return_value={"transport": httpx.MockTransport(wokey_handler)}):
+        def wokey_handler(request: httpx.Request) -> httpx.Response:
+            # Intentionally omit any "safety" word from message to prove error.code is preserved.
+            return httpx.Response(
+                400,
+                json={"error": {"code": "image_safety_rejected", "message": "Request rejected by provider"}},
+            )
+
+        def apimart_handler(request: httpx.Request) -> httpx.Response:
+            nonlocal apimart_calls
+            apimart_calls += 1
+            return httpx.Response(200, json={"data": [{"task_id": "should-not-run"}]})
+
+        with (
+            patch.object(ai_image, "_wokey_client_kwargs", return_value={"transport": httpx.MockTransport(wokey_handler)}),
+            patch.object(ai_image, "_ai_image_client_kwargs", return_value={"transport": httpx.MockTransport(apimart_handler)}),
+        ):
             with self.assertRaises(ai_image.SafetyReviewError):
                 await ai_image.smart_generate_image_async(
                     model="nano-banana-3",
@@ -248,7 +262,144 @@ class NanoBanana3Test(unittest.IsolatedAsyncioTestCase):
                     resolution="1K",
                     user_id="tester",
                 )
+        self.assertEqual(apimart_calls, 0)
         self.assertFalse(ai_image.is_provider_frozen("wokey", model="nano-banana-3"))
+
+    def test_db_8k_pricing_persists_and_fallback_21_bills_at_4k(self):
+        # 1. Fresh DB seeded via init_db() preserves nano-banana-3 8K price ($0.10) when Wokey returns no cost.
+        job_store.save_ai_image_job(
+            job_id="job-nb3-8k",
+            user_id="tester",
+            status="done",
+            model="nano-banana-3",
+            prompt="8K poster",
+            size="10880x6120",
+            resolution="8K",
+            provider="wokey",
+            image_url="/ai-images/tester/8k.jpg",
+        )
+        job_store.update_ai_image_job_cost(
+            "job-nb3-8k",
+            cost=None,
+            model="nano-banana-3",
+            provider="wokey",
+            resolution="8K",
+            size="10880x6120",
+        )
+        def _db_job_cost(jid: str) -> tuple[float | None, str | None]:
+            with job_store._connect() as conn:
+                row = conn.execute("SELECT cost, cost_source FROM ai_image_jobs WHERE id = ?", (jid,)).fetchone()
+                return (float(row["cost"]) if row and row["cost"] is not None else None, row["cost_source"] if row else None)
+
+        job_8k_cost, _ = _db_job_cost("job-nb3-8k")
+        self.assertEqual(job_8k_cost, 0.10)
+
+        # 2. Silent fallback to APIMart Nano Banana 2.1 (degraded to 4K) with no upstream cost bills at 4K ($0.06), not 8K ($0.12).
+        job_store.save_ai_image_job(
+            job_id="job-nb3-fallback",
+            user_id="tester",
+            status="done",
+            model="nano-banana-3",
+            prompt="8K poster fallback",
+            size="16:9",
+            resolution="8K",
+            provider="apimart",
+            image_url="/ai-images/tester/fb.png",
+        )
+        job_store.update_ai_image_job_cost(
+            "job-nb3-fallback",
+            cost=None,
+            model="gemini-nano-banana-2.1",
+            provider="apimart",
+            resolution="4K",
+            size="16:9",
+        )
+        job_fb_cost, _ = _db_job_cost("job-nb3-fallback")
+        self.assertEqual(job_fb_cost, 0.06)
+
+        # 3. Partial DB override without price_8k must not clobber default 8K price ($0.10).
+        est, _ = cost_pricing.estimate_image_cost(
+            "nano-banana-3",
+            provider="wokey",
+            resolution="8K",
+            db_overrides={"nano-banana-3": {"price_1k": 0.015, "price_2k": 0.025, "price_4k": 0.035}},
+        )
+        self.assertEqual(est, 0.10)
+
+        # 4. Admin pricing API list + save round-trips price_8k and syncs non-upstream history.
+        items = {item["model_key"]: item for item in job_store.list_admin_model_pricing() if item["category"] == "image"}
+        self.assertEqual(items["nano-banana-3"]["price_8k"], 0.10)
+        saved = job_store.save_admin_model_pricing(
+            category="image",
+            model_key="nano-banana-3",
+            price_1k=0.015,
+            price_1_5k=0.02,
+            price_2k=0.025,
+            price_4k=0.035,
+            price_8k=0.12,
+            sync_history=True,
+        )
+        self.assertEqual(saved["item"]["price_8k"], 0.12)
+        self.assertEqual(_db_job_cost("job-nb3-8k")[0], 0.12)
+
+    def test_explicit_apimart_provider_downgrades_8k_and_retry_upgrades_21(self):
+        from fastapi.testclient import TestClient
+        from backend import main
+
+        fake_user = {"id": "tester", "username": "tester", "role": "user"}
+        launched: list[dict] = []
+
+        async def fake_bg(**kwargs):
+            launched.append(kwargs)
+
+        def fake_track(coro):
+            coro.close()
+
+        with (
+            patch.object(main, "_current_user", return_value=fake_user),
+            patch.object(main, "get_user_by_session", return_value=fake_user),
+            patch.object(main, "enforce_user_quota_http", return_value={}),
+            patch.object(main, "_run_ai_image_background", side_effect=fake_bg),
+            patch.object(main, "_track_ai_image_task", side_effect=fake_track),
+            patch.object(main, "get_model_routes", return_value=[]),
+        ):
+            client = TestClient(main.app)
+            client.cookies.set("designflow_session", "test-session")
+            # Explicit provider=apimart with nano-banana-3 + 8K pixel size degrades cleanly to 2.1 + 16:9 + 4K.
+            resp = client.post(
+                "/ai-image",
+                data={
+                    "prompt": "海报测试",
+                    "model": "nano-banana-3",
+                    "provider": "apimart",
+                    "size": "10880x6120",
+                    "resolution": "8K",
+                },
+            )
+            self.assertEqual(resp.status_code, 200, resp.text)
+            job_id = resp.json()["job_id"]
+            job = job_store.load_ai_image_job(job_id)
+            self.assertEqual(job["model"], "gemini-nano-banana-2.1")
+            self.assertEqual(job["size"], "16:9")
+            self.assertEqual(job["resolution"], "4K")
+
+            # Retrying a legacy failed nano-banana-2.1 job upgrades it to nano-banana-3.
+            job_store.save_ai_image_job(
+                job_id="legacy-nb21-failed",
+                user_id="tester",
+                status="failed",
+                model="gemini-nano-banana-2.1",
+                prompt="旧任务重试",
+                size="16:9",
+                resolution="2K",
+                provider="apimart",
+                request_meta={"chat_session_id": ""},
+            )
+            retry_resp = client.post("/ai-image/retry", json={"job_id": "legacy-nb21-failed"})
+            self.assertEqual(retry_resp.status_code, 200, retry_resp.text)
+            retry_job = job_store.load_ai_image_job(retry_resp.json()["job_id"])
+            self.assertEqual(retry_job["model"], "nano-banana-3")
+            self.assertEqual(retry_job["provider"], "auto")
 
     def test_pricing_preferences_and_agent_recognition(self):
         self.assertEqual(cost_pricing.upstream_image_cost_unit("wokey", "nano-banana-3"), "USD")

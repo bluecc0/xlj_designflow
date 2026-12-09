@@ -197,7 +197,16 @@ def estimate_image_cost(
     custom_img = custom.get("image") if isinstance(custom.get("image"), dict) else {}
     pricing = {**DEFAULT_IMAGE_PRICING, **custom_img}
     if isinstance(db_overrides, dict):
-        pricing.update(db_overrides)
+        for k, v in db_overrides.items():
+            existing = pricing.get(k)
+            if isinstance(existing, dict) and isinstance(v, dict):
+                merged = dict(existing)
+                for field, field_val in v.items():
+                    if field_val is not None:
+                        merged[field] = field_val
+                pricing[k] = merged
+            else:
+                pricing[k] = v
 
     key = normalize_model_key(model)
     entry = pricing.get(key)

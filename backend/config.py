@@ -113,7 +113,8 @@ class Settings:
     wokey_base_url: str = os.getenv("WOKEY_BASE_URL", "https://api.wokey.ai/v1").strip()
     wokey_api_key: str = os.getenv("WOKEY_API_KEY", "").strip()
     wokey_proxy_url: str = os.getenv("WOKEY_PROXY_URL", "").strip()
-    wokey_image_timeout_seconds: int = int(os.getenv("WOKEY_IMAGE_TIMEOUT_SECONDS", "180"))
+    # 1K 默认与智能路由 120s 上限一致；8K 自动提升至至少 240s（智能路由高分上限 300s）
+    wokey_image_timeout_seconds: int = int(os.getenv("WOKEY_IMAGE_TIMEOUT_SECONDS", "120"))
     wokey_max_concurrency: int = int(os.getenv("WOKEY_MAX_CONCURRENCY", "4"))
 
     # 智能路由模型自定义优先级规则 JSON（可选，用于动态覆写）

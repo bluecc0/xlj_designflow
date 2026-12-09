@@ -576,6 +576,7 @@ def init_db() -> None:
                 price_1_5k         REAL,
                 price_2k           REAL,
                 price_4k           REAL,
+                price_8k           REAL,
                 input_per_1m       REAL,
                 output_per_1m      REAL,
                 resolution_2k_mult REAL NOT NULL DEFAULT 1.5,
@@ -591,6 +592,7 @@ def init_db() -> None:
             ("price_1_5k", "REAL"),
             ("price_2k", "REAL"),
             ("price_4k", "REAL"),
+            ("price_8k", "REAL"),
         ]:
             try:
                 conn.execute(f"ALTER TABLE model_pricing ADD COLUMN {col} {col_def}")
@@ -4524,18 +4526,28 @@ def _seed_default_model_pricing(conn: sqlite3.Connection) -> None:
             p15 = float(spec.get("price_1_5k", round(p1 * 1.25, 6)))
             p2 = float(spec.get("price_2k", round(p1 * 1.5, 6)))
             p4 = float(spec.get("price_4k", round(p1 * 2.0, 6)))
+            p8 = float(spec["price_8k"]) if spec.get("price_8k") is not None else None
         else:
             p1 = float(spec)
-            p15, p2, p4 = round(p1 * 1.25, 6), round(p1 * 1.5, 6), round(p1 * 2.0, 6)
+            p15, p2, p4, p8 = round(p1 * 1.25, 6), round(p1 * 1.5, 6), round(p1 * 2.0, 6), None
         conn.execute(
             """
             INSERT OR IGNORE INTO model_pricing (
-                category, model_key, unit_price, price_1k, price_1_5k, price_2k, price_4k,
+                category, model_key, unit_price, price_1k, price_1_5k, price_2k, price_4k, price_8k,
                 note, updated_by, updated_at
-            ) VALUES ('image', ?, ?, ?, ?, ?, ?, '系统默认单价', 'system', ?)
+            ) VALUES ('image', ?, ?, ?, ?, ?, ?, ?, '系统默认单价', 'system', ?)
             """,
-            (mkey, p1, p1, p15, p2, p4, now),
+            (mkey, p1, p1, p15, p2, p4, p8, now),
         )
+        if p8 is not None:
+            conn.execute(
+                """
+                UPDATE model_pricing
+                SET price_8k = ?
+                WHERE category = 'image' AND model_key = ? AND price_8k IS NULL AND updated_by = 'system'
+                """,
+                (p8, mkey),
+            )
     for mkey, spec in DEFAULT_LLM_PRICING.items():
         conn.execute(
             """
@@ -4569,12 +4581,15 @@ def _load_db_pricing_overrides(conn: sqlite3.Connection) -> tuple[dict[str, dict
         else:
             p1 = r["price_1k"] if r["price_1k"] is not None else r["unit_price"]
             base = float(p1 or 0.0)
-            img_map[key] = {
+            entry = {
                 "price_1k": base,
                 "price_1_5k": float(r["price_1_5k"]) if r["price_1_5k"] is not None else round(base * 1.25, 6),
                 "price_2k": float(r["price_2k"]) if r["price_2k"] is not None else round(base * float(r["resolution_2k_mult"] or 1.5), 6),
                 "price_4k": float(r["price_4k"]) if r["price_4k"] is not None else round(base * float(r["resolution_4k_mult"] or 2.0), 6),
             }
+            if "price_8k" in r.keys() and r["price_8k"] is not None:
+                entry["price_8k"] = float(r["price_8k"])
+            img_map[key] = entry
     return img_map, llm_map
 
 
@@ -5511,6 +5526,7 @@ def list_admin_model_pricing() -> list[dict]:
             p15_val = float(r["price_1_5k"]) if r["price_1_5k"] is not None else (round(p1_val * 1.25, 6) if p1_val is not None else None)
             p2_val = float(r["price_2k"]) if r["price_2k"] is not None else (round(p1_val * 1.5, 6) if p1_val is not None else None)
             p4_val = float(r["price_4k"]) if r["price_4k"] is not None else (round(p1_val * 2.0, 6) if p1_val is not None else None)
+            p8_val = float(r["price_8k"]) if ("price_8k" in r.keys() and r["price_8k"] is not None) else None
             items.append({
                 "category": cat,
                 "model_key": mkey,
@@ -5519,6 +5535,7 @@ def list_admin_model_pricing() -> list[dict]:
                 "price_1_5k": p15_val,
                 "price_2k": p2_val,
                 "price_4k": p4_val,
+                "price_8k": p8_val,
                 "input_per_1m": r["input_per_1m"],
                 "output_per_1m": r["output_per_1m"],
                 "note": str(r["note"] or ""),
@@ -5540,6 +5557,7 @@ def list_admin_model_pricing() -> list[dict]:
                     "price_1_5k": None,
                     "price_2k": None,
                     "price_4k": None,
+                    "price_8k": None,
                     "input_per_1m": None,
                     "output_per_1m": None,
                     "note": "未登记单价（当前按默认兜底估算）",
@@ -5559,6 +5577,7 @@ def list_admin_model_pricing() -> list[dict]:
                     "price_1_5k": None,
                     "price_2k": None,
                     "price_4k": None,
+                    "price_8k": None,
                     "input_per_1m": None,
                     "output_per_1m": None,
                     "note": "未登记单价（当前按默认兜底估算）",
@@ -5578,6 +5597,7 @@ def save_admin_model_pricing(
     price_1_5k: float | None = None,
     price_2k: float | None = None,
     price_4k: float | None = None,
+    price_8k: float | None = None,
     input_per_1m: float | None = None,
     output_per_1m: float | None = None,
     resolution_2k_mult: float = 1.5,
@@ -5595,7 +5615,7 @@ def save_admin_model_pricing(
         raise ValueError("模型名称不能为空")
 
     now = time.time()
-    for value in (unit_price, price_1k, price_1_5k, price_2k, price_4k,
+    for value in (unit_price, price_1k, price_1_5k, price_2k, price_4k, price_8k,
                   input_per_1m, output_per_1m, resolution_2k_mult, resolution_4k_mult):
         if value is not None and valid_cost(value) is None:
             raise ValueError("价格和倍率必须是有限的非负数")
@@ -5611,7 +5631,8 @@ def save_admin_model_pricing(
         p15 = round(float(price_1_5k if price_1_5k is not None else p1 * 1.25), 6)
         p2 = round(float(price_2k if price_2k is not None else p1 * m2k), 6)
         p4 = round(float(price_4k if price_4k is not None else p1 * m4k), 6)
-        if p15 < 0 or p2 < 0 or p4 < 0:
+        p8 = round(float(price_8k), 6) if price_8k is not None else None
+        if p15 < 0 or p2 < 0 or p4 < 0 or (p8 is not None and p8 < 0):
             raise ValueError("生图模型各分辨率单价不能为负数")
         u_price = p1
         in_p = None
@@ -5620,7 +5641,7 @@ def save_admin_model_pricing(
         if input_per_1m is None or output_per_1m is None or float(input_per_1m) < 0 or float(output_per_1m) < 0:
             raise ValueError("对话模型输入/输出单价不能为负数")
         u_price = None
-        p1 = p15 = p2 = p4 = None
+        p1 = p15 = p2 = p4 = p8 = None
         in_p = round(float(input_per_1m), 6)
         out_p = round(float(output_per_1m), 6)
 
@@ -5629,16 +5650,17 @@ def save_admin_model_pricing(
         conn.execute(
             """
             INSERT INTO model_pricing (
-                category, model_key, unit_price, price_1k, price_1_5k, price_2k, price_4k,
+                category, model_key, unit_price, price_1k, price_1_5k, price_2k, price_4k, price_8k,
                 input_per_1m, output_per_1m, resolution_2k_mult, resolution_4k_mult,
                 note, updated_by, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(category, model_key) DO UPDATE SET
                 unit_price = excluded.unit_price,
                 price_1k = excluded.price_1k,
                 price_1_5k = excluded.price_1_5k,
                 price_2k = excluded.price_2k,
                 price_4k = excluded.price_4k,
+                price_8k = excluded.price_8k,
                 input_per_1m = excluded.input_per_1m,
                 output_per_1m = excluded.output_per_1m,
                 resolution_2k_mult = excluded.resolution_2k_mult,
@@ -5647,7 +5669,7 @@ def save_admin_model_pricing(
                 updated_by = excluded.updated_by,
                 updated_at = excluded.updated_at
             """,
-            (cat, clean_key, u_price, p1, p15, p2, p4, in_p, out_p, m2k, m4k, clean_note, str(updated_by or ""), now),
+            (cat, clean_key, u_price, p1, p15, p2, p4, p8, in_p, out_p, m2k, m4k, clean_note, str(updated_by or ""), now),
         )
 
         if sync_history:

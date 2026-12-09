@@ -3173,9 +3173,11 @@ const Composer = ({ onSend, onStop, onParseTable, onSmartDistribute, isLoading, 
 
   const activeAiModel = selectedMode === 'gpt-image-2.6' || selectedMode === 'gpt-image-2'
     ? selectedMode
-    : selectedMode === 'nano-banana-pro' || selectedMode === 'nano-banana-3' || selectedMode === 'nano-banana-2.1' || isSeedreamMode
-      ? selectedMode
-      : '';
+    : selectedMode === 'nano-banana-2.1'
+      ? 'nano-banana-3'
+      : selectedMode === 'nano-banana-pro' || selectedMode === 'nano-banana-3' || isSeedreamMode
+        ? selectedMode
+        : '';
   const activeMode = selectedMode === 'gpt-image-2.6' || selectedMode === 'gpt-image-2' || selectedMode === 'nano-banana-pro' || selectedMode === 'nano-banana-3' || selectedMode === 'nano-banana-2.1' || isSeedreamMode
     ? 'ai-image'
     : selectedMode === 'special_full' || selectedMode === 'special'
@@ -7143,7 +7145,7 @@ const Chat = ({ template, onComposeComplete, user, onRequestSpecialTemplate, see
       });
       setMessages(msgs => [...msgs, { who: 'user', text, refPreviews: userRefPreviews, refMeta: userRefMeta, activeSkill: activeSkill, characters: aiOptions.characters }]);
       await runAiImageGeneration(
-        aiOptions.model || 'gpt-image-2.6',
+        normalizeAiImageModel(aiOptions.model || 'gpt-image-2.6') || 'gpt-image-2.6',
         executionText,
         text.trim(),
         refImages,
@@ -7410,7 +7412,8 @@ const Chat = ({ template, onComposeComplete, user, onRequestSpecialTemplate, see
 
     // ── AI 生图指令匹配 ────────────────────────────────────────────────────────
     // 用户通过 UI 功能面板选择模型，输入框仅作为图片描述。
-    const targetAiModel = aiOptions.model || ((aiOptions.mode === 'nano-banana-pro' || aiOptions.mode === 'nano-banana-3' || aiOptions.mode === 'nano-banana-2.1') ? (aiOptions.mode === 'nano-banana-2.1' ? 'nano-banana-3' : aiOptions.mode) : (aiOptions.workflow === 'ai-image' ? 'gpt-image-2.6' : ''));
+    const rawTargetAiModel = aiOptions.model || ((aiOptions.mode === 'nano-banana-pro' || aiOptions.mode === 'nano-banana-3' || aiOptions.mode === 'nano-banana-2.1') ? aiOptions.mode : (aiOptions.workflow === 'ai-image' ? 'gpt-image-2.6' : ''));
+    const targetAiModel = rawTargetAiModel ? (normalizeAiImageModel(rawTargetAiModel) || rawTargetAiModel) : '';
     const isAiImageMode = Boolean(targetAiModel) || aiOptions.workflow === 'ai-image';
 
     // 继承上一张图修改、沿用需求重新生成还是全新需求，由后端 VLM 判断。

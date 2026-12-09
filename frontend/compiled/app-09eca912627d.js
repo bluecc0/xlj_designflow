@@ -9382,7 +9382,7 @@ const Composer = ({
       }
     }
   };
-  const activeAiModel = selectedMode === 'gpt-image-2.6' || selectedMode === 'gpt-image-2' ? selectedMode : selectedMode === 'nano-banana-pro' || selectedMode === 'nano-banana-3' || selectedMode === 'nano-banana-2.1' || isSeedreamMode ? selectedMode : '';
+  const activeAiModel = selectedMode === 'gpt-image-2.6' || selectedMode === 'gpt-image-2' ? selectedMode : selectedMode === 'nano-banana-2.1' ? 'nano-banana-3' : selectedMode === 'nano-banana-pro' || selectedMode === 'nano-banana-3' || isSeedreamMode ? selectedMode : '';
   const activeMode = selectedMode === 'gpt-image-2.6' || selectedMode === 'gpt-image-2' || selectedMode === 'nano-banana-pro' || selectedMode === 'nano-banana-3' || selectedMode === 'nano-banana-2.1' || isSeedreamMode ? 'ai-image' : selectedMode === 'special_full' || selectedMode === 'special' ? selectedMode : selectedWorkflow === 'distribute' ? 'distribute' : selectedWorkflow === 'compose' ? 'compose' : 'chat';
   const isSpecialTemplate = Boolean(template && (template.is_special || template.is_special_full));
   const isImageTypeLocked = activeMode === 'ai-image' || activeMode === 'special' || activeMode === 'special_full' || isSpecialTemplate;
@@ -14075,7 +14075,7 @@ const Chat = ({
         activeSkill: activeSkill,
         characters: aiOptions.characters
       }]);
-      await runAiImageGeneration(aiOptions.model || 'gpt-image-2.6', executionText, text.trim(), refImages, skillImageOptions);
+      await runAiImageGeneration(normalizeAiImageModel(aiOptions.model || 'gpt-image-2.6') || 'gpt-image-2.6', executionText, text.trim(), refImages, skillImageOptions);
       return;
     }
     if (agentEnabled && aiOptions.workflow !== 'ai-image') {
@@ -14413,7 +14413,8 @@ const Chat = ({
 
     // ── AI 生图指令匹配 ────────────────────────────────────────────────────────
     // 用户通过 UI 功能面板选择模型，输入框仅作为图片描述。
-    const targetAiModel = aiOptions.model || (aiOptions.mode === 'nano-banana-pro' || aiOptions.mode === 'nano-banana-3' || aiOptions.mode === 'nano-banana-2.1' ? aiOptions.mode === 'nano-banana-2.1' ? 'nano-banana-3' : aiOptions.mode : aiOptions.workflow === 'ai-image' ? 'gpt-image-2.6' : '');
+    const rawTargetAiModel = aiOptions.model || (aiOptions.mode === 'nano-banana-pro' || aiOptions.mode === 'nano-banana-3' || aiOptions.mode === 'nano-banana-2.1' ? aiOptions.mode : aiOptions.workflow === 'ai-image' ? 'gpt-image-2.6' : '');
+    const targetAiModel = rawTargetAiModel ? normalizeAiImageModel(rawTargetAiModel) || rawTargetAiModel : '';
     const isAiImageMode = Boolean(targetAiModel) || aiOptions.workflow === 'ai-image';
 
     // 继承上一张图修改、沿用需求重新生成还是全新需求，由后端 VLM 判断。
@@ -17464,6 +17465,7 @@ function AdminPage({
     price_1_5k: '0.05',
     price_2k: '0.06',
     price_4k: '0.08',
+    price_8k: '',
     input_per_1m: '1.0',
     output_per_1m: '4.0',
     note: ''
@@ -17636,6 +17638,7 @@ function AdminPage({
           price_1_5k: String(it.price_1_5k != null ? it.price_1_5k : Number((p1 * 1.25).toFixed(4))),
           price_2k: String(it.price_2k != null ? it.price_2k : Number((p1 * 1.5).toFixed(4))),
           price_4k: String(it.price_4k != null ? it.price_4k : Number((p1 * 2.0).toFixed(4))),
+          price_8k: it.price_8k != null ? String(it.price_8k) : '',
           input_per_1m: it.input_per_1m != null ? String(it.input_per_1m) : '1.0',
           output_per_1m: it.output_per_1m != null ? String(it.output_per_1m) : '4.0',
           note: it.note || ''
@@ -17669,6 +17672,9 @@ function AdminPage({
       payload.price_1_5k = Number(draft.price_1_5k || 0);
       payload.price_2k = Number(draft.price_2k || 0);
       payload.price_4k = Number(draft.price_4k || 0);
+      if (String(draft.price_8k == null ? '' : draft.price_8k).trim() !== '') {
+        payload.price_8k = Number(draft.price_8k);
+      }
     }
     return window.API.saveAdminCostPricing(payload).then(function (res) {
       setPricingNotice('已保存「' + item.model_key + '」单价，并同步重算 ' + (res.synced_count || 0) + ' 条非上游直出历史记录');
@@ -17700,6 +17706,9 @@ function AdminPage({
       payload.price_1_5k = Number(newPricing.price_1_5k || 0);
       payload.price_2k = Number(newPricing.price_2k || 0);
       payload.price_4k = Number(newPricing.price_4k || 0);
+      if (String(newPricing.price_8k == null ? '' : newPricing.price_8k).trim() !== '') {
+        payload.price_8k = Number(newPricing.price_8k);
+      }
     }
     return window.API.saveAdminCostPricing(payload).then(function (res) {
       setPricingNotice('已新增并保存「' + payload.model_key + '」单价，同步更新 ' + (res.synced_count || 0) + ' 条历史记录');
@@ -18731,6 +18740,23 @@ function AdminPage({
           price_4k: e.target.value
         }));
       }
+    }), /*#__PURE__*/React.createElement("input", {
+      className: "df-admin-control",
+      type: "number",
+      step: "0.0001",
+      min: "0",
+      style: {
+        width: 82,
+        boxSizing: 'border-box'
+      },
+      placeholder: "8K ($)",
+      title: "8K \u5355\u4EF7 ($)\uFF08\u53EF\u9009\uFF09",
+      value: newPricing.price_8k,
+      onChange: function (e) {
+        setNewPricing(Object.assign({}, newPricing, {
+          price_8k: e.target.value
+        }));
+      }
     })) : /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("input", {
       className: "df-admin-control",
       type: "number",
@@ -18791,7 +18817,7 @@ function AdminPage({
       className: "df-admin-tablewrap"
     }, /*#__PURE__*/React.createElement("table", {
       className: "df-admin-table"
-    }, /*#__PURE__*/React.createElement("thead", null, /*#__PURE__*/React.createElement("tr", null, /*#__PURE__*/React.createElement("th", null, "\u6A21\u578B"), /*#__PURE__*/React.createElement("th", null, "\u7C7B\u578B"), /*#__PURE__*/React.createElement("th", null, "\u72B6\u6001"), /*#__PURE__*/React.createElement("th", null, "\u5355\u4EF7\u8BBE\u7F6E (USD \xB7 1K / 1.5K / 2K / 4K \u6216 Token)"), /*#__PURE__*/React.createElement("th", null, "\u5907\u6CE8"), /*#__PURE__*/React.createElement("th", null, "\u6700\u8FD1\u66F4\u65B0"), /*#__PURE__*/React.createElement("th", null, "\u64CD\u4F5C"))), /*#__PURE__*/React.createElement("tbody", null, pricingItems.map(function (it) {
+    }, /*#__PURE__*/React.createElement("thead", null, /*#__PURE__*/React.createElement("tr", null, /*#__PURE__*/React.createElement("th", null, "\u6A21\u578B"), /*#__PURE__*/React.createElement("th", null, "\u7C7B\u578B"), /*#__PURE__*/React.createElement("th", null, "\u72B6\u6001"), /*#__PURE__*/React.createElement("th", null, "\u5355\u4EF7\u8BBE\u7F6E (USD \xB7 1K / 1.5K / 2K / 4K / 8K \u6216 Token)"), /*#__PURE__*/React.createElement("th", null, "\u5907\u6CE8"), /*#__PURE__*/React.createElement("th", null, "\u6700\u8FD1\u66F4\u65B0"), /*#__PURE__*/React.createElement("th", null, "\u64CD\u4F5C"))), /*#__PURE__*/React.createElement("tbody", null, pricingItems.map(function (it) {
       var k = it.category + ':' + it.model_key;
       var draft = pricingEdits[k] || {};
       var setDraft = function (field, val) {
@@ -18946,6 +18972,26 @@ function AdminPage({
         value: draft.price_4k || '',
         onChange: function (e) {
           setDraft('price_4k', e.target.value);
+        }
+      }), /*#__PURE__*/React.createElement("span", {
+        className: "df-admin-muted",
+        style: {
+          fontSize: 10
+        }
+      }, "8K"), /*#__PURE__*/React.createElement("input", {
+        className: "df-admin-control",
+        type: "number",
+        step: "0.0001",
+        min: "0",
+        placeholder: "-",
+        style: {
+          width: 68,
+          height: 28,
+          boxSizing: 'border-box'
+        },
+        value: draft.price_8k || '',
+        onChange: function (e) {
+          setDraft('price_8k', e.target.value);
         }
       }), /*#__PURE__*/React.createElement("span", {
         className: "df-admin-muted",
