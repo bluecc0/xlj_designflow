@@ -53,6 +53,7 @@ DEFAULT_LLM_PRICING: dict[str, dict[str, float]] = {
 _MODEL_ALIASES: dict[str, str] = {
     "nano-banana-pro": "gemini-3-pro-image-preview",
     "nano-banana-2.1": "gemini-nano-banana-2.1",
+    "nano-banana-3-ext": "nano-banana-3",
     "gemini-nano-banana-3": "nano-banana-3",
     "gemini-nano-banana-3-preview": "nano-banana-3",
     "google/nano-banana-3": "nano-banana-3",
@@ -252,7 +253,7 @@ def upstream_image_cost_unit(provider: str | None, model: str | None = None) -> 
         return "credits"
     # Absent providers are legacy APIMart records. A newly added provider must
     # declare its units rather than silently having arbitrary credits read as USD.
-    known_usd = {"", "apimart", "apimart-ext", "apimart-26-ext", "sub2api", "tuzi", "adobe2api", "zenmux", "wokey"}
+    known_usd = {"", "apimart", "apimart-ext", "apimart-26-ext", "apimart-nb3-ext", "sub2api", "tuzi", "adobe2api", "zenmux", "wokey"}
     return "USD" if str(provider or "").strip().lower() in known_usd else "unknown"
 
 

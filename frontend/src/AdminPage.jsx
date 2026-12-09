@@ -55,6 +55,7 @@ const ADMIN_TASK_TYPES = {
 const ADMIN_PROVIDERS = {
   auto: '智能路由',
   apimart: '默认线路 (APIMart)',
+  'apimart-nb3-ext': 'APIMart (NB3 Ext)',
   sub2api: '订阅线路 (Sub2API)',
   adobe2api: 'Adobe 线路 (Firefly)',
   bfl: 'BFL 线路',

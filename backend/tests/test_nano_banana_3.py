@@ -47,6 +47,7 @@ class NanoBanana3Test(unittest.IsolatedAsyncioTestCase):
     def test_aliases_provider_and_route_candidates(self):
         for alias in (
             "nano-banana-3",
+            "nano-banana-3-ext",
             "gemini-nano-banana-3",
             "gemini-nano-banana-3-preview",
             "google/nano-banana-3",
@@ -58,30 +59,103 @@ class NanoBanana3Test(unittest.IsolatedAsyncioTestCase):
         for resolution in ("1K", "2K", "4K", "8K"):
             self.assertEqual(
                 ai_image.get_smart_route_candidates("nano-banana-3", resolution=resolution, size="16:9"),
-                ["apimart", "apimart-ext"],
+                ["apimart-nb3-ext", "apimart", "apimart-ext"],
             )
 
-        # All 14 APIMart ratios (including 5:4, 21:9, 1:4, 8:1, etc.) route directly to APIMart Nano Banana 3 (Wokey paused).
+        # All 14 APIMart ratios route to apimart-nb3-ext first, then APIMart official, then 2.1-ext (Wokey paused).
         for ratio in ("auto", "5:4", "4:5", "21:9", "1:4", "4:1", "1:8", "8:1"):
             self.assertEqual(
                 ai_image.get_smart_route_candidates("nano-banana-3", resolution="2K", size=ratio),
-                ["apimart", "apimart-ext"],
+                ["apimart-nb3-ext", "apimart", "apimart-ext"],
             )
 
         # Missing Wokey key has no effect since Wokey is paused.
         with patch.object(ai_image.settings, "wokey_api_key", ""):
             self.assertEqual(
                 ai_image.get_smart_route_candidates("nano-banana-3", resolution="1K", size="1:1"),
-                ["apimart", "apimart-ext"],
+                ["apimart-nb3-ext", "apimart", "apimart-ext"],
             )
 
-        # Freezing APIMart nano-banana-3 skips it and falls back to apimart-ext (nano-banana-2.1-ext).
+        # Freezing apimart-nb3-ext skips to APIMart official without freezing 2.1's apimart-ext.
+        ai_image.record_provider_failure("apimart-nb3-ext", model="nano-banana-3")
+        ai_image.record_provider_failure("apimart-nb3-ext", model="nano-banana-3")
+        self.assertEqual(
+            ai_image.get_smart_route_candidates("nano-banana-3", resolution="1K", size="1:1"),
+            ["apimart", "apimart-ext"],
+        )
+        self.assertFalse(ai_image.is_provider_frozen("apimart-ext", model="nano-banana-2.1"))
+
+        # Freezing APIMart official as well falls back to apimart-ext (nano-banana-2.1-ext).
         ai_image.record_provider_failure("apimart", model="nano-banana-3")
         ai_image.record_provider_failure("apimart", model="nano-banana-3")
         self.assertEqual(
             ai_image.get_smart_route_candidates("nano-banana-3", resolution="1K", size="1:1"),
             ["apimart-ext"],
         )
+
+    async def test_apimart_nb3_ext_payload_contract_and_resume(self):
+        captured: list[tuple[dict, httpx.Headers]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            captured.append((json.loads(request.content), request.headers))
+            return httpx.Response(200, json={"code": 200, "data": [{"status": "submitted", "task_id": "nb3-ext-task"}]})
+
+        ratios = ("auto", "1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9", "21:9", "1:4", "4:1", "1:8", "8:1")
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            for resolution in ("1K", "2K", "4K", "8K"):
+                for ratio in ratios:
+                    with self.subTest(resolution=resolution, ratio=ratio):
+                        task_id = await ai_image._submit_generation_task(
+                            client,
+                            base_url="https://apimart.test",
+                            headers={},
+                            model="nano-banana-3",
+                            prompt="一只橘猫的透明背景贴纸",
+                            size=ratio,
+                            resolution=resolution,
+                            variant="sunburst",
+                            quality="high",
+                            apimart_ext=True,
+                            reference_urls=["https://reference.test/cat.png"],
+                        )
+                        body, headers = captured[-1]
+                        self.assertEqual(task_id, "nb3-ext-task")
+                        self.assertEqual(
+                            body,
+                            {
+                                "model": "nano-banana-3-ext",
+                                "prompt": "一只橘猫的透明背景贴纸",
+                                "aspect_ratio": ratio,
+                                "resolution": resolution,
+                                "image_urls": ["https://reference.test/cat.png"],
+                            },
+                        )
+                        for forbidden in ("size", "n", "quality", "async", "official_fallback"):
+                            self.assertNotIn(forbidden, body)
+                        self.assertNotIn("X-APIMart-Response-Version", headers)
+
+        # Accepted apimart-nb3-ext tasks resume by polling without resubmitting POST.
+        post_calls: list[str] = []
+
+        def no_post_handler(request: httpx.Request) -> httpx.Response:
+            post_calls.append(request.method)
+            return httpx.Response(500)
+
+        with (
+            patch.object(ai_image, "_ai_image_client_kwargs", return_value={"transport": httpx.MockTransport(no_post_handler)}),
+            patch.object(ai_image, "_wait_for_task_result", return_value=("https://result.test/nb3.png", 100, {"cost": 0.03})) as poll,
+            patch.object(ai_image, "_download_final_image", return_value="/ai-images/tester/nb3.png"),
+        ):
+            resumed = await ai_image.resume_image_async(
+                provider="apimart-nb3-ext",
+                model="nano-banana-3",
+                user_id="tester",
+                recovery={"task_id": "accepted-nb3-ext"},
+            )
+        self.assertEqual(resumed["provider"], "apimart-nb3-ext")
+        self.assertEqual(resumed["task_id"], "accepted-nb3-ext")
+        self.assertEqual(poll.call_args.kwargs["task_id"], "accepted-nb3-ext")
+        self.assertEqual(post_calls, [])
 
     async def test_apimart_nano_banana_3_text_and_multi_reference_contract(self):
         wokey_called = False
@@ -125,7 +199,7 @@ class NanoBanana3Test(unittest.IsolatedAsyncioTestCase):
                 user_id="tester",
             )
             self.assertFalse(wokey_called)
-            self.assertEqual(t2i["provider"], "apimart")
+            self.assertEqual(t2i["provider"], "apimart-nb3-ext")
             self.assertEqual(t2i["model"], "nano-banana-3")
             self.assertEqual(t2i["size"], "16:9")
             self.assertEqual(t2i["resolution"], "8K")
@@ -134,15 +208,14 @@ class NanoBanana3Test(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(
                 apimart_submitted[0],
                 {
-                    "model": "gemini-nano-banana-3",
+                    "model": "nano-banana-3-ext",
                     "prompt": "简约陶瓷咖啡杯产品图",
-                    "size": "16:9",
+                    "aspect_ratio": "16:9",
                     "resolution": "8K",
-                    "n": 1,
                 },
             )
 
-            # Multi-reference (9 images) goes straight to APIMart gemini-nano-banana-3.
+            # Multi-reference (9 images) goes straight to APIMart nano-banana-3-ext first.
             refs = [(_FAKE_PNG_BYTES, f"ref_{i}.png") for i in range(9)]
             edit = await ai_image.smart_generate_image_async(
                 model="nano-banana-3",
@@ -153,13 +226,14 @@ class NanoBanana3Test(unittest.IsolatedAsyncioTestCase):
                 user_id="tester",
             )
             self.assertFalse(wokey_called)
-            self.assertEqual(edit["provider"], "apimart")
+            self.assertEqual(edit["provider"], "apimart-nb3-ext")
             self.assertEqual(edit["model"], "nano-banana-3")
             self.assertTrue(edit["reference"])
-            self.assertEqual(apimart_submitted[1]["model"], "gemini-nano-banana-3")
-            self.assertEqual(apimart_submitted[1]["size"], "21:9")
+            self.assertEqual(apimart_submitted[1]["model"], "nano-banana-3-ext")
+            self.assertEqual(apimart_submitted[1]["aspect_ratio"], "21:9")
             self.assertEqual(apimart_submitted[1]["resolution"], "2K")
-            self.assertEqual(apimart_submitted[1]["n"], 1)
+            self.assertNotIn("n", apimart_submitted[1])
+            self.assertNotIn("size", apimart_submitted[1])
             self.assertEqual(len(apimart_submitted[1]["image_urls"]), 9)
             self.assertIn("[image 1]", apimart_submitted[1]["prompt"])
             self.assertIn("[image 2]", apimart_submitted[1]["prompt"])
@@ -177,7 +251,7 @@ class NanoBanana3Test(unittest.IsolatedAsyncioTestCase):
             if request.method == "POST":
                 body = json.loads(request.content)
                 apimart_submitted.append(body)
-                if body["model"] == "gemini-nano-banana-3":
+                if body["model"] in ("nano-banana-3-ext", "gemini-nano-banana-3"):
                     return httpx.Response(503, json={"error": {"message": "upstream overloaded"}})
                 return httpx.Response(200, json={"data": [{"task_id": "nb21-ext-task"}]})
             return httpx.Response(
@@ -208,12 +282,16 @@ class NanoBanana3Test(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(wokey_calls, 0)
         self.assertEqual(
             [body["model"] for body in apimart_submitted],
-            ["gemini-nano-banana-3", "gemini-nano-banana-2.1-ext"],
+            ["nano-banana-3-ext", "gemini-nano-banana-3", "gemini-nano-banana-2.1-ext"],
         )
-        # Primary attempt sends 8K to gemini-nano-banana-3; fallback degrades 8K -> 4K on 2.1-ext.
+        # 1st attempt: nano-banana-3-ext (8K + aspect_ratio); 2nd: official gemini-nano-banana-3 (8K + size);
+        # 3rd: fallback gemini-nano-banana-2.1-ext (degraded 8K -> 4K + size).
         self.assertEqual(apimart_submitted[0]["resolution"], "8K")
-        self.assertEqual(apimart_submitted[1]["resolution"], "4K")
+        self.assertEqual(apimart_submitted[0]["aspect_ratio"], "16:9")
+        self.assertEqual(apimart_submitted[1]["resolution"], "8K")
         self.assertEqual(apimart_submitted[1]["size"], "16:9")
+        self.assertEqual(apimart_submitted[2]["resolution"], "4K")
+        self.assertEqual(apimart_submitted[2]["size"], "16:9")
         self.assertEqual(result["provider"], "apimart-ext")
         self.assertEqual(result["model"], "gemini-nano-banana-2.1")
         self.assertTrue(result["provider_switched"])
@@ -240,8 +318,8 @@ class NanoBanana3Test(unittest.IsolatedAsyncioTestCase):
                     resolution="1K",
                     user_id="tester",
                 )
-        self.assertEqual(post_models, ["gemini-nano-banana-3"])
-        self.assertFalse(ai_image.is_provider_frozen("apimart", model="nano-banana-3"))
+        self.assertEqual(post_models, ["nano-banana-3-ext"])
+        self.assertFalse(ai_image.is_provider_frozen("apimart-nb3-ext", model="nano-banana-3"))
 
     def test_db_8k_pricing_persists_and_fallback_21_bills_at_4k(self):
         # 1. Fresh DB seeded via init_db() preserves nano-banana-3 8K price ($0.10) when Wokey returns no cost.
@@ -398,10 +476,12 @@ class NanoBanana3Test(unittest.IsolatedAsyncioTestCase):
 
     def test_pricing_preferences_and_agent_recognition(self):
         self.assertEqual(cost_pricing.upstream_image_cost_unit("wokey", "nano-banana-3"), "USD")
+        self.assertEqual(cost_pricing.upstream_image_cost_unit("apimart-nb3-ext", "nano-banana-3"), "USD")
         self.assertEqual(cost_pricing.estimate_image_cost("nano-banana-3", provider="wokey", resolution="1K")[0], 0.015)
         self.assertEqual(cost_pricing.estimate_image_cost("nano-banana-3", provider="wokey", resolution="2K")[0], 0.025)
         self.assertEqual(cost_pricing.estimate_image_cost("nano-banana-3", provider="wokey", resolution="4K")[0], 0.035)
         self.assertEqual(cost_pricing.estimate_image_cost("nano-banana-3", provider="wokey", resolution="8K")[0], 0.10)
+        self.assertEqual(cost_pricing.estimate_image_cost("nano-banana-3-ext", provider="apimart-nb3-ext", resolution="8K")[0], 0.10)
         self.assertEqual(cost_pricing.estimate_image_cost("gemini-nano-banana-3", size="10880x6120")[0], 0.10)
 
         saved = user_profile.save_preferences("u_nb3", {"default_model": "nano-banana-2.1"})
