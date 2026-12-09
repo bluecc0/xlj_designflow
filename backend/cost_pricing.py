@@ -16,6 +16,7 @@ DEFAULT_IMAGE_PRICING: dict[str, dict[str, Any]] = {
     "gpt-image-2.6": {"price_1k": 0.06, "price_1_5k": 0.075, "price_2k": 0.09, "price_4k": 0.12},
     "gemini-3-pro-image-preview": {"price_1k": 0.04, "price_1_5k": 0.05, "price_2k": 0.06, "price_4k": 0.08},
     "gemini-nano-banana-2.1": {"price_1k": 0.03, "price_1_5k": 0.04, "price_2k": 0.045, "price_4k": 0.06},
+    "nano-banana-3": {"price_1k": 0.015, "price_1_5k": 0.02, "price_2k": 0.025, "price_4k": 0.035, "price_8k": 0.10},
     "seedream-5.0-lite": {"price_1k": 0.03, "price_1_5k": 0.035, "price_2k": 0.04, "price_4k": 0.06},
     "seedream-4.5": {"price_1k": 0.03, "price_1_5k": 0.035, "price_2k": 0.04, "price_4k": 0.06},
     "seedream-4.0": {"price_1k": 0.025, "price_1_5k": 0.03, "price_2k": 0.035, "price_4k": 0.05},
@@ -52,6 +53,10 @@ DEFAULT_LLM_PRICING: dict[str, dict[str, float]] = {
 _MODEL_ALIASES: dict[str, str] = {
     "nano-banana-pro": "gemini-3-pro-image-preview",
     "nano-banana-2.1": "gemini-nano-banana-2.1",
+    "gemini-nano-banana-3": "nano-banana-3",
+    "gemini-nano-banana-3-preview": "nano-banana-3",
+    "google/nano-banana-3": "nano-banana-3",
+    "google/gemini-nano-banana-3": "nano-banana-3",
 }
 
 _SIZE_TO_TIER: dict[str, str] = {
@@ -116,9 +121,9 @@ def normalize_model_key(model: str | None) -> str:
 
 
 def infer_resolution_tier(resolution: str | None = None, size: str | None = None) -> str:
-    """Normalize resolution into one of '1K', '1.5K', '2K', '4K'."""
+    """Normalize resolution into one of '1K', '1.5K', '2K', '4K', '8K'."""
     res = str(resolution or "").strip().upper()
-    if res in ("1K", "1.5K", "2K", "4K"):
+    if res in ("1K", "1.5K", "2K", "4K", "8K"):
         return res
     sz = str(size or "").strip().lower()
     if sz in _SIZE_TO_TIER:
@@ -127,6 +132,8 @@ def infer_resolution_tier(resolution: str | None = None, size: str | None = None
     if m:
         w, h = int(m.group(1)), int(m.group(2))
         max_dim = max(w, h)
+        if max_dim >= 6000:
+            return "8K"
         if max_dim >= 3200:
             return "4K"
         if max_dim >= 1900:
@@ -148,6 +155,7 @@ def _pick_tier_price(entry: dict[str, Any], tier: str) -> float:
         "1.5K": "price_1_5k",
         "2K": "price_2k",
         "4K": "price_4k",
+        "8K": "price_8k",
     }.get(tier, "price_1k")
 
     if entry.get(tier_field) is not None:
@@ -166,6 +174,11 @@ def _pick_tier_price(entry: dict[str, Any], tier: str) -> float:
         if isinstance(mults, dict) and mults.get("4K") is not None:
             return base * float(mults["4K"])
         return base * 2.0
+    if tier == "8K":
+        mults = entry.get("resolution_multipliers")
+        if isinstance(mults, dict) and mults.get("8K") is not None:
+            return base * float(mults["8K"])
+        return base * 4.0
     return base
 
 
@@ -184,7 +197,16 @@ def estimate_image_cost(
     custom_img = custom.get("image") if isinstance(custom.get("image"), dict) else {}
     pricing = {**DEFAULT_IMAGE_PRICING, **custom_img}
     if isinstance(db_overrides, dict):
-        pricing.update(db_overrides)
+        for k, v in db_overrides.items():
+            existing = pricing.get(k)
+            if isinstance(existing, dict) and isinstance(v, dict):
+                merged = dict(existing)
+                for field, field_val in v.items():
+                    if field_val is not None:
+                        merged[field] = field_val
+                pricing[k] = merged
+            else:
+                pricing[k] = v
 
     key = normalize_model_key(model)
     entry = pricing.get(key)
@@ -230,7 +252,7 @@ def upstream_image_cost_unit(provider: str | None, model: str | None = None) -> 
         return "credits"
     # Absent providers are legacy APIMart records. A newly added provider must
     # declare its units rather than silently having arbitrary credits read as USD.
-    known_usd = {"", "apimart", "apimart-ext", "apimart-26-ext", "sub2api", "tuzi", "adobe2api", "zenmux"}
+    known_usd = {"", "apimart", "apimart-ext", "apimart-26-ext", "sub2api", "tuzi", "adobe2api", "zenmux", "wokey"}
     return "USD" if str(provider or "").strip().lower() in known_usd else "unknown"
 
 

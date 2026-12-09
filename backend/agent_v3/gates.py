@@ -70,6 +70,12 @@ MODEL_CAPABILITIES: dict[str, ModelCapability] = {
         aspect_ratios=_STANDARD_RATIOS,
         resolutions=frozenset({"1K", "2K", "4K"}),
     ),
+    "nano-banana-3": ModelCapability(
+        model="nano-banana-3",
+        display_name="Nano Banana 3",
+        aspect_ratios=_STANDARD_RATIOS,
+        resolutions=frozenset({"1K", "2K", "4K", "8K"}),
+    ),
     "nano-banana-2.1": ModelCapability(
         model="nano-banana-2.1",
         display_name="Nano Banana 2.1",
@@ -88,7 +94,7 @@ IMAGE_MODELS: tuple[str, ...] = tuple(MODEL_CAPABILITIES.keys())
 ALL_ASPECT_RATIOS: tuple[str, ...] = (
     "auto", "1:1", "3:4", "4:3", "2:3", "3:2", "9:16", "16:9", "4:5", "5:4", "2:1", "1:2", "21:9",
 )
-ALL_RESOLUTIONS: tuple[str, ...] = ("1K", "1.5K", "2K", "4K")
+ALL_RESOLUTIONS: tuple[str, ...] = ("1K", "1.5K", "2K", "4K", "8K")
 
 _MODEL_ALIASES: dict[str, str] = {
     "seedream-5": "seedream-5-5",
@@ -100,6 +106,12 @@ _MODEL_ALIASES: dict[str, str] = {
     "nano-banana": "nano-banana-pro",
     "nano-banana-pr": "nano-banana-pro",
     "nanobananapro": "nano-banana-pro",
+    "nanobanana3": "nano-banana-3",
+    "gemini-nano-banana-3": "nano-banana-3",
+    "gemini-nano-banana-3-preview": "nano-banana-3",
+    "google/nano-banana-3": "nano-banana-3",
+    "google/gemini-nano-banana-3": "nano-banana-3",
+    "香蕉3": "nano-banana-3",
     "香蕉": "nano-banana-pro",
     "香蕉pro": "nano-banana-pro",
     "gpt-image-2.0": "gpt-image-2",

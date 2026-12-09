@@ -109,6 +109,14 @@ class Settings:
     tuzi_image_timeout_seconds: int = int(os.getenv("TUZI_IMAGE_TIMEOUT_SECONDS", "120"))
     tuzi_max_concurrency: int = int(os.getenv("TUZI_MAX_CONCURRENCY", "4"))
 
+    # AI 生图 API（Wokey Nano Banana 3；失败时静默回退到 APIMart Nano Banana 2.1）
+    wokey_base_url: str = os.getenv("WOKEY_BASE_URL", "https://api.wokey.ai/v1").strip()
+    wokey_api_key: str = os.getenv("WOKEY_API_KEY", "").strip()
+    wokey_proxy_url: str = os.getenv("WOKEY_PROXY_URL", "").strip()
+    # 1K 默认与智能路由 120s 上限一致；8K 自动提升至至少 240s（智能路由高分上限 300s）
+    wokey_image_timeout_seconds: int = int(os.getenv("WOKEY_IMAGE_TIMEOUT_SECONDS", "120"))
+    wokey_max_concurrency: int = int(os.getenv("WOKEY_MAX_CONCURRENCY", "4"))
+
     # 智能路由模型自定义优先级规则 JSON（可选，用于动态覆写）
     smart_routing_rules_json: str = os.getenv("SMART_ROUTING_RULES_JSON", "")
 
@@ -315,7 +323,7 @@ class Settings:
             self.layer_extract_base_url = self.ai_image_base_url
 
         # 统一补协议前缀，避免 ai_image_base_url 等配置没有 http://
-        for _key in ("ai_image_base_url", "layer_extract_base_url", "nano_banana_base_url", "vlm_base_url", "agent_vlm_base_url", "kie_base_url", "kie_upload_base_url", "adobe2api_base_url", "cliproxy_base_url", "chat_llm_base_url", "skill_llm_base_url", "bfl_api_url"):
+        for _key in ("ai_image_base_url", "layer_extract_base_url", "nano_banana_base_url", "vlm_base_url", "agent_vlm_base_url", "kie_base_url", "kie_upload_base_url", "adobe2api_base_url", "cliproxy_base_url", "chat_llm_base_url", "skill_llm_base_url", "bfl_api_url", "wokey_base_url"):
             _val = getattr(self, _key, "")
             if _val and not _val.startswith("http"):
                 setattr(self, _key, "https://" + _val)

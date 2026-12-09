@@ -36,10 +36,20 @@ PREFERENCE_DEFAULTS: dict[str, str | float] = {
 PREFERENCE_CHOICES: dict[str, set[str]] = {
     # enter：Enter 发送、Shift+Enter 换行；mod_enter：Ctrl/⌘+Enter 发送、Enter 换行
     "send_shortcut": {"enter", "mod_enter"},
-    "default_model": {"gpt-image-2.6", "gpt-image-2", "nano-banana-pro", "nano-banana-2.1", "seedream-5-5"},
+    "default_model": {"gpt-image-2.6", "gpt-image-2", "nano-banana-pro", "nano-banana-3", "seedream-5-5"},
     "default_ratio": {"auto", "1:1", "3:2", "2:3", "4:3", "3:4", "5:4", "16:9", "9:16"},
     "default_resolution": {"1K", "2K", "4K"},
 }
+
+
+def _upgrade_default_model(model: str) -> str:
+    upgraded = upgrade_seedream_model(model)
+    clean = str(upgraded or "").strip().casefold()
+    if clean in {"nano-banana-2.1", "gemini-nano-banana-2.1", "gemini-nano-banana-2.1-ext",
+                 "gemini-nano-banana-3", "gemini-nano-banana-3-preview",
+                 "google/nano-banana-3", "google/gemini-nano-banana-3"}:
+        return "nano-banana-3"
+    return upgraded
 PREFERENCE_FLOAT_RANGES: dict[str, tuple[float, float]] = {
     "canvas_zoom_speed": (0.5, 10.0),
     "canvas_pan_speed": (0.5, 10.0),
@@ -159,7 +169,7 @@ def load_preferences(user_id: str) -> dict[str, str | float]:
     prefs: dict[str, str | float] = dict(PREFERENCE_DEFAULTS)
     for key, value in (stored if isinstance(stored, dict) else {}).items():
         if key == "default_model":
-            value = upgrade_seedream_model(value)
+            value = _upgrade_default_model(value)
         if key in PREFERENCE_CHOICES and value in PREFERENCE_CHOICES[key]:
             prefs[key] = value
         elif key in PREFERENCE_FLOAT_RANGES:
@@ -174,7 +184,7 @@ def save_preferences(user_id: str, patch: dict) -> dict[str, str | float]:
         raise HTTPException(400, "没有要保存的设置")
     patch = dict(patch)
     if "default_model" in patch:
-        patch["default_model"] = upgrade_seedream_model(patch["default_model"])
+        patch["default_model"] = _upgrade_default_model(patch["default_model"])
     for key, value in list(patch.items()):
         if key in PREFERENCE_CHOICES:
             if value not in PREFERENCE_CHOICES[key]:

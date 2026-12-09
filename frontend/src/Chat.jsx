@@ -2771,7 +2771,7 @@ const Composer = ({ onSend, onStop, onParseTable, onSmartDistribute, isLoading, 
   const MAX_COMPOSER_HEIGHT = 500;
   const minComposerHeightRef = React.useRef(COLLAPSED_COMPOSER_HEIGHT);
   const isSeedreamMode = selectedMode === 'seedream-5-5';
-  const selectedWorkflowMode = selectedMode === 'gpt-image-2.6' || selectedMode === 'gpt-image-2' || selectedMode === 'nano-banana-pro' || selectedMode === 'nano-banana-2.1' || isSeedreamMode
+  const selectedWorkflowMode = selectedMode === 'gpt-image-2.6' || selectedMode === 'gpt-image-2' || selectedMode === 'nano-banana-pro' || selectedMode === 'nano-banana-3' || selectedMode === 'nano-banana-2.1' || isSeedreamMode
     ? 'ai-image'
     : selectedMode === 'special' || selectedMode === 'special_full'
       ? selectedMode
@@ -3173,25 +3173,33 @@ const Composer = ({ onSend, onStop, onParseTable, onSmartDistribute, isLoading, 
 
   const activeAiModel = selectedMode === 'gpt-image-2.6' || selectedMode === 'gpt-image-2'
     ? selectedMode
-    : selectedMode === 'nano-banana-pro' || selectedMode === 'nano-banana-2.1' || isSeedreamMode
-      ? selectedMode
-      : '';
-  const activeMode = selectedMode === 'gpt-image-2.6' || selectedMode === 'gpt-image-2' || selectedMode === 'nano-banana-pro' || selectedMode === 'nano-banana-2.1' || isSeedreamMode
+    : selectedMode === 'nano-banana-2.1'
+      ? 'nano-banana-3'
+      : selectedMode === 'nano-banana-pro' || selectedMode === 'nano-banana-3' || isSeedreamMode
+        ? selectedMode
+        : '';
+  const activeMode = selectedMode === 'gpt-image-2.6' || selectedMode === 'gpt-image-2' || selectedMode === 'nano-banana-pro' || selectedMode === 'nano-banana-3' || selectedMode === 'nano-banana-2.1' || isSeedreamMode
     ? 'ai-image'
     : selectedMode === 'special_full' || selectedMode === 'special'
       ? selectedMode
       : selectedWorkflow === 'distribute' ? 'distribute' : selectedWorkflow === 'compose' ? 'compose' : 'chat';
   const isSpecialTemplate = Boolean(template && (template.is_special || template.is_special_full));
   const isImageTypeLocked = activeMode === 'ai-image' || activeMode === 'special' || activeMode === 'special_full' || isSpecialTemplate;
-  const nanoBanana21Options = Object.assign({}, AI_OPTIONS);
-  ['4:5', '1:4', '4:1', '1:8', '8:1', '21:9'].forEach(function(ratio) {
-    nanoBanana21Options[ratio] = { label: ratio, qualities: AI_QUALITIES };
-  });
+  const nanoBanana3Options = {
+    auto:  { label: 'auto', qualities: ['1K', '2K', '4K', '8K'], preview: '1024×1024', px: { '1K': '1024×1024', '2K': '2048×2048', '4K': '4096×4096', '8K': '8192×8192' } },
+    '1:1': { label: '1:1', qualities: ['1K', '2K', '4K', '8K'], preview: '1024×1024', px: { '1K': '1024×1024', '2K': '2048×2048', '4K': '4096×4096', '8K': '8192×8192' } },
+    '3:2': { label: '3:2', qualities: ['1K', '2K', '4K', '8K'], preview: '1248×832', px: { '1K': '1248×832', '2K': '2496×1664', '4K': '4992×3328', '8K': '9984×6656' } },
+    '2:3': { label: '2:3', qualities: ['1K', '2K', '4K', '8K'], preview: '832×1248', px: { '1K': '832×1248', '2K': '1664×2496', '4K': '3328×4992', '8K': '6656×9984' } },
+    '4:3': { label: '4:3', qualities: ['1K', '2K', '4K', '8K'], preview: '1152×896', px: { '1K': '1152×896', '2K': '2304×1792', '4K': '4608×3584', '8K': '9344×7008' } },
+    '3:4': { label: '3:4', qualities: ['1K', '2K', '4K', '8K'], preview: '896×1152', px: { '1K': '896×1152', '2K': '1792×2304', '4K': '3584×4608', '8K': '7008×9344' } },
+    '16:9':{ label: '16:9', qualities: ['1K', '2K', '4K', '8K'], preview: '1376×768', px: { '1K': '1376×768', '2K': '2752×1536', '4K': '5504×3072', '8K': '10880×6120' } },
+    '9:16':{ label: '9:16', qualities: ['1K', '2K', '4K', '8K'], preview: '768×1376', px: { '1K': '768×1376', '2K': '1536×2752', '4K': '3072×5504', '8K': '6120×10880' } },
+  };
   const seedreamOptions = {};
   ['auto', '1:1', '3:2', '2:3', '4:3', '3:4', '16:9', '9:16', '2:1', '1:2', '21:9'].forEach(function(ratio) {
     seedreamOptions[ratio] = { label: ratio, qualities: ['1K', '1.5K', '2K'] };
   });
-  const aiOptionMap = isSeedreamMode ? seedreamOptions : activeAiModel === 'nano-banana-2.1' ? nanoBanana21Options : AI_OPTIONS;
+  const aiOptionMap = isSeedreamMode ? seedreamOptions : (activeAiModel === 'nano-banana-3' || activeAiModel === 'nano-banana-2.1') ? nanoBanana3Options : AI_OPTIONS;
   const AI_RATIOS = Object.keys(aiOptionMap);
   const currentAiRatioMeta = aiOptionMap[aiRatio] || aiOptionMap[AI_RATIOS[0]];
   const _rawQualities = currentAiRatioMeta ? currentAiRatioMeta.qualities : AI_QUALITIES;
@@ -3881,7 +3889,7 @@ const Composer = ({ onSend, onStop, onParseTable, onSmartDistribute, isLoading, 
       { id: 'gpt-image', label: 'GPT Image 2.6', iconKey: 'image', iconSrc: 'src/icon/openai.png', workflow: 'chat', mode: 'gpt-image-2.6' },
       { id: 'gpt-image-2', label: 'GPT Image 2', iconKey: 'image', iconSrc: 'src/icon/openai.png', workflow: 'chat', mode: 'gpt-image-2' },
       { id: 'nano-banana', label: 'Nano Banana Pro', iconKey: 'image', iconSrc: 'src/icon/gemini-color.png', workflow: 'chat', mode: 'nano-banana-pro' },
-      { id: 'nano-banana-2.1', label: 'Nano Banana 2.1', iconKey: 'image', iconSrc: 'src/icon/gemini-color.png', workflow: 'chat', mode: 'nano-banana-2.1' },
+      { id: 'nano-banana-3', label: 'Nano Banana 3', iconKey: 'image', iconSrc: 'src/icon/gemini-color.png', workflow: 'chat', mode: 'nano-banana-3' },
       { id: 'seedream-5.5', label: 'Seedream 5.5', iconKey: 'image', iconSrc: 'src/icon/doubao.svg', workflow: 'chat', mode: 'seedream-5-5' },
       { id: 'distribute', label: '智能铺货', iconKey: 'grid', workflow: 'distribute', mode: '' },
       { id: 'special', label: '特殊品', iconKey: 'layers', workflow: 'chat', mode: template && template.is_special_full ? 'special_full' : 'special' },
@@ -3892,7 +3900,7 @@ const Composer = ({ onSend, onStop, onParseTable, onSmartDistribute, isLoading, 
   }, []);
   const characterAvailable = agentEnabled || activeMode === 'ai-image' || Boolean(activeSkillInfo);
   const activeTaskLabel = activeMode === 'ai-image'
-    ? (isSeedreamMode ? 'Seedream 5.5' : activeAiModel === 'nano-banana-2.1' ? 'Nano Banana 2.1' : activeAiModel === 'nano-banana-pro' ? 'Nano Banana Pro' : activeAiModel === 'gpt-image-2' ? 'GPT Image 2' : 'GPT Image 2.6')
+    ? (isSeedreamMode ? 'Seedream 5.5' : activeAiModel === 'nano-banana-3' ? 'Nano Banana 3' : activeAiModel === 'nano-banana-2.1' ? 'Nano Banana 3' : activeAiModel === 'nano-banana-pro' ? 'Nano Banana Pro' : activeAiModel === 'gpt-image-2' ? 'GPT Image 2' : 'GPT Image 2.6')
     : activeMode === 'special_full'
       ? '完整特殊品'
       : activeMode === 'special'
@@ -4245,7 +4253,7 @@ const Composer = ({ onSend, onStop, onParseTable, onSmartDistribute, isLoading, 
       return protoPanelShell(React.createElement(React.Fragment, null,
         !isImageParams && React.createElement('div', { style: { fontSize: 15, fontWeight: 700, letterSpacing: '-0.01em', color: 'var(--ink)' } }, paramsTitle),
         isImageParams && React.createElement(React.Fragment, null,
-          imageFieldLabel(activeAiModel === 'gpt-image-2' || activeAiModel === 'nano-banana-2.1' || isSeedreamMode ? '比例' : '尺寸'),
+          imageFieldLabel(activeAiModel === 'gpt-image-2' || activeAiModel === 'nano-banana-3' || activeAiModel === 'nano-banana-2.1' || isSeedreamMode ? '比例' : '尺寸'),
           React.createElement('div', {
             style: {
               display: 'grid',
@@ -4411,7 +4419,7 @@ const Composer = ({ onSend, onStop, onParseTable, onSmartDistribute, isLoading, 
             }
           },
             React.createElement('div', null,
-              imageFieldLabel(activeAiModel === 'gpt-image-2' || activeAiModel === 'nano-banana-2.1' || isSeedreamMode ? '分辨率' : '清晰度'),
+              imageFieldLabel(activeAiModel === 'gpt-image-2' || activeAiModel === 'nano-banana-3' || activeAiModel === 'nano-banana-2.1' || isSeedreamMode ? '分辨率' : '清晰度'),
               React.createElement('div', {
                 style: {
                   display: 'flex',
@@ -5584,7 +5592,7 @@ const AGENT2_TOOL_LABELS = {
 const agent2StripNext = function(text) { return String(text || '').replace(/\[\[[\s\S]*$/, '').trimEnd(); };
 const AGENT2_MODEL_NAMES = {
   'gpt-image-2.6': 'GPT Image 2.6', 'gpt-image-2.5': 'GPT Image 2.5', 'gpt-image-2': 'GPT Image 2', 'nano-banana-pro': 'Nano Banana Pro',
-  'nano-banana-2.1': 'Nano Banana 2.1', 'seedream-5-5': 'Seedream 5.5', 'seedream-5.5': 'Seedream 5.5', 'seedream-5.0-pro': 'Seedream 5.0 Pro', 'seedream-5.0-flash': 'Seedream 5.0 Flash',
+  'nano-banana-3': 'Nano Banana 3', 'gemini-nano-banana-3': 'Nano Banana 3', 'nano-banana-2.1': 'Nano Banana 2.1', 'seedream-5-5': 'Seedream 5.5', 'seedream-5.5': 'Seedream 5.5', 'seedream-5.0-pro': 'Seedream 5.0 Pro', 'seedream-5.0-flash': 'Seedream 5.0 Flash',
 };
 const AGENT2_TERMINAL = { 'turn.finished': true, 'turn.failed': true, 'turn.cancelled': true, 'input.required': true };
 const agent2Sleep = function(ms) { return new Promise(function(resolve) { setTimeout(resolve, ms); }); };
@@ -6298,7 +6306,11 @@ const Chat = ({ template, onComposeComplete, user, onRequestSpecialTemplate, see
     const value = String(model || '').trim().toLowerCase();
     if (!value) return '';
     if (/^seedream-5[.-](?:5|0-(?:pro|flash))$/.test(value)) return 'seedream-5-5';
-    if (value === 'nano-banana-2.1' || value === 'gemini-nano-banana-2.1' || value === 'gemini-nano-banana-2.1-ext') return 'nano-banana-2.1';
+    if (
+      value === 'nano-banana-3' || value === 'gemini-nano-banana-3' || value === 'gemini-nano-banana-3-preview' ||
+      value === 'google/nano-banana-3' || value === 'google/gemini-nano-banana-3' ||
+      value === 'nano-banana-2.1' || value === 'gemini-nano-banana-2.1' || value === 'gemini-nano-banana-2.1-ext'
+    ) return 'nano-banana-3';
     if (value.includes('nano') || value.includes('banana') || value.includes('gemini')) return 'nano-banana-pro';
     if (/^gpt[\s_-]*image[\s_-]*2$/.test(value)) return 'gpt-image-2';
     if (value.includes('gpt') || value.includes('image')) return 'gpt-image-2.6';
@@ -7133,7 +7145,7 @@ const Chat = ({ template, onComposeComplete, user, onRequestSpecialTemplate, see
       });
       setMessages(msgs => [...msgs, { who: 'user', text, refPreviews: userRefPreviews, refMeta: userRefMeta, activeSkill: activeSkill, characters: aiOptions.characters }]);
       await runAiImageGeneration(
-        aiOptions.model || 'gpt-image-2.6',
+        normalizeAiImageModel(aiOptions.model || 'gpt-image-2.6') || 'gpt-image-2.6',
         executionText,
         text.trim(),
         refImages,
@@ -7400,7 +7412,8 @@ const Chat = ({ template, onComposeComplete, user, onRequestSpecialTemplate, see
 
     // ── AI 生图指令匹配 ────────────────────────────────────────────────────────
     // 用户通过 UI 功能面板选择模型，输入框仅作为图片描述。
-    const targetAiModel = aiOptions.model || ((aiOptions.mode === 'nano-banana-pro' || aiOptions.mode === 'nano-banana-2.1') ? aiOptions.mode : (aiOptions.workflow === 'ai-image' ? 'gpt-image-2.6' : ''));
+    const rawTargetAiModel = aiOptions.model || ((aiOptions.mode === 'nano-banana-pro' || aiOptions.mode === 'nano-banana-3' || aiOptions.mode === 'nano-banana-2.1') ? aiOptions.mode : (aiOptions.workflow === 'ai-image' ? 'gpt-image-2.6' : ''));
+    const targetAiModel = rawTargetAiModel ? (normalizeAiImageModel(rawTargetAiModel) || rawTargetAiModel) : '';
     const isAiImageMode = Boolean(targetAiModel) || aiOptions.workflow === 'ai-image';
 
     // 继承上一张图修改、沿用需求重新生成还是全新需求，由后端 VLM 判断。

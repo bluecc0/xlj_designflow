@@ -56,7 +56,7 @@
     if (status === 403) return '当前账号无法执行此操作，请联系管理员。';
     if (status === 404) return fallback || '内容已不存在或无法访问，请重新选择。';
     if (/未返回.*(任务|图片地址)|没有返回任务/.test(raw)) return '暂时无法确认任务结果，请稍后查看任务记录，避免重复提交。';
-    if (/路由|线路|轮询|上游|provider|APIMart|Sub2API|Traceback|Exception|Error:|HTTP\s*\d+|JSON|Canvas|Blob|SSE|VLM|LLM|[A-Z]+_[A-Z_]{3,}|[a-z]:[\\/]|请.*(日志|控制台)|pip install|localhost|127\.0\.0\.1|https?:\/\//i.test(raw)) return otherwise;
+    if (/路由|线路|轮询|上游|provider|APIMart|Sub2API|Wokey|Traceback|Exception|Error:|HTTP\s*\d+|JSON|Canvas|Blob|SSE|VLM|LLM|[A-Z]+_[A-Z_]{3,}|[a-z]:[\\/]|请.*(日志|控制台)|pip install|localhost|127\.0\.0\.1|https?:\/\//i.test(raw)) return otherwise;
     if (status >= 500 && !/[\u3400-\u9fff]/.test(raw)) return '服务暂时无法完成操作，请稍后再试。';
     if (/^(生成失败|生图失败|任务处理失败|操作失败|未知错误|未知原因)[。！!]?$/i.test(raw)) return otherwise;
     if (!/[\u3400-\u9fff]/.test(raw) || raw.length > 180 || /[{}<>]/.test(raw)) return otherwise;

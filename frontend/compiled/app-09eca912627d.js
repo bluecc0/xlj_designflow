@@ -934,7 +934,7 @@ window.OverlayHost = OverlayHost;
 
 const IS_MAC = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform || '');
 const MOD_KEY_LABEL = IS_MAC ? '⌘' : 'Ctrl';
-const DEFAULT_MODEL_OPTIONS = [['gpt-image-2.6', 'GPT Image 2.6'], ['gpt-image-2', 'GPT Image 2'], ['nano-banana-pro', 'Nano Banana Pro'], ['nano-banana-2.1', 'Nano Banana 2.1'], ['seedream-5-5', 'Seedream 5.5']];
+const DEFAULT_MODEL_OPTIONS = [['gpt-image-2.6', 'GPT Image 2.6'], ['gpt-image-2', 'GPT Image 2'], ['nano-banana-pro', 'Nano Banana Pro'], ['nano-banana-3', 'Nano Banana 3'], ['seedream-5-5', 'Seedream 5.5']];
 const DEFAULT_RATIO_OPTIONS = [['auto', '自动'], ['1:1', '1:1'], ['3:4', '3:4'], ['4:3', '4:3'], ['2:3', '2:3'], ['3:2', '3:2'], ['9:16', '9:16'], ['16:9', '16:9'], ['5:4', '5:4']];
 const DEFAULT_RESOLUTION_OPTIONS = [['1K', '1K'], ['2K', '2K'], ['4K', '4K']];
 const CANVAS_SPEED_MIN = 0.5;
@@ -2639,6 +2639,11 @@ function formatAiModelName(model) {
     'gpt-image-2.6': 'GPT Image 2.6',
     'nano-banana-pro': 'Nano Banana Pro',
     'gemini-3-pro-image-preview': 'Nano Banana Pro',
+    'nano-banana-3': 'Nano Banana 3',
+    'gemini-nano-banana-3': 'Nano Banana 3',
+    'gemini-nano-banana-3-preview': 'Nano Banana 3',
+    'google/nano-banana-3': 'Nano Banana 3',
+    'google/gemini-nano-banana-3': 'Nano Banana 3',
     'nano-banana-2.1': 'Nano Banana 2.1',
     'gemini-nano-banana-2.1': 'Nano Banana 2.1',
     'gemini-nano-banana-2.1-ext': 'Nano Banana 2.1',
@@ -8882,7 +8887,7 @@ const Composer = ({
   const MAX_COMPOSER_HEIGHT = 500;
   const minComposerHeightRef = React.useRef(COLLAPSED_COMPOSER_HEIGHT);
   const isSeedreamMode = selectedMode === 'seedream-5-5';
-  const selectedWorkflowMode = selectedMode === 'gpt-image-2.6' || selectedMode === 'gpt-image-2' || selectedMode === 'nano-banana-pro' || selectedMode === 'nano-banana-2.1' || isSeedreamMode ? 'ai-image' : selectedMode === 'special' || selectedMode === 'special_full' ? selectedMode : selectedMode === 'download' ? 'download' : selectedWorkflow;
+  const selectedWorkflowMode = selectedMode === 'gpt-image-2.6' || selectedMode === 'gpt-image-2' || selectedMode === 'nano-banana-pro' || selectedMode === 'nano-banana-3' || selectedMode === 'nano-banana-2.1' || isSeedreamMode ? 'ai-image' : selectedMode === 'special' || selectedMode === 'special_full' ? selectedMode : selectedMode === 'download' ? 'download' : selectedWorkflow;
   const normalizeBatchCount = React.useCallback(function (value) {
     const digits = String(value || '').replace(/\D+/g, '');
     if (!digits) return 1;
@@ -9377,17 +9382,100 @@ const Composer = ({
       }
     }
   };
-  const activeAiModel = selectedMode === 'gpt-image-2.6' || selectedMode === 'gpt-image-2' ? selectedMode : selectedMode === 'nano-banana-pro' || selectedMode === 'nano-banana-2.1' || isSeedreamMode ? selectedMode : '';
-  const activeMode = selectedMode === 'gpt-image-2.6' || selectedMode === 'gpt-image-2' || selectedMode === 'nano-banana-pro' || selectedMode === 'nano-banana-2.1' || isSeedreamMode ? 'ai-image' : selectedMode === 'special_full' || selectedMode === 'special' ? selectedMode : selectedWorkflow === 'distribute' ? 'distribute' : selectedWorkflow === 'compose' ? 'compose' : 'chat';
+  const activeAiModel = selectedMode === 'gpt-image-2.6' || selectedMode === 'gpt-image-2' ? selectedMode : selectedMode === 'nano-banana-2.1' ? 'nano-banana-3' : selectedMode === 'nano-banana-pro' || selectedMode === 'nano-banana-3' || isSeedreamMode ? selectedMode : '';
+  const activeMode = selectedMode === 'gpt-image-2.6' || selectedMode === 'gpt-image-2' || selectedMode === 'nano-banana-pro' || selectedMode === 'nano-banana-3' || selectedMode === 'nano-banana-2.1' || isSeedreamMode ? 'ai-image' : selectedMode === 'special_full' || selectedMode === 'special' ? selectedMode : selectedWorkflow === 'distribute' ? 'distribute' : selectedWorkflow === 'compose' ? 'compose' : 'chat';
   const isSpecialTemplate = Boolean(template && (template.is_special || template.is_special_full));
   const isImageTypeLocked = activeMode === 'ai-image' || activeMode === 'special' || activeMode === 'special_full' || isSpecialTemplate;
-  const nanoBanana21Options = Object.assign({}, AI_OPTIONS);
-  ['4:5', '1:4', '4:1', '1:8', '8:1', '21:9'].forEach(function (ratio) {
-    nanoBanana21Options[ratio] = {
-      label: ratio,
-      qualities: AI_QUALITIES
-    };
-  });
+  const nanoBanana3Options = {
+    auto: {
+      label: 'auto',
+      qualities: ['1K', '2K', '4K', '8K'],
+      preview: '1024×1024',
+      px: {
+        '1K': '1024×1024',
+        '2K': '2048×2048',
+        '4K': '4096×4096',
+        '8K': '8192×8192'
+      }
+    },
+    '1:1': {
+      label: '1:1',
+      qualities: ['1K', '2K', '4K', '8K'],
+      preview: '1024×1024',
+      px: {
+        '1K': '1024×1024',
+        '2K': '2048×2048',
+        '4K': '4096×4096',
+        '8K': '8192×8192'
+      }
+    },
+    '3:2': {
+      label: '3:2',
+      qualities: ['1K', '2K', '4K', '8K'],
+      preview: '1248×832',
+      px: {
+        '1K': '1248×832',
+        '2K': '2496×1664',
+        '4K': '4992×3328',
+        '8K': '9984×6656'
+      }
+    },
+    '2:3': {
+      label: '2:3',
+      qualities: ['1K', '2K', '4K', '8K'],
+      preview: '832×1248',
+      px: {
+        '1K': '832×1248',
+        '2K': '1664×2496',
+        '4K': '3328×4992',
+        '8K': '6656×9984'
+      }
+    },
+    '4:3': {
+      label: '4:3',
+      qualities: ['1K', '2K', '4K', '8K'],
+      preview: '1152×896',
+      px: {
+        '1K': '1152×896',
+        '2K': '2304×1792',
+        '4K': '4608×3584',
+        '8K': '9344×7008'
+      }
+    },
+    '3:4': {
+      label: '3:4',
+      qualities: ['1K', '2K', '4K', '8K'],
+      preview: '896×1152',
+      px: {
+        '1K': '896×1152',
+        '2K': '1792×2304',
+        '4K': '3584×4608',
+        '8K': '7008×9344'
+      }
+    },
+    '16:9': {
+      label: '16:9',
+      qualities: ['1K', '2K', '4K', '8K'],
+      preview: '1376×768',
+      px: {
+        '1K': '1376×768',
+        '2K': '2752×1536',
+        '4K': '5504×3072',
+        '8K': '10880×6120'
+      }
+    },
+    '9:16': {
+      label: '9:16',
+      qualities: ['1K', '2K', '4K', '8K'],
+      preview: '768×1376',
+      px: {
+        '1K': '768×1376',
+        '2K': '1536×2752',
+        '4K': '3072×5504',
+        '8K': '6120×10880'
+      }
+    }
+  };
   const seedreamOptions = {};
   ['auto', '1:1', '3:2', '2:3', '4:3', '3:4', '16:9', '9:16', '2:1', '1:2', '21:9'].forEach(function (ratio) {
     seedreamOptions[ratio] = {
@@ -9395,7 +9483,7 @@ const Composer = ({
       qualities: ['1K', '1.5K', '2K']
     };
   });
-  const aiOptionMap = isSeedreamMode ? seedreamOptions : activeAiModel === 'nano-banana-2.1' ? nanoBanana21Options : AI_OPTIONS;
+  const aiOptionMap = isSeedreamMode ? seedreamOptions : activeAiModel === 'nano-banana-3' || activeAiModel === 'nano-banana-2.1' ? nanoBanana3Options : AI_OPTIONS;
   const AI_RATIOS = Object.keys(aiOptionMap);
   const currentAiRatioMeta = aiOptionMap[aiRatio] || aiOptionMap[AI_RATIOS[0]];
   const _rawQualities = currentAiRatioMeta ? currentAiRatioMeta.qualities : AI_QUALITIES;
@@ -10110,12 +10198,12 @@ const Composer = ({
       workflow: 'chat',
       mode: 'nano-banana-pro'
     }, {
-      id: 'nano-banana-2.1',
-      label: 'Nano Banana 2.1',
+      id: 'nano-banana-3',
+      label: 'Nano Banana 3',
       iconKey: 'image',
       iconSrc: 'src/icon/gemini-color.png',
       workflow: 'chat',
-      mode: 'nano-banana-2.1'
+      mode: 'nano-banana-3'
     }, {
       id: 'seedream-5.5',
       label: 'Seedream 5.5',
@@ -10141,7 +10229,7 @@ const Composer = ({
     return I[iconKey] || I.sparkles;
   }, []);
   const characterAvailable = agentEnabled || activeMode === 'ai-image' || Boolean(activeSkillInfo);
-  const activeTaskLabel = activeMode === 'ai-image' ? isSeedreamMode ? 'Seedream 5.5' : activeAiModel === 'nano-banana-2.1' ? 'Nano Banana 2.1' : activeAiModel === 'nano-banana-pro' ? 'Nano Banana Pro' : activeAiModel === 'gpt-image-2' ? 'GPT Image 2' : 'GPT Image 2.6' : activeMode === 'special_full' ? '完整特殊品' : activeMode === 'special' ? '特殊品' : selectedWorkflow === 'compose' ? '智能铺品' : selectedWorkflow === 'distribute' ? '智能铺货' : selectedWorkflow === 'download' ? '花瓣下载' : '问答';
+  const activeTaskLabel = activeMode === 'ai-image' ? isSeedreamMode ? 'Seedream 5.5' : activeAiModel === 'nano-banana-3' ? 'Nano Banana 3' : activeAiModel === 'nano-banana-2.1' ? 'Nano Banana 3' : activeAiModel === 'nano-banana-pro' ? 'Nano Banana Pro' : activeAiModel === 'gpt-image-2' ? 'GPT Image 2' : 'GPT Image 2.6' : activeMode === 'special_full' ? '完整特殊品' : activeMode === 'special' ? '特殊品' : selectedWorkflow === 'compose' ? '智能铺品' : selectedWorkflow === 'distribute' ? '智能铺货' : selectedWorkflow === 'download' ? '花瓣下载' : '问答';
   const activeTaskIconKey = activeMode === 'ai-image' ? 'image' : activeMode === 'special' || activeMode === 'special_full' ? 'layers' : selectedWorkflow === 'compose' || selectedWorkflow === 'distribute' ? 'grid' : selectedWorkflow === 'download' ? 'download' : 'sparkles';
   const activeTaskIcon = getTaskIcon(activeTaskIconKey);
   const activeTaskIconSrc = activeMode === 'ai-image' ? isSeedreamMode ? 'src/icon/doubao.svg' : activeAiModel.indexOf('nano-banana') === 0 ? 'src/icon/gemini-color.png' : 'src/icon/openai.png' : null;
@@ -10504,7 +10592,7 @@ const Composer = ({
           letterSpacing: '-0.01em',
           color: 'var(--ink)'
         }
-      }, paramsTitle), isImageParams && React.createElement(React.Fragment, null, imageFieldLabel(activeAiModel === 'gpt-image-2' || activeAiModel === 'nano-banana-2.1' || isSeedreamMode ? '比例' : '尺寸'), React.createElement('div', {
+      }, paramsTitle), isImageParams && React.createElement(React.Fragment, null, imageFieldLabel(activeAiModel === 'gpt-image-2' || activeAiModel === 'nano-banana-3' || activeAiModel === 'nano-banana-2.1' || isSeedreamMode ? '比例' : '尺寸'), React.createElement('div', {
         style: {
           display: 'grid',
           gridTemplateColumns: 'repeat(5, minmax(0, 1fr))',
@@ -10651,7 +10739,7 @@ const Composer = ({
           gap: 16,
           alignItems: 'start'
         }
-      }, React.createElement('div', null, imageFieldLabel(activeAiModel === 'gpt-image-2' || activeAiModel === 'nano-banana-2.1' || isSeedreamMode ? '分辨率' : '清晰度'), React.createElement('div', {
+      }, React.createElement('div', null, imageFieldLabel(activeAiModel === 'gpt-image-2' || activeAiModel === 'nano-banana-3' || activeAiModel === 'nano-banana-2.1' || isSeedreamMode ? '分辨率' : '清晰度'), React.createElement('div', {
         style: {
           display: 'flex',
           width: '100%',
@@ -12119,6 +12207,8 @@ const AGENT2_MODEL_NAMES = {
   'gpt-image-2.5': 'GPT Image 2.5',
   'gpt-image-2': 'GPT Image 2',
   'nano-banana-pro': 'Nano Banana Pro',
+  'nano-banana-3': 'Nano Banana 3',
+  'gemini-nano-banana-3': 'Nano Banana 3',
   'nano-banana-2.1': 'Nano Banana 2.1',
   'seedream-5-5': 'Seedream 5.5',
   'seedream-5.5': 'Seedream 5.5',
@@ -13054,7 +13144,7 @@ const Chat = ({
     const value = String(model || '').trim().toLowerCase();
     if (!value) return '';
     if (/^seedream-5[.-](?:5|0-(?:pro|flash))$/.test(value)) return 'seedream-5-5';
-    if (value === 'nano-banana-2.1' || value === 'gemini-nano-banana-2.1' || value === 'gemini-nano-banana-2.1-ext') return 'nano-banana-2.1';
+    if (value === 'nano-banana-3' || value === 'gemini-nano-banana-3' || value === 'gemini-nano-banana-3-preview' || value === 'google/nano-banana-3' || value === 'google/gemini-nano-banana-3' || value === 'nano-banana-2.1' || value === 'gemini-nano-banana-2.1' || value === 'gemini-nano-banana-2.1-ext') return 'nano-banana-3';
     if (value.includes('nano') || value.includes('banana') || value.includes('gemini')) return 'nano-banana-pro';
     if (/^gpt[\s_-]*image[\s_-]*2$/.test(value)) return 'gpt-image-2';
     if (value.includes('gpt') || value.includes('image')) return 'gpt-image-2.6';
@@ -13985,7 +14075,7 @@ const Chat = ({
         activeSkill: activeSkill,
         characters: aiOptions.characters
       }]);
-      await runAiImageGeneration(aiOptions.model || 'gpt-image-2.6', executionText, text.trim(), refImages, skillImageOptions);
+      await runAiImageGeneration(normalizeAiImageModel(aiOptions.model || 'gpt-image-2.6') || 'gpt-image-2.6', executionText, text.trim(), refImages, skillImageOptions);
       return;
     }
     if (agentEnabled && aiOptions.workflow !== 'ai-image') {
@@ -14323,7 +14413,8 @@ const Chat = ({
 
     // ── AI 生图指令匹配 ────────────────────────────────────────────────────────
     // 用户通过 UI 功能面板选择模型，输入框仅作为图片描述。
-    const targetAiModel = aiOptions.model || (aiOptions.mode === 'nano-banana-pro' || aiOptions.mode === 'nano-banana-2.1' ? aiOptions.mode : aiOptions.workflow === 'ai-image' ? 'gpt-image-2.6' : '');
+    const rawTargetAiModel = aiOptions.model || (aiOptions.mode === 'nano-banana-pro' || aiOptions.mode === 'nano-banana-3' || aiOptions.mode === 'nano-banana-2.1' ? aiOptions.mode : aiOptions.workflow === 'ai-image' ? 'gpt-image-2.6' : '');
+    const targetAiModel = rawTargetAiModel ? normalizeAiImageModel(rawTargetAiModel) || rawTargetAiModel : '';
     const isAiImageMode = Boolean(targetAiModel) || aiOptions.workflow === 'ai-image';
 
     // 继承上一张图修改、沿用需求重新生成还是全新需求，由后端 VLM 判断。
@@ -15697,6 +15788,7 @@ const ADMIN_PROVIDERS = {
   bfl: 'BFL 线路',
   blf: 'BFL 线路',
   tuzi: '兔子线路',
+  wokey: 'Wokey 线路',
   penpot: 'Penpot',
   local: '本地处理',
   ps_expand: 'Photoshop 原生扩图'
@@ -17373,6 +17465,7 @@ function AdminPage({
     price_1_5k: '0.05',
     price_2k: '0.06',
     price_4k: '0.08',
+    price_8k: '',
     input_per_1m: '1.0',
     output_per_1m: '4.0',
     note: ''
@@ -17545,6 +17638,7 @@ function AdminPage({
           price_1_5k: String(it.price_1_5k != null ? it.price_1_5k : Number((p1 * 1.25).toFixed(4))),
           price_2k: String(it.price_2k != null ? it.price_2k : Number((p1 * 1.5).toFixed(4))),
           price_4k: String(it.price_4k != null ? it.price_4k : Number((p1 * 2.0).toFixed(4))),
+          price_8k: it.price_8k != null ? String(it.price_8k) : '',
           input_per_1m: it.input_per_1m != null ? String(it.input_per_1m) : '1.0',
           output_per_1m: it.output_per_1m != null ? String(it.output_per_1m) : '4.0',
           note: it.note || ''
@@ -17578,6 +17672,9 @@ function AdminPage({
       payload.price_1_5k = Number(draft.price_1_5k || 0);
       payload.price_2k = Number(draft.price_2k || 0);
       payload.price_4k = Number(draft.price_4k || 0);
+      if (String(draft.price_8k == null ? '' : draft.price_8k).trim() !== '') {
+        payload.price_8k = Number(draft.price_8k);
+      }
     }
     return window.API.saveAdminCostPricing(payload).then(function (res) {
       setPricingNotice('已保存「' + item.model_key + '」单价，并同步重算 ' + (res.synced_count || 0) + ' 条非上游直出历史记录');
@@ -17609,6 +17706,9 @@ function AdminPage({
       payload.price_1_5k = Number(newPricing.price_1_5k || 0);
       payload.price_2k = Number(newPricing.price_2k || 0);
       payload.price_4k = Number(newPricing.price_4k || 0);
+      if (String(newPricing.price_8k == null ? '' : newPricing.price_8k).trim() !== '') {
+        payload.price_8k = Number(newPricing.price_8k);
+      }
     }
     return window.API.saveAdminCostPricing(payload).then(function (res) {
       setPricingNotice('已新增并保存「' + payload.model_key + '」单价，同步更新 ' + (res.synced_count || 0) + ' 条历史记录');
@@ -18037,6 +18137,8 @@ function AdminPage({
     }, "\u9ED8\u8BA4\u7EBF\u8DEF"), /*#__PURE__*/React.createElement("option", {
       value: "sub2api"
     }, "\u8BA2\u9605\u7EBF\u8DEF"), /*#__PURE__*/React.createElement("option", {
+      value: "wokey"
+    }, "Wokey \u7EBF\u8DEF"), /*#__PURE__*/React.createElement("option", {
       value: "adobe2api"
     }, "Adobe \u7EBF\u8DEF"), /*#__PURE__*/React.createElement("option", {
       value: "bfl"
@@ -18638,6 +18740,23 @@ function AdminPage({
           price_4k: e.target.value
         }));
       }
+    }), /*#__PURE__*/React.createElement("input", {
+      className: "df-admin-control",
+      type: "number",
+      step: "0.0001",
+      min: "0",
+      style: {
+        width: 82,
+        boxSizing: 'border-box'
+      },
+      placeholder: "8K ($)",
+      title: "8K \u5355\u4EF7 ($)\uFF08\u53EF\u9009\uFF09",
+      value: newPricing.price_8k,
+      onChange: function (e) {
+        setNewPricing(Object.assign({}, newPricing, {
+          price_8k: e.target.value
+        }));
+      }
     })) : /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("input", {
       className: "df-admin-control",
       type: "number",
@@ -18698,7 +18817,7 @@ function AdminPage({
       className: "df-admin-tablewrap"
     }, /*#__PURE__*/React.createElement("table", {
       className: "df-admin-table"
-    }, /*#__PURE__*/React.createElement("thead", null, /*#__PURE__*/React.createElement("tr", null, /*#__PURE__*/React.createElement("th", null, "\u6A21\u578B"), /*#__PURE__*/React.createElement("th", null, "\u7C7B\u578B"), /*#__PURE__*/React.createElement("th", null, "\u72B6\u6001"), /*#__PURE__*/React.createElement("th", null, "\u5355\u4EF7\u8BBE\u7F6E (USD \xB7 1K / 1.5K / 2K / 4K \u6216 Token)"), /*#__PURE__*/React.createElement("th", null, "\u5907\u6CE8"), /*#__PURE__*/React.createElement("th", null, "\u6700\u8FD1\u66F4\u65B0"), /*#__PURE__*/React.createElement("th", null, "\u64CD\u4F5C"))), /*#__PURE__*/React.createElement("tbody", null, pricingItems.map(function (it) {
+    }, /*#__PURE__*/React.createElement("thead", null, /*#__PURE__*/React.createElement("tr", null, /*#__PURE__*/React.createElement("th", null, "\u6A21\u578B"), /*#__PURE__*/React.createElement("th", null, "\u7C7B\u578B"), /*#__PURE__*/React.createElement("th", null, "\u72B6\u6001"), /*#__PURE__*/React.createElement("th", null, "\u5355\u4EF7\u8BBE\u7F6E (USD \xB7 1K / 1.5K / 2K / 4K / 8K \u6216 Token)"), /*#__PURE__*/React.createElement("th", null, "\u5907\u6CE8"), /*#__PURE__*/React.createElement("th", null, "\u6700\u8FD1\u66F4\u65B0"), /*#__PURE__*/React.createElement("th", null, "\u64CD\u4F5C"))), /*#__PURE__*/React.createElement("tbody", null, pricingItems.map(function (it) {
       var k = it.category + ':' + it.model_key;
       var draft = pricingEdits[k] || {};
       var setDraft = function (field, val) {
@@ -18853,6 +18972,26 @@ function AdminPage({
         value: draft.price_4k || '',
         onChange: function (e) {
           setDraft('price_4k', e.target.value);
+        }
+      }), /*#__PURE__*/React.createElement("span", {
+        className: "df-admin-muted",
+        style: {
+          fontSize: 10
+        }
+      }, "8K"), /*#__PURE__*/React.createElement("input", {
+        className: "df-admin-control",
+        type: "number",
+        step: "0.0001",
+        min: "0",
+        placeholder: "-",
+        style: {
+          width: 68,
+          height: 28,
+          boxSizing: 'border-box'
+        },
+        value: draft.price_8k || '',
+        onChange: function (e) {
+          setDraft('price_8k', e.target.value);
         }
       }), /*#__PURE__*/React.createElement("span", {
         className: "df-admin-muted",
