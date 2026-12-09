@@ -7,6 +7,7 @@
     'nano-banana-pro': 'Nano Banana Pro',
     'gemini-3-pro-image-preview': 'Nano Banana Pro',
     'nano-banana-3': 'Nano Banana 3',
+    'nano-banana-3-ext': 'Nano Banana 3',
     'gemini-nano-banana-3': 'Nano Banana 3',
     'gemini-nano-banana-3-preview': 'Nano Banana 3',
     'google/nano-banana-3': 'Nano Banana 3',

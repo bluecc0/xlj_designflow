@@ -2640,6 +2640,7 @@ function formatAiModelName(model) {
     'nano-banana-pro': 'Nano Banana Pro',
     'gemini-3-pro-image-preview': 'Nano Banana Pro',
     'nano-banana-3': 'Nano Banana 3',
+    'nano-banana-3-ext': 'Nano Banana 3',
     'gemini-nano-banana-3': 'Nano Banana 3',
     'gemini-nano-banana-3-preview': 'Nano Banana 3',
     'google/nano-banana-3': 'Nano Banana 3',
@@ -9453,6 +9454,14 @@ const Composer = ({
         '8K': '7008×9344'
       }
     },
+    '5:4': {
+      label: '5:4',
+      qualities: ['1K', '2K', '4K', '8K']
+    },
+    '4:5': {
+      label: '4:5',
+      qualities: ['1K', '2K', '4K', '8K']
+    },
     '16:9': {
       label: '16:9',
       qualities: ['1K', '2K', '4K', '8K'],
@@ -9474,6 +9483,26 @@ const Composer = ({
         '4K': '3072×5504',
         '8K': '6120×10880'
       }
+    },
+    '21:9': {
+      label: '21:9',
+      qualities: ['1K', '2K', '4K', '8K']
+    },
+    '1:4': {
+      label: '1:4',
+      qualities: ['1K', '2K', '4K', '8K']
+    },
+    '4:1': {
+      label: '4:1',
+      qualities: ['1K', '2K', '4K', '8K']
+    },
+    '1:8': {
+      label: '1:8',
+      qualities: ['1K', '2K', '4K', '8K']
+    },
+    '8:1': {
+      label: '8:1',
+      qualities: ['1K', '2K', '4K', '8K']
     }
   };
   const seedreamOptions = {};
@@ -12208,6 +12237,7 @@ const AGENT2_MODEL_NAMES = {
   'gpt-image-2': 'GPT Image 2',
   'nano-banana-pro': 'Nano Banana Pro',
   'nano-banana-3': 'Nano Banana 3',
+  'nano-banana-3-ext': 'Nano Banana 3',
   'gemini-nano-banana-3': 'Nano Banana 3',
   'nano-banana-2.1': 'Nano Banana 2.1',
   'seedream-5-5': 'Seedream 5.5',
@@ -13144,7 +13174,7 @@ const Chat = ({
     const value = String(model || '').trim().toLowerCase();
     if (!value) return '';
     if (/^seedream-5[.-](?:5|0-(?:pro|flash))$/.test(value)) return 'seedream-5-5';
-    if (value === 'nano-banana-3' || value === 'gemini-nano-banana-3' || value === 'gemini-nano-banana-3-preview' || value === 'google/nano-banana-3' || value === 'google/gemini-nano-banana-3' || value === 'nano-banana-2.1' || value === 'gemini-nano-banana-2.1' || value === 'gemini-nano-banana-2.1-ext') return 'nano-banana-3';
+    if (value === 'nano-banana-3' || value === 'nano-banana-3-ext' || value === 'gemini-nano-banana-3' || value === 'gemini-nano-banana-3-preview' || value === 'google/nano-banana-3' || value === 'google/gemini-nano-banana-3' || value === 'nano-banana-2.1' || value === 'gemini-nano-banana-2.1' || value === 'gemini-nano-banana-2.1-ext') return 'nano-banana-3';
     if (value.includes('nano') || value.includes('banana') || value.includes('gemini')) return 'nano-banana-pro';
     if (/^gpt[\s_-]*image[\s_-]*2$/.test(value)) return 'gpt-image-2';
     if (value.includes('gpt') || value.includes('image')) return 'gpt-image-2.6';
@@ -15783,6 +15813,7 @@ const ADMIN_TASK_TYPES = {
 const ADMIN_PROVIDERS = {
   auto: '智能路由',
   apimart: '默认线路 (APIMart)',
+  'apimart-nb3-ext': 'APIMart (NB3 Ext)',
   sub2api: '订阅线路 (Sub2API)',
   adobe2api: 'Adobe 线路 (Firefly)',
   bfl: 'BFL 线路',
