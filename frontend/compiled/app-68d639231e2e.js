@@ -1233,7 +1233,7 @@ const SaveStatus = ({
   state
 }) => {
   const text = state === 'saving' ? '保存中…' : state === 'saved' ? '已保存' : '修改后自动保存';
-  const color = state === 'saved' ? 'var(--ok)' : 'var(--ink-3)';
+  const color = state === 'saved' ? 'var(--ok-ink)' : 'var(--ink-3)';
   return /*#__PURE__*/React.createElement("span", {
     role: "status",
     "aria-live": "polite",
@@ -2817,9 +2817,10 @@ var ElapsedTimer = function (props) {
   return React.createElement('span', {
     className: 'mono',
     style: {
-      fontSize: 11,
-      color: 'var(--accent)',
-      fontVariantNumeric: 'tabular-nums'
+      fontSize: 10.5,
+      color: 'var(--ink-3)',
+      fontVariantNumeric: 'tabular-nums',
+      flexShrink: 0
     }
   }, label);
 };
@@ -3303,7 +3304,7 @@ var TemplatePanel = function (_ref2) {
   }, historyJobs.map(function (job, idx) {
     var isSpecial = job._type === 'special';
     var isAiImage = job._type === 'ai-image';
-    var statusColor = job.status === 'done' ? 'var(--ok)' : job.status === 'failed' ? 'var(--danger)' : 'var(--accent)';
+    var isJobRunning = job.status !== 'done' && job.status !== 'failed';
     var timeStr = job.created_at ? new Date(job.created_at * 1000).toLocaleString('zh-CN', {
       month: '2-digit',
       day: '2-digit',
@@ -3330,11 +3331,10 @@ var TemplatePanel = function (_ref2) {
     var titleText = isAiImage ? 'AI 生图 · ' + (job.status === 'done' ? '已完成' : job.status === 'failed' ? '失败' : '生成中') : (job.sku ? job.sku + '_特殊品' : isSpecial ? '特殊品' : '合成') + ' · ' + (job.status === 'done' ? '已完成' : job.status === 'failed' ? '失败' : '生成中');
     return React.createElement('div', {
       key: job.id || idx,
+      className: 'df-step-inline',
       style: {
-        padding: '10px 12px',
-        borderRadius: 8,
-        border: '1px solid var(--line)',
-        background: 'var(--panel-2)',
+        padding: '9px 10px',
+        background: 'var(--panel)',
         marginBottom: 8,
         cursor: 'pointer'
       },
@@ -3394,54 +3394,78 @@ var TemplatePanel = function (_ref2) {
       style: {
         display: 'flex',
         alignItems: 'center',
-        gap: 8,
+        gap: 7,
         marginBottom: 2
       }
-    }, job.status !== 'done' && job.status !== 'failed' ? React.createElement('span', {
+    }, isJobRunning ? React.createElement('span', {
+      className: 'df-pixel-grid',
+      'aria-hidden': 'true'
+    }, Array.from({
+      length: 9
+    }).map(function (_, pi) {
+      return React.createElement('span', {
+        key: pi
+      });
+    })) : job.status === 'failed' ? React.createElement('span', {
       style: {
-        width: 10,
-        height: 10,
+        width: 14,
+        height: 14,
         borderRadius: 99,
-        flexShrink: 0,
-        boxSizing: 'border-box',
-        border: '1.5px solid var(--line)',
-        borderTopColor: 'var(--accent)',
-        animation: 'spin 0.75s linear infinite',
-        display: 'inline-block'
-      }
-    }) : React.createElement('span', {
-      style: {
-        width: 6,
-        height: 6,
-        borderRadius: 99,
-        background: statusColor,
+        background: 'var(--warn-soft)',
+        color: 'var(--warn-ink)',
+        display: 'grid',
+        placeItems: 'center',
+        fontSize: 9.5,
+        fontWeight: 700,
+        lineHeight: 1,
         flexShrink: 0
       }
-    }), React.createElement('span', {
+    }, '!') : React.createElement('span', {
+      style: {
+        width: 14,
+        height: 14,
+        borderRadius: 99,
+        background: 'var(--ok-soft)',
+        color: 'var(--ok-ink)',
+        display: 'grid',
+        placeItems: 'center',
+        flexShrink: 0
+      }
+    }, React.createElement(I.check, {
+      size: 8.5,
+      stroke: 2.6
+    })), React.createElement('span', {
+      className: isJobRunning ? 'df-shimmer-text' : undefined,
       style: {
         flex: 1,
         fontSize: 12,
         fontWeight: 500,
-        color: 'var(--ink)'
+        color: 'var(--ink)',
+        minWidth: 0,
+        overflow: 'hidden',
+        textOverflow: 'ellipsis',
+        whiteSpace: 'nowrap'
       }
-    }, titleText), job.status !== 'done' && job.status !== 'failed' && job.created_at ? React.createElement(ElapsedTimer, {
+    }, titleText), isJobRunning && job.created_at ? React.createElement(ElapsedTimer, {
       createdAt: job.created_at
     }) : React.createElement('span', {
+      className: 'mono',
       style: {
-        fontSize: 11,
-        color: 'var(--ink-3)'
+        fontSize: 10.5,
+        color: 'var(--ink-3)',
+        flexShrink: 0
       }
     }, timeStr)), subtitle && React.createElement('div', {
       style: {
         fontSize: 11,
         color: 'var(--ink-2)',
-        paddingLeft: 14
+        paddingLeft: 21
       }
     }, subtitle), isAiImage && job.prompt && React.createElement('div', {
       style: {
         fontSize: 11,
         color: 'var(--ink-3)',
-        paddingLeft: 14,
+        paddingLeft: 21,
         marginTop: 4,
         lineHeight: 1.45,
         display: '-webkit-box',
@@ -5505,7 +5529,7 @@ const CopyableTextBubble = ({
       borderRadius: 7,
       border: '1px solid var(--line-2)',
       background: who === 'user' ? 'var(--panel)' : 'transparent',
-      color: copied ? 'var(--ok)' : 'var(--ink-2)',
+      color: copied ? 'var(--ok-ink)' : 'var(--ink-2)',
       display: 'grid',
       placeItems: 'center',
       cursor: 'pointer',
@@ -5559,17 +5583,19 @@ var CopyButton2 = function (props) {
     },
     style: {
       fontSize: 11,
-      padding: '5px 14px',
-      borderRadius: 5,
-      background: copyFailed ? 'var(--warn)' : copied ? 'var(--ok)' : 'var(--ink)',
-      color: 'white',
-      border: 'none',
+      padding: '4px 10px',
+      borderRadius: 7,
+      fontWeight: 500,
+      background: copyFailed ? 'var(--warn-soft)' : copied ? 'var(--ok-soft)' : 'var(--ink)',
+      color: copyFailed ? 'var(--warn-ink)' : copied ? 'var(--ok-ink)' : 'white',
+      border: '1px solid ' + (copyFailed ? 'var(--warn-line)' : copied ? 'var(--ok-line)' : 'var(--ink)'),
       cursor: value ? 'pointer' : 'default',
       display: 'inline-flex',
       alignItems: 'center',
       gap: 4,
       opacity: value ? 1 : 0.45,
-      transition: 'background 200ms'
+      flexShrink: 0,
+      transition: 'background 160ms ease, color 160ms ease, border-color 160ms ease'
     }
   }, React.createElement(copied ? I.check : I.copy, {
     size: 10
@@ -5609,33 +5635,9 @@ const InlineRefStrip = ({
       borderRadius: 6,
       objectFit: 'cover',
       border: '1px solid var(--line-2)',
-      background: 'white'
+      background: 'var(--panel)'
     }
   }))));
-};
-const actionBtnPrimaryStyle = {
-  fontSize: 12,
-  padding: '6px 12px',
-  borderRadius: 6,
-  background: 'var(--ink)',
-  color: 'white',
-  textDecoration: 'none',
-  display: 'inline-flex',
-  alignItems: 'center',
-  gap: 5,
-  border: '1px solid var(--ink)'
-};
-const actionBtnSecondaryStyle = {
-  fontSize: 12,
-  padding: '6px 12px',
-  borderRadius: 6,
-  background: 'var(--panel)',
-  color: 'var(--ink)',
-  textDecoration: 'none',
-  display: 'inline-flex',
-  alignItems: 'center',
-  gap: 5,
-  border: '1px solid var(--line)'
 };
 const BriefCard = ({
   brief,
@@ -6008,77 +6010,116 @@ const getThinkingPreview = message => {
   return String(message || '').trim() || '正在连接 Agent...';
 };
 
-// ---------- LogBox（实时滚动日志）----------
+// ---------- LogBox（极简可折叠进度日志）----------
 
 const LogBox = ({
   logs,
   running
 }) => {
   const listRef = React.useRef(null);
+  const prevRunningRef = React.useRef(Boolean(running));
+  const [open, setOpen] = React.useState(Boolean(running));
+  React.useEffect(() => {
+    if (prevRunningRef.current && !running) {
+      setOpen(false);
+    } else if (!prevRunningRef.current && running) {
+      setOpen(true);
+    }
+    prevRunningRef.current = Boolean(running);
+  }, [running]);
   React.useEffect(() => {
     // 只滚动日志框自身，不带动外层对话列表
-    if (listRef.current) listRef.current.scrollTop = listRef.current.scrollHeight;
-  }, [logs && logs.length]);
+    if (open && listRef.current) listRef.current.scrollTop = listRef.current.scrollHeight;
+  }, [open, logs && logs.length]);
   const visibleLogs = (logs || []).filter(log => !/失败|error|Traceback|HTTP|路由|轮询|上游|provider|API.?Key|[A-Z]+_[A-Z_]{3,}/i.test(String(log)));
   if (!visibleLogs.length) return null;
+  const latestRaw = String(visibleLogs[visibleLogs.length - 1] || '');
+  const latestDisplay = latestRaw.includes('/') && (latestRaw.includes('.png') || latestRaw.includes('.py') || latestRaw.includes('\\')) ? latestRaw.split(/[/\\]/).pop() : latestRaw;
   return /*#__PURE__*/React.createElement("div", {
+    className: "df-disclosure",
     style: {
-      border: '1px solid var(--line)',
-      borderRadius: 8,
-      background: 'var(--panel)',
-      overflow: 'hidden'
+      maxWidth: '100%'
     }
-  }, /*#__PURE__*/React.createElement("div", {
+  }, /*#__PURE__*/React.createElement("button", {
+    type: "button",
+    className: "df-disclosure-btn",
+    onClick: () => setOpen(v => !v),
+    "aria-expanded": open
+  }, /*#__PURE__*/React.createElement("svg", {
+    width: "11",
+    height: "11",
+    viewBox: "0 0 24 24",
+    fill: "none",
+    stroke: "var(--ink-3)",
+    strokeWidth: "2",
+    strokeLinecap: "round",
     style: {
-      padding: '7px 12px',
-      borderBottom: '1px solid var(--line-2)',
-      display: 'flex',
-      alignItems: 'center',
-      gap: 8
+      transform: open ? 'rotate(90deg)' : 'rotate(0deg)',
+      transition: 'transform 180ms ease',
+      flexShrink: 0
     }
-  }, /*#__PURE__*/React.createElement("span", {
+  }, /*#__PURE__*/React.createElement("path", {
+    d: "m9 18 6-6-6-6"
+  })), /*#__PURE__*/React.createElement("span", {
+    style: {
+      fontSize: 11.5,
+      fontWeight: 500,
+      color: 'var(--ink-2)',
+      flexShrink: 0
+    }
+  }, "\u8FDB\u5EA6\u65E5\u5FD7"), !open && latestDisplay && /*#__PURE__*/React.createElement("span", {
     style: {
       fontSize: 11,
       color: 'var(--ink-3)',
-      fontWeight: 500
+      minWidth: 0,
+      overflow: 'hidden',
+      textOverflow: 'ellipsis',
+      whiteSpace: 'nowrap'
     }
-  }, "\u8FDB\u5EA6\u65E5\u5FD7"), running && /*#__PURE__*/React.createElement("div", {
+  }, latestDisplay), /*#__PURE__*/React.createElement("span", {
+    className: "mono",
     style: {
-      width: 6,
-      height: 6,
-      borderRadius: 99,
-      background: 'var(--accent)',
-      animation: 'pulse 1.2s ease-in-out infinite'
+      marginLeft: 'auto',
+      fontSize: 10.5,
+      color: 'var(--ink-3)',
+      flexShrink: 0
     }
-  })), /*#__PURE__*/React.createElement("div", {
+  }, visibleLogs.length, " \u6B65")), open && /*#__PURE__*/React.createElement("div", {
     ref: listRef,
     style: {
-      maxHeight: 140,
+      maxHeight: 150,
       overflowY: 'auto',
-      padding: '6px 0'
+      padding: '6px 0',
+      borderTop: '1px solid var(--line-2)',
+      background: 'var(--panel)'
     }
   }, visibleLogs.map((log, i) => {
     const isError = log.includes('失败') || log.includes('Error') || log.includes('error');
-    const isOk = log.includes('完成') || log.includes('就绪') || log.includes('保存');
+    const isOk = log.includes('完成') || log.includes('就绪') || log.includes('保存') || log.trim().startsWith('✓');
     const isPath = log.includes('/') && (log.includes('.png') || log.includes('.py') || log.includes('\\'));
     const display = isPath ? log.split(/[/\\]/).pop() : log;
     return /*#__PURE__*/React.createElement("div", {
       key: i,
       style: {
-        padding: '3px 12px',
-        fontSize: 12,
-        fontFamily: 'JetBrains Mono, monospace',
-        color: isError ? 'var(--warn)' : isOk ? 'var(--ok)' : 'var(--ink-2)',
+        padding: '2.5px 11px',
+        fontSize: 11.5,
+        lineHeight: 1.5,
+        fontFamily: 'JetBrains Mono, ui-monospace, monospace',
+        color: isError ? 'var(--warn-ink)' : isOk ? 'var(--ink-2)' : 'var(--ink-3)',
         display: 'flex',
-        gap: 8,
+        gap: 7,
         alignItems: 'baseline'
       }
     }, /*#__PURE__*/React.createElement("span", {
       style: {
-        color: isError ? 'var(--warn)' : isOk ? 'var(--ok)' : 'var(--accent)',
+        color: isError ? 'var(--warn-ink)' : isOk ? 'var(--ok-ink)' : 'var(--ink-3)',
         flexShrink: 0
       }
-    }, "\u203A"), /*#__PURE__*/React.createElement("span", null, display));
+    }, "\u203A"), /*#__PURE__*/React.createElement("span", {
+      style: {
+        wordBreak: 'break-word'
+      }
+    }, display));
   })));
 };
 
@@ -6337,19 +6378,6 @@ const AgentWelcome = ({
       textAlign: 'center'
     }
   }, title), skillProps && skillProps.onPickSkill ? /*#__PURE__*/React.createElement(WelcomeSkills, skillProps) : null));
-};
-const agent2Spinner = function (size) {
-  return /*#__PURE__*/React.createElement("div", {
-    style: {
-      width: size,
-      height: size,
-      borderRadius: 99,
-      border: '2px solid var(--line-2)',
-      borderTopColor: 'var(--accent)',
-      animation: 'spin 0.8s linear infinite',
-      flexShrink: 0
-    }
-  });
 };
 const AGENT2_INTERNAL_TOOL_CODES = {
   submission_rejected: true,
@@ -7855,7 +7883,8 @@ const ChatReturned = ({
       style: {
         display: 'flex',
         flexDirection: 'column',
-        gap: 8
+        gap: 8,
+        width: '100%'
       }
     }, /*#__PURE__*/React.createElement(TextBubble, {
       who: "ai"
@@ -7869,7 +7898,7 @@ const ChatReturned = ({
       }
     }, /*#__PURE__*/React.createElement("div", {
       style: {
-        padding: '9px 12px',
+        padding: '8px 11px',
         borderBottom: '1px solid var(--line-2)',
         display: 'flex',
         alignItems: 'center',
@@ -7877,38 +7906,41 @@ const ChatReturned = ({
       }
     }, /*#__PURE__*/React.createElement("div", {
       style: {
-        width: 20,
-        height: 20,
-        borderRadius: 5,
-        background: 'var(--accent-soft)',
-        color: 'var(--accent-ink)',
+        width: 22,
+        height: 22,
+        borderRadius: 6,
+        background: 'var(--panel-2)',
+        color: 'var(--ink-2)',
         display: 'grid',
-        placeItems: 'center'
+        placeItems: 'center',
+        flexShrink: 0
       }
     }, /*#__PURE__*/React.createElement(I.file, {
       size: 11
     })), /*#__PURE__*/React.createElement("div", {
       style: {
-        flex: 1
+        flex: 1,
+        minWidth: 0
       }
     }, /*#__PURE__*/React.createElement("div", {
       style: {
         fontSize: 12,
-        fontWeight: 600
+        fontWeight: 600,
+        color: 'var(--ink)'
       }
     }, m.data.products.length, " \u4E2A\u4EA7\u54C1"), /*#__PURE__*/React.createElement("div", {
       className: "mono",
       style: {
-        fontSize: 11,
+        fontSize: 10.5,
         color: 'var(--ink-3)'
       }
     }, "CSV \xB7 ", m.data.suggested_template_type))), m.fields && m.fields.length > 0 && /*#__PURE__*/React.createElement("div", {
       style: {
         display: 'grid',
-        gridTemplateColumns: '1fr '.repeat(m.fields.length).trim() + ' 60px',
+        gridTemplateColumns: '1fr '.repeat(m.fields.length).trim() + ' 54px',
         fontSize: 11
       }
-    }, m.fields.map((f, fi) => /*#__PURE__*/React.createElement(HeadCell, {
+    }, m.fields.map(f => /*#__PURE__*/React.createElement(HeadCell, {
       key: f
     }, f === 'image' ? '图片' : f === 'name' ? '产品名' : f === 'price' ? '价格' : f === 'tag' ? '标签' : f === 'spec' ? '规格' : f)), /*#__PURE__*/React.createElement(HeadCell, {
       right: true
@@ -7921,7 +7953,7 @@ const ChatReturned = ({
         top: j > 0
       }, f === 'image' ? val ? /*#__PURE__*/React.createElement("span", {
         style: {
-          color: 'var(--ok)',
+          color: 'var(--ok-ink)',
           fontSize: 11
         }
       }, "\u5DF2\u5339\u914D") : /*#__PURE__*/React.createElement("span", {
@@ -7937,70 +7969,86 @@ const ChatReturned = ({
     }), /*#__PURE__*/React.createElement(Cell, {
       top: j > 0,
       right: true
-    }, /*#__PURE__*/React.createElement("span", {
+    }, p.image_path ? /*#__PURE__*/React.createElement("span", {
       style: {
-        color: p.image_path ? 'var(--ok)' : 'var(--warn)',
+        color: 'var(--ok-ink)',
+        display: 'inline-flex',
+        alignItems: 'center'
+      }
+    }, /*#__PURE__*/React.createElement(I.check, {
+      size: 11,
+      stroke: 2.4
+    })) : /*#__PURE__*/React.createElement("span", {
+      style: {
+        color: 'var(--ink-3)',
         fontSize: 11
       }
-    }, p.image_path ? '✓' : '—'))))), matchedCount > 0 && !isGenerating && /*#__PURE__*/React.createElement("div", {
+    }, "\u2014"))))), matchedCount > 0 && !isGenerating && /*#__PURE__*/React.createElement("div", {
       style: {
-        padding: '10px 12px',
+        padding: '9px 11px',
         borderTop: '1px solid var(--line-2)',
         display: 'flex',
-        justifyContent: 'center'
+        justifyContent: 'flex-end'
       }
     }, /*#__PURE__*/React.createElement("button", {
+      type: "button",
       onClick: () => onCompose && onCompose(template, m.data),
       style: {
-        fontSize: 12,
-        padding: '6px 20px',
-        borderRadius: 6,
+        fontSize: 11.5,
+        fontWeight: 500,
+        padding: '5px 14px',
+        borderRadius: 7,
         background: 'var(--ink)',
         color: 'white',
         border: 'none',
-        cursor: 'pointer'
+        cursor: 'pointer',
+        display: 'inline-flex',
+        alignItems: 'center',
+        gap: 5
       }
-    }, "\u5F00\u59CB\u751F\u56FE"))));
+    }, "\u5F00\u59CB\u751F\u56FE", /*#__PURE__*/React.createElement(I.arrowRight, {
+      size: 11
+    })))));
   })() : m.type === 'smart-distribute-loading' ? /*#__PURE__*/React.createElement("div", {
+    className: "df-step-inline",
     style: {
-      padding: '10px 12px',
-      borderRadius: 10,
-      background: 'var(--panel)',
-      border: '1px solid var(--line-2)',
+      padding: '8px 10px',
+      width: '100%',
+      display: 'flex',
+      flexDirection: 'column',
+      gap: 4,
+      boxSizing: 'border-box'
+    }
+  }, /*#__PURE__*/React.createElement("div", {
+    style: {
       display: 'flex',
       alignItems: 'center',
-      gap: 10
+      gap: 7,
+      minWidth: 0
     }
-  }, /*#__PURE__*/React.createElement("div", {
-    style: {
-      width: 18,
-      height: 18,
-      borderRadius: 99,
-      border: '2px solid var(--line-2)',
-      borderTopColor: 'var(--accent)',
-      animation: 'spin 0.8s linear infinite',
-      flexShrink: 0
-    }
-  }), /*#__PURE__*/React.createElement("div", {
-    style: {
-      minWidth: 0,
-      flex: 1
-    }
-  }, /*#__PURE__*/React.createElement("div", {
+  }, /*#__PURE__*/React.createElement(PixelGridLoader, null), /*#__PURE__*/React.createElement("span", {
+    className: "df-shimmer-text",
     style: {
       fontSize: 12,
-      color: 'var(--ink)',
-      fontWeight: 600
+      fontWeight: 600,
+      flexShrink: 0
     }
-  }, m.modeLabel || '智能铺货'), /*#__PURE__*/React.createElement("div", {
+  }, m.modeLabel || '智能铺货'), m.startedAt ? /*#__PURE__*/React.createElement("span", {
+    style: {
+      marginLeft: 'auto',
+      flexShrink: 0
+    }
+  }, /*#__PURE__*/React.createElement(ChatTimer, {
+    startedAt: m.startedAt,
+    precise: true
+  })) : null), /*#__PURE__*/React.createElement("div", {
     style: {
       fontSize: 11,
       color: 'var(--ink-3)',
-      marginTop: 2
+      lineHeight: 1.45,
+      paddingLeft: 20
     }
-  }, m.fileName ? '已接收 ' + m.fileName + '，正在解析 sheet 和替换字段…' : '正在解析 sheet 和替换字段…')), m.startedAt ? /*#__PURE__*/React.createElement(ChatTimer, {
-    startedAt: m.startedAt
-  }) : null) : m.type === 'smart-distribute' ? (() => {
+  }, m.fileName ? '已接收 ' + m.fileName + '，正在解析 sheet 和替换字段…' : '正在解析 sheet 和替换字段…')) : m.type === 'smart-distribute' ? (() => {
     const data = m.data;
     const totalJobs = (data.jobs || []).length;
     const totalSlots = (data.jobs || []).reduce(function (acc, j) {
@@ -8026,24 +8074,28 @@ const ChatReturned = ({
       style: {
         display: 'flex',
         flexDirection: 'column',
-        gap: 8
+        gap: 8,
+        width: '100%'
       }
     }, React.createElement(TextBubble, {
       who: 'ai'
     }, '已解析 ' + (data.source ? data.source.fileName : '') + '，' + summaryText + '。' + (m.copied ? '已自动复制第 1 个 JSON' : 'JSON 已生成')), data.warnings && data.warnings.length > 0 ? React.createElement('div', {
       style: {
-        padding: '10px 12px',
+        padding: '8px 10px',
         borderRadius: 8,
-        background: 'var(--panel)',
-        border: '1px solid var(--warn)',
-        fontSize: 12,
-        color: 'var(--warn)',
-        lineHeight: 1.5
+        background: 'var(--warn-soft)',
+        border: '1px solid var(--warn-line)',
+        fontSize: 11.5,
+        color: 'var(--warn-ink)',
+        lineHeight: 1.5,
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 3
       }
     }, data.warnings.map(function (w, wi) {
       return React.createElement('div', {
         key: wi
-      }, '⚠ ' + w);
+      }, w);
     })) : null, React.createElement('div', {
       style: {
         display: 'flex',
@@ -8082,14 +8134,14 @@ const ChatReturned = ({
       var batchLabel = job.batchLabel || (data.mode === 'patch' ? '增量' : '全量');
       var title = (data.mode === 'patch' ? batchLabel + ' - ' : '') + (job.sheetName || job.templateName || 'Sheet ' + (ji + 1));
       var badgeStyle = job.batchType === 'red' ? {
-        background: 'rgba(180,35,24,0.08)',
-        color: 'var(--warn)'
+        background: 'var(--danger-soft)',
+        color: 'var(--danger)'
       } : job.batchType === 'yellow' ? {
         background: 'var(--warn-soft)',
-        color: 'var(--warn)'
+        color: 'var(--warn-ink)'
       } : {
-        background: 'var(--accent-soft)',
-        color: 'var(--accent-ink)'
+        background: 'var(--panel-2)',
+        color: 'var(--ink-2)'
       };
       return React.createElement('div', {
         key: (job.batchType || 'full') + ':' + (job.sheetName || ji),
@@ -8102,19 +8154,19 @@ const ChatReturned = ({
         }
       }, React.createElement('div', {
         style: {
-          padding: '9px 12px',
-          borderBottom: '1px solid var(--line-2)',
+          padding: '8px 11px',
           display: 'flex',
           alignItems: 'center',
           gap: 8
         }
       }, React.createElement('div', {
         style: Object.assign({
-          width: 20,
-          height: 20,
-          borderRadius: 5,
+          width: 22,
+          height: 22,
+          borderRadius: 6,
           display: 'grid',
-          placeItems: 'center'
+          placeItems: 'center',
+          flexShrink: 0
         }, badgeStyle)
       }, React.createElement(I.file, {
         size: 11
@@ -8135,180 +8187,228 @@ const ChatReturned = ({
       }, title), React.createElement('div', {
         className: 'mono',
         style: {
-          fontSize: 11,
+          fontSize: 10.5,
           color: 'var(--ink-3)',
           lineHeight: 1.45
         }
-      }, jobSummaryText))), React.createElement('div', {
-        style: {
-          padding: '8px 12px',
-          display: 'flex',
-          gap: 6
-        }
-      }, React.createElement(CopyButton2, {
+      }, jobSummaryText)), React.createElement(CopyButton2, {
         jsonStr: sheetJson
       })), React.createElement('pre', {
         style: {
           margin: 0,
-          padding: '10px 12px',
+          padding: '9px 11px',
           fontSize: 11,
           color: 'var(--ink-2)',
+          background: 'var(--panel-2)',
           overflow: 'auto',
-          maxHeight: 180,
+          maxHeight: 168,
           borderTop: '1px solid var(--line-2)',
           whiteSpace: 'pre-wrap',
           wordBreak: 'break-all',
-          fontFamily: 'Menlo, Monaco, monospace'
+          fontFamily: 'JetBrains Mono, ui-monospace, monospace'
         }
       }, sheetJson.slice(0, 1400) + (sheetJson.length > 1400 ? '\n/* ... 截断，完整 JSON 请复制 */' : '')));
     })));
-  })() : m.type === 'generating' ? /*#__PURE__*/React.createElement("div", {
-    style: {
-      display: 'flex',
-      flexDirection: 'column',
-      gap: 10
-    }
-  }, /*#__PURE__*/React.createElement("div", {
-    style: {
-      display: 'flex',
-      alignItems: 'center',
-      gap: 10
-    }
-  }, (() => {
+  })() : m.type === 'generating' ? (() => {
     var fmtSecs = function (s) {
       var mm = Math.floor(s / 60),
         ss = s % 60;
       return mm > 0 ? mm + 'm ' + String(ss).padStart(2, '0') + 's' : ss + 's';
     };
-    if (m.status === 'done') return React.createElement(React.Fragment, null, React.createElement('div', {
+    var isRunningGen = m.status !== 'done' && m.status !== 'failed';
+    var stepStatus = m.status === 'done' ? 'done' : m.status === 'failed' ? 'failed' : 'running';
+    var statusLabel = m.status === 'done' ? '生成完成' : m.status === 'failed' ? '生成失败' : '生成中';
+    var specialCount = Array.isArray(m.specialUrls) ? m.specialUrls.length : 0;
+    return /*#__PURE__*/React.createElement("div", {
       style: {
-        width: 18,
-        height: 18,
-        borderRadius: 99,
-        background: 'var(--ok)',
-        flexShrink: 0
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 7,
+        paddingTop: 2,
+        width: '100%'
       }
-    }), React.createElement('span', {
+    }, /*#__PURE__*/React.createElement("div", {
       style: {
-        fontSize: 13,
-        color: 'var(--ok)',
-        fontWeight: 600
+        display: 'flex',
+        alignItems: 'center',
+        gap: 7,
+        minWidth: 0
       }
-    }, '生成完成'), m.finalElapsed != null && React.createElement('span', {
-      className: 'mono',
+    }, agent2StepDot(stepStatus, false), /*#__PURE__*/React.createElement("span", {
+      className: isRunningGen ? 'df-shimmer-text' : undefined,
       style: {
-        fontSize: 11,
-        color: 'var(--ink-3)'
-      }
-    }, fmtSecs(m.finalElapsed)));
-    if (m.status === 'failed') return React.createElement(React.Fragment, null, React.createElement('div', {
-      style: {
-        width: 18,
-        height: 18,
-        borderRadius: 99,
-        background: 'var(--warn)',
-        flexShrink: 0
-      }
-    }), React.createElement('span', {
-      style: {
-        fontSize: 13,
-        color: 'var(--warn)',
-        fontWeight: 600
-      }
-    }, '生成失败'), m.finalElapsed != null && React.createElement('span', {
-      className: 'mono',
-      style: {
-        fontSize: 11,
-        color: 'var(--ink-3)'
-      }
-    }, fmtSecs(m.finalElapsed)));
-    return React.createElement(React.Fragment, null, React.createElement('div', {
-      style: {
-        width: 18,
-        height: 18,
-        borderRadius: 99,
-        border: '2px solid var(--line-2)',
-        borderTopColor: 'var(--accent)',
-        animation: 'spin 0.8s linear infinite',
-        flexShrink: 0
-      }
-    }), React.createElement('span', {
-      style: {
-        fontSize: 13,
+        fontSize: 12,
+        fontWeight: 600,
         color: 'var(--ink)',
-        fontWeight: 500
+        flexShrink: 0
       }
-    }, '生成中'), m.startedAt && React.createElement(ChatTimer, {
-      startedAt: m.startedAt
-    }));
-  })()), m.logs && m.logs.length > 0 && /*#__PURE__*/React.createElement(LogBox, {
-    logs: m.logs,
-    running: m.status !== 'done' && m.status !== 'failed'
-  }), m.status === 'done' && m.specialUrls && m.specialUrls.length > 0 && /*#__PURE__*/React.createElement("div", {
+    }, statusLabel), m.status === 'done' && specialCount > 0 ? /*#__PURE__*/React.createElement("span", {
+      className: "mono",
+      style: {
+        fontSize: 10.5,
+        color: 'var(--ink-3)',
+        background: 'var(--panel-2)',
+        padding: '0 5px',
+        borderRadius: 4,
+        flexShrink: 0
+      }
+    }, "\xD7", specialCount) : null, m.finalElapsed != null ? /*#__PURE__*/React.createElement("span", {
+      className: "mono",
+      style: {
+        marginLeft: 'auto',
+        fontSize: 10.5,
+        color: 'var(--ink-3)',
+        background: 'var(--panel-2)',
+        padding: '1px 5px',
+        borderRadius: 5,
+        flexShrink: 0
+      }
+    }, fmtSecs(m.finalElapsed)) : isRunningGen && m.startedAt ? /*#__PURE__*/React.createElement("span", {
+      style: {
+        marginLeft: 'auto',
+        flexShrink: 0
+      }
+    }, /*#__PURE__*/React.createElement(ChatTimer, {
+      startedAt: m.startedAt,
+      precise: true
+    })) : null), m.logs && m.logs.length > 0 && /*#__PURE__*/React.createElement(LogBox, {
+      logs: m.logs,
+      running: isRunningGen
+    }), m.status === 'done' && (m.zipUrl || m.penpotUrl) && /*#__PURE__*/React.createElement("div", {
+      style: {
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 5
+      }
+    }, m.zipUrl && /*#__PURE__*/React.createElement("a", {
+      href: m.zipUrl,
+      target: "_blank",
+      rel: "noreferrer",
+      className: "df-file-row"
+    }, /*#__PURE__*/React.createElement("span", {
+      style: {
+        width: 26,
+        height: 26,
+        borderRadius: 7,
+        background: 'var(--panel-2)',
+        color: 'var(--ink-2)',
+        display: 'grid',
+        placeItems: 'center',
+        flexShrink: 0
+      }
+    }, /*#__PURE__*/React.createElement(I.download, {
+      size: 13
+    })), /*#__PURE__*/React.createElement("span", {
+      style: {
+        fontSize: 12,
+        fontWeight: 500,
+        color: 'var(--ink)',
+        flex: 1
+      }
+    }, "\u6253\u5305\u4E0B\u8F7D\u5168\u90E8\u7ED3\u679C"), /*#__PURE__*/React.createElement("span", {
+      className: "mono",
+      style: {
+        fontSize: 10.5,
+        color: 'var(--ink-3)'
+      }
+    }, "ZIP")), m.penpotUrl && /*#__PURE__*/React.createElement("a", {
+      href: m.penpotUrl,
+      target: "_blank",
+      rel: "noreferrer",
+      className: "df-file-row"
+    }, /*#__PURE__*/React.createElement("span", {
+      style: {
+        width: 26,
+        height: 26,
+        borderRadius: 7,
+        background: 'var(--panel-2)',
+        color: 'var(--ink-2)',
+        display: 'grid',
+        placeItems: 'center',
+        flexShrink: 0
+      }
+    }, /*#__PURE__*/React.createElement(I.edit, {
+      size: 13
+    })), /*#__PURE__*/React.createElement("span", {
+      style: {
+        fontSize: 12,
+        fontWeight: 500,
+        color: 'var(--ink)',
+        flex: 1
+      }
+    }, "\u5728 Penpot \u4E2D\u7F16\u8F91"), /*#__PURE__*/React.createElement("span", {
+      style: {
+        color: 'var(--ink-3)',
+        display: 'inline-flex',
+        padding: 2,
+        flexShrink: 0
+      }
+    }, /*#__PURE__*/React.createElement(I.externalLink, {
+      size: 12
+    })))), m.status === 'failed' && m.error && /*#__PURE__*/React.createElement("div", {
+      style: {
+        padding: '8px 10px',
+        borderRadius: 8,
+        background: 'var(--warn-soft)',
+        border: '1px solid var(--warn-line)',
+        fontSize: 11.5,
+        color: 'var(--warn-ink)',
+        lineHeight: 1.5,
+        wordBreak: 'break-word'
+      }
+    }, formatAiImageError(m.error)));
+  })() : m.type === 'file-attach' ? /*#__PURE__*/React.createElement("div", {
     style: {
-      display: 'flex',
-      gap: 6,
-      flexWrap: 'wrap',
-      marginTop: 2
-    }
-  }, m.zipUrl && /*#__PURE__*/React.createElement("a", {
-    href: m.zipUrl,
-    target: "_blank",
-    rel: "noreferrer",
-    style: actionBtnPrimaryStyle
-  }, /*#__PURE__*/React.createElement(I.download, {
-    size: 11
-  }), "\u6253\u5305\u4E0B\u8F7D"), m.penpotUrl && /*#__PURE__*/React.createElement("a", {
-    href: m.penpotUrl,
-    target: "_blank",
-    rel: "noreferrer",
-    style: actionBtnSecondaryStyle
-  }, /*#__PURE__*/React.createElement(I.edit, {
-    size: 11
-  }), "\u5728Penpot\u4E2D\u7F16\u8F91")), m.status === 'failed' && m.error && /*#__PURE__*/React.createElement("div", {
-    style: {
-      fontSize: 12,
-      color: 'var(--ink-3)'
-    }
-  }, formatAiImageError(m.error))) : m.type === 'file-attach' ? /*#__PURE__*/React.createElement("div", {
-    style: {
-      padding: '8px 10px',
-      borderRadius: 8,
+      padding: '7px 10px',
+      borderRadius: 9,
       background: 'var(--panel)',
       border: '1px solid var(--line-2)',
-      display: 'flex',
+      display: 'inline-flex',
       alignItems: 'center',
       gap: 8,
-      fontSize: 12
+      fontSize: 12,
+      maxWidth: '100%'
     }
-  }, /*#__PURE__*/React.createElement(I.file, {
-    size: 14,
+  }, /*#__PURE__*/React.createElement("span", {
     style: {
-      color: 'var(--accent)',
+      width: 22,
+      height: 22,
+      borderRadius: 6,
+      background: 'var(--panel-2)',
+      color: 'var(--ink-2)',
+      display: 'grid',
+      placeItems: 'center',
       flexShrink: 0
     }
-  }), /*#__PURE__*/React.createElement("span", {
+  }, /*#__PURE__*/React.createElement(I.file, {
+    size: 12
+  })), /*#__PURE__*/React.createElement("span", {
     style: {
       color: 'var(--ink)',
-      fontWeight: 500
+      fontWeight: 500,
+      minWidth: 0,
+      overflow: 'hidden',
+      textOverflow: 'ellipsis',
+      whiteSpace: 'nowrap'
     }
   }, m.text || '文件'), /*#__PURE__*/React.createElement("span", {
     className: "mono",
     style: {
       color: 'var(--ink-3)',
-      fontSize: 11,
-      marginLeft: 'auto'
+      fontSize: 10.5,
+      flexShrink: 0
     }
   }, "\u5DF2\u4E0A\u4F20")) : m.type === 'proxy-download-choice' ? /*#__PURE__*/React.createElement("div", {
     style: {
       display: 'flex',
       flexDirection: 'column',
-      gap: 10
+      gap: 8
     }
   }, /*#__PURE__*/React.createElement("div", {
     style: {
-      fontSize: 12,
-      color: 'var(--ink)'
+      fontSize: 12.5,
+      color: 'var(--ink)',
+      lineHeight: 1.55
     }
   }, m.text || '这个链接支持多种格式，请选择一种下载。'), /*#__PURE__*/React.createElement("div", {
     style: {
@@ -8319,81 +8419,128 @@ const ChatReturned = ({
   }, (m.formats || []).map(function (fmt) {
     return React.createElement('button', {
       key: fmt,
+      type: 'button',
+      className: 'df-choice-pill',
       onClick: function () {
         m.onChoose && m.onChoose(fmt);
-      },
-      style: {
-        fontSize: 11,
-        padding: '5px 10px',
-        borderRadius: 6,
-        border: '1px solid var(--line)',
-        background: 'white',
-        color: 'var(--ink)',
-        cursor: 'pointer'
       }
-    }, fmt);
+    }, React.createElement('span', null, fmt), React.createElement('span', {
+      className: 'df-choice-arrow'
+    }, React.createElement(I.chevronRight, {
+      size: 11
+    })));
   }))) : m.type === 'proxy-download-result' ? /*#__PURE__*/React.createElement("div", {
     style: {
       display: 'flex',
       flexDirection: 'column',
-      gap: 8
+      gap: 7,
+      paddingTop: 2,
+      width: '100%'
     }
   }, /*#__PURE__*/React.createElement("div", {
     style: {
       display: 'flex',
       alignItems: 'center',
-      gap: 8
+      gap: 7,
+      minWidth: 0
     }
-  }, /*#__PURE__*/React.createElement("div", {
-    style: {
-      width: 18,
-      height: 18,
-      borderRadius: 99,
-      background: 'var(--ok)',
-      flexShrink: 0
-    }
-  }), /*#__PURE__*/React.createElement("span", {
-    style: {
-      fontSize: 13,
-      color: 'var(--ok)',
-      fontWeight: 600
-    }
-  }, "\u4E0B\u8F7D\u5B8C\u6210")), /*#__PURE__*/React.createElement("div", {
-    style: {
-      padding: '10px 12px',
-      borderRadius: 8,
-      background: 'var(--panel)',
-      border: '1px solid var(--line-2)',
-      display: 'flex',
-      flexDirection: 'column',
-      gap: 4
-    }
-  }, /*#__PURE__*/React.createElement("div", {
+  }, agent2StepDot('done', false), /*#__PURE__*/React.createElement("span", {
     style: {
       fontSize: 12,
       fontWeight: 600,
       color: 'var(--ink)'
     }
-  }, m.filename || '下载文件'), /*#__PURE__*/React.createElement("div", {
-    className: "mono",
-    style: {
-      fontSize: 11,
-      color: 'var(--ink-3)'
-    }
-  }, m.format ? m.format + ' · ' : '', m.sizeText || '')), m.downloadUrl && /*#__PURE__*/React.createElement("div", {
-    style: {
-      display: 'flex',
-      gap: 6,
-      flexWrap: 'wrap'
-    }
-  }, /*#__PURE__*/React.createElement("a", {
+  }, "\u4E0B\u8F7D\u5B8C\u6210")), m.downloadUrl ? /*#__PURE__*/React.createElement("a", {
     href: m.downloadUrl,
     target: "_blank",
     rel: "noreferrer",
-    style: actionBtnPrimaryStyle
+    download: true,
+    className: "df-file-row"
+  }, /*#__PURE__*/React.createElement("span", {
+    style: {
+      width: 26,
+      height: 26,
+      borderRadius: 7,
+      background: 'var(--panel-2)',
+      color: 'var(--ink-2)',
+      display: 'grid',
+      placeItems: 'center',
+      flexShrink: 0
+    }
+  }, /*#__PURE__*/React.createElement(I.file, {
+    size: 13
+  })), /*#__PURE__*/React.createElement("div", {
+    style: {
+      flex: 1,
+      minWidth: 0,
+      display: 'flex',
+      flexDirection: 'column',
+      gap: 1
+    }
+  }, /*#__PURE__*/React.createElement("span", {
+    style: {
+      fontSize: 12,
+      fontWeight: 500,
+      color: 'var(--ink)',
+      overflow: 'hidden',
+      textOverflow: 'ellipsis',
+      whiteSpace: 'nowrap'
+    }
+  }, m.filename || '下载文件'), (m.format || m.sizeText) && /*#__PURE__*/React.createElement("span", {
+    className: "mono",
+    style: {
+      fontSize: 10.5,
+      color: 'var(--ink-3)'
+    }
+  }, m.format ? m.format + (m.sizeText ? ' · ' : '') : '', m.sizeText || '')), /*#__PURE__*/React.createElement("span", {
+    style: {
+      color: 'var(--ink-3)',
+      display: 'inline-flex',
+      padding: 4,
+      flexShrink: 0
+    },
+    title: "\u4E0B\u8F7D\u6587\u4EF6"
   }, /*#__PURE__*/React.createElement(I.download, {
-    size: 11
-  }), "\u4E0B\u8F7D\u6587\u4EF6"))) : m.type === 'agent2-tool' ? /*#__PURE__*/React.createElement(AgentToolCard, {
+    size: 13
+  }))) : /*#__PURE__*/React.createElement("div", {
+    className: "df-file-row"
+  }, /*#__PURE__*/React.createElement("span", {
+    style: {
+      width: 26,
+      height: 26,
+      borderRadius: 7,
+      background: 'var(--panel-2)',
+      color: 'var(--ink-2)',
+      display: 'grid',
+      placeItems: 'center',
+      flexShrink: 0
+    }
+  }, /*#__PURE__*/React.createElement(I.file, {
+    size: 13
+  })), /*#__PURE__*/React.createElement("div", {
+    style: {
+      flex: 1,
+      minWidth: 0,
+      display: 'flex',
+      flexDirection: 'column',
+      gap: 1
+    }
+  }, /*#__PURE__*/React.createElement("span", {
+    style: {
+      fontSize: 12,
+      fontWeight: 500,
+      color: 'var(--ink)',
+      overflow: 'hidden',
+      textOverflow: 'ellipsis',
+      whiteSpace: 'nowrap'
+    }
+  }, m.filename || '下载文件'), (m.format || m.sizeText) && /*#__PURE__*/React.createElement("span", {
+    className: "mono",
+    style: {
+      fontSize: 10.5,
+      color: 'var(--ink-3)'
+    }
+  }, m.format ? m.format + (m.sizeText ? ' · ' : '') : '', m.sizeText || '')))) : m.type === 'agent2-tool' ? /*#__PURE__*/React.createElement(AgentToolCard, {
     m: m,
     msgIdx: i,
     openImage: openImage
@@ -12048,16 +12195,7 @@ const Composer = ({
     }
   }, isLoading && onStop ? /*#__PURE__*/React.createElement(I.stop, {
     size: 14
-  }) : isLoading ? /*#__PURE__*/React.createElement("div", {
-    style: {
-      width: 14,
-      height: 14,
-      borderRadius: 99,
-      border: '2px solid var(--ink-3)',
-      borderRightColor: 'transparent',
-      animation: 'spin 0.7s linear infinite'
-    }
-  }) : /*#__PURE__*/React.createElement(I.arrowUp, {
+  }) : isLoading ? /*#__PURE__*/React.createElement(PixelGridLoader, null) : /*#__PURE__*/React.createElement(I.arrowUp, {
     size: 14,
     stroke: 2.2
   })))));
@@ -14555,7 +14693,7 @@ const Chat = ({
           type: 'generating',
           logs: specialRouteLogs.concat([`已选择${_cmdLabel}流程，正在启动合成…`]),
           status: 'running',
-          meta: `AI · ${_cmdLabel}`,
+          meta: _cmdLabel,
           startedAt: Date.now()
         }];
       });
@@ -15021,7 +15159,7 @@ const Chat = ({
         type: 'generating',
         jobId: null,
         logs: ['正在启动合成任务...'],
-        meta: '生成中',
+        meta: '模板合成',
         startedAt: Date.now()
       }];
     });
@@ -15047,6 +15185,7 @@ const Chat = ({
               status: status.status,
               logs: status.progress || [],
               resultPath: status.result_path,
+              penpotUrl: status.penpot_edit_url || m.penpotUrl,
               error: status.error,
               ...(finishing && m.startedAt ? {
                 finalElapsed: Math.floor((Date.now() - m.startedAt) / 1000)

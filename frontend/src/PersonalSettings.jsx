@@ -167,7 +167,7 @@ const SettingsSlider = ({ label, value, min, max, step, defaultValue, onChange, 
 // 设置改完即保存，标题旁显示保存状态，让用户知道已经生效
 const SaveStatus = ({ state }) => {
   const text = state === 'saving' ? '保存中…' : state === 'saved' ? '已保存' : '修改后自动保存';
-  const color = state === 'saved' ? 'var(--ok)' : 'var(--ink-3)';
+  const color = state === 'saved' ? 'var(--ok-ink)' : 'var(--ink-3)';
   return (
     <span role="status" aria-live="polite" style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 11, color: color, transition: 'color 150ms ease' }}>
       {state === 'saved' && <I.check size={11}/>}

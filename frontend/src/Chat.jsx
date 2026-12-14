@@ -798,7 +798,7 @@ const CopyableTextBubble = ({ who, text, markdown }) => {
             borderRadius: 7,
             border: '1px solid var(--line-2)',
             background: who === 'user' ? 'var(--panel)' : 'transparent',
-            color: copied ? 'var(--ok)' : 'var(--ink-2)',
+            color: copied ? 'var(--ok-ink)' : 'var(--ink-2)',
             display: 'grid',
             placeItems: 'center',
             cursor: 'pointer',
@@ -848,12 +848,13 @@ var CopyButton2 = function(props) {
       }
     },
     style: {
-      fontSize: 11, padding: '5px 14px', borderRadius: 5,
-      background: copyFailed ? 'var(--warn)' : (copied ? 'var(--ok)' : 'var(--ink)'),
-      color: 'white', border: 'none',
+      fontSize: 11, padding: '4px 10px', borderRadius: 7, fontWeight: 500,
+      background: copyFailed ? 'var(--warn-soft)' : (copied ? 'var(--ok-soft)' : 'var(--ink)'),
+      color: copyFailed ? 'var(--warn-ink)' : (copied ? 'var(--ok-ink)' : 'white'),
+      border: '1px solid ' + (copyFailed ? 'var(--warn-line)' : (copied ? 'var(--ok-line)' : 'var(--ink)')),
       cursor: value ? 'pointer' : 'default', display: 'inline-flex', alignItems: 'center', gap: 4,
-      opacity: value ? 1 : 0.45,
-      transition: 'background 200ms',
+      opacity: value ? 1 : 0.45, flexShrink: 0,
+      transition: 'background 160ms ease, color 160ms ease, border-color 160ms ease',
     }
   }, React.createElement(copied ? I.check : I.copy, { size: 10 }), copyFailed ? '复制失败' : (copied ? ('已复制 ' + (props.label || '')) : ('复制 ' + (props.label || 'JSON'))));
 };
@@ -886,38 +887,12 @@ const InlineRefStrip = ({ items, compact }) => {
             borderRadius: 6,
             objectFit: 'cover',
             border: '1px solid var(--line-2)',
-            background: 'white',
+            background: 'var(--panel)',
           }}
         />
       ))}
     </div>
   );
-};
-
-const actionBtnPrimaryStyle = {
-  fontSize: 12,
-  padding: '6px 12px',
-  borderRadius: 6,
-  background: 'var(--ink)',
-  color: 'white',
-  textDecoration: 'none',
-  display: 'inline-flex',
-  alignItems: 'center',
-  gap: 5,
-  border: '1px solid var(--ink)',
-};
-
-const actionBtnSecondaryStyle = {
-  fontSize: 12,
-  padding: '6px 12px',
-  borderRadius: 6,
-  background: 'var(--panel)',
-  color: 'var(--ink)',
-  textDecoration: 'none',
-  display: 'inline-flex',
-  alignItems: 'center',
-  gap: 5,
-  border: '1px solid var(--line)',
 };
 
 const BriefCard = ({ brief, contract, completeness }) => {
@@ -1135,43 +1110,85 @@ const getThinkingPreview = (message) => {
   return String(message || '').trim() || '正在连接 Agent...';
 };
 
-// ---------- LogBox（实时滚动日志）----------
+// ---------- LogBox（极简可折叠进度日志）----------
 
 const LogBox = ({ logs, running }) => {
   const listRef = React.useRef(null);
+  const prevRunningRef = React.useRef(Boolean(running));
+  const [open, setOpen] = React.useState(Boolean(running));
+
+  React.useEffect(() => {
+    if (prevRunningRef.current && !running) {
+      setOpen(false);
+    } else if (!prevRunningRef.current && running) {
+      setOpen(true);
+    }
+    prevRunningRef.current = Boolean(running);
+  }, [running]);
+
   React.useEffect(() => {
     // 只滚动日志框自身，不带动外层对话列表
-    if (listRef.current) listRef.current.scrollTop = listRef.current.scrollHeight;
-  }, [logs && logs.length]);
+    if (open && listRef.current) listRef.current.scrollTop = listRef.current.scrollHeight;
+  }, [open, logs && logs.length]);
 
   const visibleLogs = (logs || []).filter(log => !/失败|error|Traceback|HTTP|路由|轮询|上游|provider|API.?Key|[A-Z]+_[A-Z_]{3,}/i.test(String(log)));
   if (!visibleLogs.length) return null;
+  const latestRaw = String(visibleLogs[visibleLogs.length - 1] || '');
+  const latestDisplay = (latestRaw.includes('/') && (latestRaw.includes('.png') || latestRaw.includes('.py') || latestRaw.includes('\\')))
+    ? latestRaw.split(/[/\\]/).pop()
+    : latestRaw;
+
   return (
-    <div style={{ border: '1px solid var(--line)', borderRadius: 8, background: 'var(--panel)', overflow: 'hidden' }}>
-      <div style={{ padding: '7px 12px', borderBottom: '1px solid var(--line-2)', display: 'flex', alignItems: 'center', gap: 8 }}>
-        <span style={{ fontSize: 11, color: 'var(--ink-3)', fontWeight: 500 }}>进度日志</span>
-        {running && <div style={{ width: 6, height: 6, borderRadius: 99, background: 'var(--accent)', animation: 'pulse 1.2s ease-in-out infinite' }}/>}
-      </div>
-      <div ref={listRef} style={{ maxHeight: 140, overflowY: 'auto', padding: '6px 0' }}>
-        {visibleLogs.map((log, i) => {
-          const isError = log.includes('失败') || log.includes('Error') || log.includes('error');
-          const isOk = log.includes('完成') || log.includes('就绪') || log.includes('保存');
-          const isPath = log.includes('/') && (log.includes('.png') || log.includes('.py') || log.includes('\\'));
-          const display = isPath ? log.split(/[/\\]/).pop() : log;
-          return (
-            <div key={i} style={{
-              padding: '3px 12px',
-              fontSize: 12,
-              fontFamily: 'JetBrains Mono, monospace',
-              color: isError ? 'var(--warn)' : isOk ? 'var(--ok)' : 'var(--ink-2)',
-              display: 'flex', gap: 8, alignItems: 'baseline',
-            }}>
-              <span style={{ color: isError ? 'var(--warn)' : isOk ? 'var(--ok)' : 'var(--accent)', flexShrink: 0 }}>›</span>
-              <span>{display}</span>
-            </div>
-          );
-        })}
-      </div>
+    <div className="df-disclosure" style={{ maxWidth: '100%' }}>
+      <button
+        type="button"
+        className="df-disclosure-btn"
+        onClick={() => setOpen(v => !v)}
+        aria-expanded={open}
+      >
+        <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="var(--ink-3)" strokeWidth="2" strokeLinecap="round" style={{ transform: open ? 'rotate(90deg)' : 'rotate(0deg)', transition: 'transform 180ms ease', flexShrink: 0 }}>
+          <path d="m9 18 6-6-6-6"/>
+        </svg>
+        <span style={{ fontSize: 11.5, fontWeight: 500, color: 'var(--ink-2)', flexShrink: 0 }}>进度日志</span>
+        {!open && latestDisplay && (
+          <span style={{ fontSize: 11, color: 'var(--ink-3)', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+            {latestDisplay}
+          </span>
+        )}
+        <span className="mono" style={{ marginLeft: 'auto', fontSize: 10.5, color: 'var(--ink-3)', flexShrink: 0 }}>
+          {visibleLogs.length} 步
+        </span>
+      </button>
+      {open && (
+        <div
+          ref={listRef}
+          style={{
+            maxHeight: 150, overflowY: 'auto', padding: '6px 0',
+            borderTop: '1px solid var(--line-2)',
+            background: 'var(--panel)',
+          }}
+        >
+          {visibleLogs.map((log, i) => {
+            const isError = log.includes('失败') || log.includes('Error') || log.includes('error');
+            const isOk = log.includes('完成') || log.includes('就绪') || log.includes('保存') || log.trim().startsWith('✓');
+            const isPath = log.includes('/') && (log.includes('.png') || log.includes('.py') || log.includes('\\'));
+            const display = isPath ? log.split(/[/\\]/).pop() : log;
+            return (
+              <div key={i} style={{
+                padding: '2.5px 11px',
+                fontSize: 11.5,
+                lineHeight: 1.5,
+                fontFamily: 'JetBrains Mono, ui-monospace, monospace',
+                color: isError ? 'var(--warn-ink)' : isOk ? 'var(--ink-2)' : 'var(--ink-3)',
+                display: 'flex', gap: 7, alignItems: 'baseline',
+              }}>
+                <span style={{ color: isError ? 'var(--warn-ink)' : isOk ? 'var(--ok-ink)' : 'var(--ink-3)', flexShrink: 0 }}>›</span>
+                <span style={{ wordBreak: 'break-word' }}>{display}</span>
+              </div>
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 };
@@ -1303,10 +1320,6 @@ const AgentWelcome = ({ skillProps, user }) => {
       </div>
     </div>
   );
-};
-
-const agent2Spinner = function(size) {
-  return <div style={{ width: size, height: size, borderRadius: 99, border: '2px solid var(--line-2)', borderTopColor: 'var(--accent)', animation: 'spin 0.8s linear infinite', flexShrink: 0 }}/>;
 };
 
 const AGENT2_INTERNAL_TOOL_CODES = {
@@ -2085,25 +2098,25 @@ const ChatReturned = ({ messages, template, onCompose, isGenerating, user, greet
           })() : m.type === 'parse-result' ? (() => {
                 const matchedCount = m.data.products.filter(p => p.image_path).length;
                 return (
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 8, width: '100%' }}>
                     <TextBubble who="ai">找到 {m.data.products.length} 个产品，其中 {matchedCount} 个已匹配图片，建议模板类型：<b>{m.data.suggested_template_type}</b></TextBubble>
                     <div style={{
                       width: '100%', borderRadius: 10,
                       background: 'var(--panel)', border: '1px solid var(--line-2)',
                       overflow: 'hidden',
                     }}>
-                      <div style={{ padding: '9px 12px', borderBottom: '1px solid var(--line-2)', display: 'flex', alignItems: 'center', gap: 8 }}>
-                        <div style={{ width: 20, height: 20, borderRadius: 5, background: 'var(--accent-soft)', color: 'var(--accent-ink)', display: 'grid', placeItems: 'center' }}>
+                      <div style={{ padding: '8px 11px', borderBottom: '1px solid var(--line-2)', display: 'flex', alignItems: 'center', gap: 8 }}>
+                        <div style={{ width: 22, height: 22, borderRadius: 6, background: 'var(--panel-2)', color: 'var(--ink-2)', display: 'grid', placeItems: 'center', flexShrink: 0 }}>
                           <I.file size={11}/>
                         </div>
-                        <div style={{ flex: 1 }}>
-                          <div style={{ fontSize: 12, fontWeight: 600 }}>{m.data.products.length} 个产品</div>
-                          <div className="mono" style={{ fontSize: 11, color: 'var(--ink-3)' }}>CSV · {m.data.suggested_template_type}</div>
+                        <div style={{ flex: 1, minWidth: 0 }}>
+                          <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--ink)' }}>{m.data.products.length} 个产品</div>
+                          <div className="mono" style={{ fontSize: 10.5, color: 'var(--ink-3)' }}>CSV · {m.data.suggested_template_type}</div>
                         </div>
                       </div>
                       {m.fields && m.fields.length > 0 && (
-                        <div style={{ display: 'grid', gridTemplateColumns: '1fr '.repeat(m.fields.length).trim() + ' 60px', fontSize: 11 }}>
-                          {m.fields.map((f, fi) => (
+                        <div style={{ display: 'grid', gridTemplateColumns: '1fr '.repeat(m.fields.length).trim() + ' 54px', fontSize: 11 }}>
+                          {m.fields.map((f) => (
                             <HeadCell key={f}>{f === 'image' ? '图片' : f === 'name' ? '产品名' : f === 'price' ? '价格' : f === 'tag' ? '标签' : f === 'spec' ? '规格' : f}</HeadCell>
                           ))}
                           <HeadCell right>匹配</HeadCell>
@@ -2114,7 +2127,7 @@ const ChatReturned = ({ messages, template, onCompose, isGenerating, user, greet
                                 return (
                                   <Cell key={f} top={j > 0}>
                                     {f === 'image' ? (
-                                      val ? <span style={{ color: 'var(--ok)', fontSize: 11 }}>已匹配</span> : <span style={{ color: 'var(--ink-3)', fontSize: 11 }}>未匹配</span>
+                                      val ? <span style={{ color: 'var(--ok-ink)', fontSize: 11 }}>已匹配</span> : <span style={{ color: 'var(--ink-3)', fontSize: 11 }}>未匹配</span>
                                     ) : (
                                       <span style={{ fontWeight: f === 'name' ? 500 : 400 }}>{val || '—'}</span>
                                     )}
@@ -2122,29 +2135,37 @@ const ChatReturned = ({ messages, template, onCompose, isGenerating, user, greet
                                 );
                               })}
                               <Cell top={j > 0} right>
-                                <span style={{ color: p.image_path ? 'var(--ok)' : 'var(--warn)', fontSize: 11 }}>
-                                  {p.image_path ? '✓' : '—'}
-                                </span>
+                                {p.image_path ? (
+                                  <span style={{ color: 'var(--ok-ink)', display: 'inline-flex', alignItems: 'center' }}><I.check size={11} stroke={2.4}/></span>
+                                ) : (
+                                  <span style={{ color: 'var(--ink-3)', fontSize: 11 }}>—</span>
+                                )}
                               </Cell>
                             </React.Fragment>
                           ))}
                         </div>
                       )}
                       {matchedCount > 0 && !isGenerating && (
-                        <div style={{ padding: '10px 12px', borderTop: '1px solid var(--line-2)', display: 'flex', justifyContent: 'center' }}>
+                        <div style={{ padding: '9px 11px', borderTop: '1px solid var(--line-2)', display: 'flex', justifyContent: 'flex-end' }}>
                           <button
+                            type="button"
                             onClick={() => onCompose && onCompose(template, m.data)}
                             style={{
-                              fontSize: 12,
-                              padding: '6px 20px',
-                              borderRadius: 6,
+                              fontSize: 11.5,
+                              fontWeight: 500,
+                              padding: '5px 14px',
+                              borderRadius: 7,
                               background: 'var(--ink)',
                               color: 'white',
                               border: 'none',
                               cursor: 'pointer',
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: 5,
                             }}
                           >
                             开始生图
+                            <I.arrowRight size={11}/>
                           </button>
                         </div>
                       )}
@@ -2152,29 +2173,22 @@ const ChatReturned = ({ messages, template, onCompose, isGenerating, user, greet
                   </div>
                 );
               })() : m.type === 'smart-distribute-loading' ? (
-                <div style={{
-                  padding: '10px 12px',
-                  borderRadius: 10,
-                  background: 'var(--panel)',
-                  border: '1px solid var(--line-2)',
+                <div className="df-step-inline" style={{
+                  padding: '8px 10px',
+                  width: '100%',
                   display: 'flex',
-                  alignItems: 'center',
-                  gap: 10,
+                  flexDirection: 'column',
+                  gap: 4,
+                  boxSizing: 'border-box',
                 }}>
-                  <div style={{
-                    width: 18, height: 18, borderRadius: 99,
-                    border: '2px solid var(--line-2)',
-                    borderTopColor: 'var(--accent)',
-                    animation: 'spin 0.8s linear infinite',
-                    flexShrink: 0,
-                  }}/>
-                  <div style={{ minWidth: 0, flex: 1 }}>
-                    <div style={{ fontSize: 12, color: 'var(--ink)', fontWeight: 600 }}>{m.modeLabel || '智能铺货'}</div>
-                    <div style={{ fontSize: 11, color: 'var(--ink-3)', marginTop: 2 }}>
-                      {m.fileName ? ('已接收 ' + m.fileName + '，正在解析 sheet 和替换字段…') : '正在解析 sheet 和替换字段…'}
-                    </div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
+                    <PixelGridLoader/>
+                    <span className="df-shimmer-text" style={{ fontSize: 12, fontWeight: 600, flexShrink: 0 }}>{m.modeLabel || '智能铺货'}</span>
+                    {m.startedAt ? <span style={{ marginLeft: 'auto', flexShrink: 0 }}><ChatTimer startedAt={m.startedAt} precise/></span> : null}
                   </div>
-                  {m.startedAt ? <ChatTimer startedAt={m.startedAt}/> : null}
+                  <div style={{ fontSize: 11, color: 'var(--ink-3)', lineHeight: 1.45, paddingLeft: 20 }}>
+                    {m.fileName ? ('已接收 ' + m.fileName + '，正在解析 sheet 和替换字段…') : '正在解析 sheet 和替换字段…'}
+                  </div>
                 </div>
               ) : m.type === 'smart-distribute' ? (() => {
                 const data = m.data;
@@ -2200,11 +2214,11 @@ const ChatReturned = ({ messages, template, onCompose, isGenerating, user, greet
                   + (summary.totalSlots || totalSlots) + ' 个槽位'
                   + (specialText ? '，特殊标记：' + specialText : '')
                   + (skippedText ? '，' + skippedText : '');
-                return React.createElement('div', { style: { display: 'flex', flexDirection: 'column', gap: 8 } },
+                return React.createElement('div', { style: { display: 'flex', flexDirection: 'column', gap: 8, width: '100%' } },
                   React.createElement(TextBubble, { who: 'ai' }, '已解析 ' + (data.source ? data.source.fileName : '') + '，' + summaryText + '。' + (m.copied ? '已自动复制第 1 个 JSON' : 'JSON 已生成')),
                   data.warnings && data.warnings.length > 0 ? React.createElement('div', {
-                    style: { padding: '10px 12px', borderRadius: 8, background: 'var(--panel)', border: '1px solid var(--warn)', fontSize: 12, color: 'var(--warn)', lineHeight: 1.5 }
-                  }, data.warnings.map(function(w, wi) { return React.createElement('div', { key: wi }, '⚠ ' + w); })) : null,
+                    style: { padding: '8px 10px', borderRadius: 8, background: 'var(--warn-soft)', border: '1px solid var(--warn-line)', fontSize: 11.5, color: 'var(--warn-ink)', lineHeight: 1.5, display: 'flex', flexDirection: 'column', gap: 3 }
+                  }, data.warnings.map(function(w, wi) { return React.createElement('div', { key: wi }, w); })) : null,
                   React.createElement('div', { style: { display: 'flex', flexDirection: 'column', gap: 8 } },
                     (data.jobs || []).map(function(job, ji) {
                       var sheetJson = (m.jobJsons && m.jobJsons[ji]) || '';
@@ -2238,150 +2252,172 @@ const ChatReturned = ({ messages, template, onCompose, isGenerating, user, greet
                       var batchLabel = job.batchLabel || (data.mode === 'patch' ? '增量' : '全量');
                       var title = (data.mode === 'patch' ? batchLabel + ' - ' : '') + (job.sheetName || job.templateName || ('Sheet ' + (ji + 1)));
                       var badgeStyle = job.batchType === 'red'
-                        ? { background: 'rgba(180,35,24,0.08)', color: 'var(--warn)' }
+                        ? { background: 'var(--danger-soft)', color: 'var(--danger)' }
                         : job.batchType === 'yellow'
-                          ? { background: 'var(--warn-soft)', color: 'var(--warn)' }
-                          : { background: 'var(--accent-soft)', color: 'var(--accent-ink)' };
+                          ? { background: 'var(--warn-soft)', color: 'var(--warn-ink)' }
+                          : { background: 'var(--panel-2)', color: 'var(--ink-2)' };
                       return React.createElement('div', {
                         key: (job.batchType || 'full') + ':' + (job.sheetName || ji),
                         style: { width: '100%', borderRadius: 10, background: 'var(--panel)', border: '1px solid var(--line-2)', overflow: 'hidden' }
                       },
-                        React.createElement('div', { style: { padding: '9px 12px', borderBottom: '1px solid var(--line-2)', display: 'flex', alignItems: 'center', gap: 8 } },
-                          React.createElement('div', { style: Object.assign({ width: 20, height: 20, borderRadius: 5, display: 'grid', placeItems: 'center' }, badgeStyle) },
+                        React.createElement('div', { style: { padding: '8px 11px', display: 'flex', alignItems: 'center', gap: 8 } },
+                          React.createElement('div', { style: Object.assign({ width: 22, height: 22, borderRadius: 6, display: 'grid', placeItems: 'center', flexShrink: 0 }, badgeStyle) },
                             React.createElement(I.file, { size: 11 })
                           ),
                           React.createElement('div', { style: { flex: 1, minWidth: 0 } },
                             React.createElement('div', { style: { fontSize: 12, fontWeight: 600, color: 'var(--ink)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' } }, title),
-                            React.createElement('div', { className: 'mono', style: { fontSize: 11, color: 'var(--ink-3)', lineHeight: 1.45 } }, jobSummaryText)
-                          )
-                        ),
-                        React.createElement('div', { style: { padding: '8px 12px', display: 'flex', gap: 6 } },
+                            React.createElement('div', { className: 'mono', style: { fontSize: 10.5, color: 'var(--ink-3)', lineHeight: 1.45 } }, jobSummaryText)
+                          ),
                           React.createElement(CopyButton2, { jsonStr: sheetJson })
                         ),
                         React.createElement('pre', {
                           style: {
-                            margin: 0, padding: '10px 12px', fontSize: 11,
-                            color: 'var(--ink-2)', overflow: 'auto', maxHeight: 180,
+                            margin: 0, padding: '9px 11px', fontSize: 11,
+                            color: 'var(--ink-2)', background: 'var(--panel-2)', overflow: 'auto', maxHeight: 168,
                             borderTop: '1px solid var(--line-2)',
                             whiteSpace: 'pre-wrap', wordBreak: 'break-all',
-                            fontFamily: 'Menlo, Monaco, monospace',
+                            fontFamily: 'JetBrains Mono, ui-monospace, monospace',
                           }
                         }, sheetJson.slice(0, 1400) + (sheetJson.length > 1400 ? '\n/* ... 截断，完整 JSON 请复制 */' : ''))
                       );
                     })
                   )
                 );
-              })() : m.type === 'generating' ? (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                  {(() => {
-                    var fmtSecs = function(s) {
-                      var mm = Math.floor(s / 60), ss = s % 60;
-                      return mm > 0 ? mm + 'm ' + String(ss).padStart(2, '0') + 's' : ss + 's';
-                    };
-                    if (m.status === 'done') return React.createElement(React.Fragment, null,
-                      React.createElement('div', { style: { width: 18, height: 18, borderRadius: 99, background: 'var(--ok)', flexShrink: 0 } }),
-                      React.createElement('span', { style: { fontSize: 13, color: 'var(--ok)', fontWeight: 600 } }, '生成完成'),
-                      m.finalElapsed != null && React.createElement('span', { className: 'mono', style: { fontSize: 11, color: 'var(--ink-3)' } }, fmtSecs(m.finalElapsed))
-                    );
-                    if (m.status === 'failed') return React.createElement(React.Fragment, null,
-                      React.createElement('div', { style: { width: 18, height: 18, borderRadius: 99, background: 'var(--warn)', flexShrink: 0 } }),
-                      React.createElement('span', { style: { fontSize: 13, color: 'var(--warn)', fontWeight: 600 } }, '生成失败'),
-                      m.finalElapsed != null && React.createElement('span', { className: 'mono', style: { fontSize: 11, color: 'var(--ink-3)' } }, fmtSecs(m.finalElapsed))
-                    );
-                    return React.createElement(React.Fragment, null,
-                      React.createElement('div', { style: { width: 18, height: 18, borderRadius: 99, border: '2px solid var(--line-2)', borderTopColor: 'var(--accent)', animation: 'spin 0.8s linear infinite', flexShrink: 0 } }),
-                      React.createElement('span', { style: { fontSize: 13, color: 'var(--ink)', fontWeight: 500 } }, '生成中'),
-                      m.startedAt && React.createElement(ChatTimer, { startedAt: m.startedAt })
-                    );
-                  })()}
-                </div>
-                {m.logs && m.logs.length > 0 && (
-                  <LogBox logs={m.logs} running={m.status !== 'done' && m.status !== 'failed'}/>
-                )}
-                {m.status === 'done' && m.specialUrls && m.specialUrls.length > 0 && (
-                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 2 }}>
-                    {m.zipUrl && (
-                      <a href={m.zipUrl} target="_blank" rel="noreferrer" style={actionBtnPrimaryStyle}>
-                        <I.download size={11}/>打包下载
-                      </a>
+              })() : m.type === 'generating' ? (() => {
+                var fmtSecs = function(s) {
+                  var mm = Math.floor(s / 60), ss = s % 60;
+                  return mm > 0 ? mm + 'm ' + String(ss).padStart(2, '0') + 's' : ss + 's';
+                };
+                var isRunningGen = m.status !== 'done' && m.status !== 'failed';
+                var stepStatus = m.status === 'done' ? 'done' : m.status === 'failed' ? 'failed' : 'running';
+                var statusLabel = m.status === 'done' ? '生成完成' : m.status === 'failed' ? '生成失败' : '生成中';
+                var specialCount = Array.isArray(m.specialUrls) ? m.specialUrls.length : 0;
+                return (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 7, paddingTop: 2, width: '100%' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
+                      {agent2StepDot(stepStatus, false)}
+                      <span className={isRunningGen ? 'df-shimmer-text' : undefined} style={{ fontSize: 12, fontWeight: 600, color: 'var(--ink)', flexShrink: 0 }}>
+                        {statusLabel}
+                      </span>
+                      {m.status === 'done' && specialCount > 0 ? (
+                        <span className="mono" style={{ fontSize: 10.5, color: 'var(--ink-3)', background: 'var(--panel-2)', padding: '0 5px', borderRadius: 4, flexShrink: 0 }}>
+                          ×{specialCount}
+                        </span>
+                      ) : null}
+                      {m.finalElapsed != null ? (
+                        <span className="mono" style={{ marginLeft: 'auto', fontSize: 10.5, color: 'var(--ink-3)', background: 'var(--panel-2)', padding: '1px 5px', borderRadius: 5, flexShrink: 0 }}>
+                          {fmtSecs(m.finalElapsed)}
+                        </span>
+                      ) : (isRunningGen && m.startedAt ? (
+                        <span style={{ marginLeft: 'auto', flexShrink: 0 }}>
+                          <ChatTimer startedAt={m.startedAt} precise/>
+                        </span>
+                      ) : null)}
+                    </div>
+                    {m.logs && m.logs.length > 0 && (
+                      <LogBox logs={m.logs} running={isRunningGen}/>
                     )}
-                    {m.penpotUrl && (
-                      <a href={m.penpotUrl} target="_blank" rel="noreferrer" style={actionBtnSecondaryStyle}>
-                        <I.edit size={11}/>在Penpot中编辑
-                      </a>
+                    {m.status === 'done' && (m.zipUrl || m.penpotUrl) && (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+                        {m.zipUrl && (
+                          <a href={m.zipUrl} target="_blank" rel="noreferrer" className="df-file-row">
+                            <span style={{ width: 26, height: 26, borderRadius: 7, background: 'var(--panel-2)', color: 'var(--ink-2)', display: 'grid', placeItems: 'center', flexShrink: 0 }}>
+                              <I.download size={13}/>
+                            </span>
+                            <span style={{ fontSize: 12, fontWeight: 500, color: 'var(--ink)', flex: 1 }}>打包下载全部结果</span>
+                            <span className="mono" style={{ fontSize: 10.5, color: 'var(--ink-3)' }}>ZIP</span>
+                          </a>
+                        )}
+                        {m.penpotUrl && (
+                          <a href={m.penpotUrl} target="_blank" rel="noreferrer" className="df-file-row">
+                            <span style={{ width: 26, height: 26, borderRadius: 7, background: 'var(--panel-2)', color: 'var(--ink-2)', display: 'grid', placeItems: 'center', flexShrink: 0 }}>
+                              <I.edit size={13}/>
+                            </span>
+                            <span style={{ fontSize: 12, fontWeight: 500, color: 'var(--ink)', flex: 1 }}>在 Penpot 中编辑</span>
+                            <span style={{ color: 'var(--ink-3)', display: 'inline-flex', padding: 2, flexShrink: 0 }}>
+                              <I.externalLink size={12}/>
+                            </span>
+                          </a>
+                        )}
+                      </div>
+                    )}
+                    {m.status === 'failed' && m.error && (
+                      <div style={{
+                        padding: '8px 10px', borderRadius: 8, background: 'var(--warn-soft)', border: '1px solid var(--warn-line)',
+                        fontSize: 11.5, color: 'var(--warn-ink)', lineHeight: 1.5, wordBreak: 'break-word',
+                      }}>
+                        {formatAiImageError(m.error)}
+                      </div>
                     )}
                   </div>
-                )}
-                {m.status === 'failed' && m.error && (
-                  <div style={{ fontSize: 12, color: 'var(--ink-3)' }}>
-                    {formatAiImageError(m.error)}
-                  </div>
-                )}
-              </div>
-            ) : m.type === 'file-attach' ? (
+                );
+              })() : m.type === 'file-attach' ? (
               <div style={{
-                padding: '8px 10px', borderRadius: 8,
+                padding: '7px 10px', borderRadius: 9,
                 background: 'var(--panel)', border: '1px solid var(--line-2)',
-                display: 'flex', alignItems: 'center', gap: 8, fontSize: 12,
+                display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: 12, maxWidth: '100%',
               }}>
-                <I.file size={14} style={{ color: 'var(--accent)', flexShrink: 0 }}/>
-                <span style={{ color: 'var(--ink)', fontWeight: 500 }}>{m.text || '文件'}</span>
-                <span className="mono" style={{ color: 'var(--ink-3)', fontSize: 11, marginLeft: 'auto' }}>
+                <span style={{ width: 22, height: 22, borderRadius: 6, background: 'var(--panel-2)', color: 'var(--ink-2)', display: 'grid', placeItems: 'center', flexShrink: 0 }}>
+                  <I.file size={12}/>
+                </span>
+                <span style={{ color: 'var(--ink)', fontWeight: 500, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{m.text || '文件'}</span>
+                <span className="mono" style={{ color: 'var(--ink-3)', fontSize: 10.5, flexShrink: 0 }}>
                   已上传
                 </span>
               </div>
             ) : m.type === 'proxy-download-choice' ? (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-                <div style={{ fontSize: 12, color: 'var(--ink)' }}>{m.text || '这个链接支持多种格式，请选择一种下载。'}</div>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                <div style={{ fontSize: 12.5, color: 'var(--ink)', lineHeight: 1.55 }}>{m.text || '这个链接支持多种格式，请选择一种下载。'}</div>
                 <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                   {(m.formats || []).map(function(fmt) {
                     return React.createElement('button', {
                       key: fmt,
+                      type: 'button',
+                      className: 'df-choice-pill',
                       onClick: function() { m.onChoose && m.onChoose(fmt); },
-                      style: {
-                        fontSize: 11,
-                        padding: '5px 10px',
-                        borderRadius: 6,
-                        border: '1px solid var(--line)',
-                        background: 'white',
-                        color: 'var(--ink)',
-                        cursor: 'pointer',
-                      }
-                    }, fmt);
+                    },
+                      React.createElement('span', null, fmt),
+                      React.createElement('span', { className: 'df-choice-arrow' }, React.createElement(I.chevronRight, { size: 11 }))
+                    );
                   })}
                 </div>
               </div>
             ) : m.type === 'proxy-download-result' ? (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                  <div style={{ width: 18, height: 18, borderRadius: 99, background: 'var(--ok)', flexShrink: 0 }}/>
-                  <span style={{ fontSize: 13, color: 'var(--ok)', fontWeight: 600 }}>下载完成</span>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 7, paddingTop: 2, width: '100%' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
+                  {agent2StepDot('done', false)}
+                  <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--ink)' }}>下载完成</span>
                 </div>
-                <div style={{
-                  padding: '10px 12px',
-                  borderRadius: 8,
-                  background: 'var(--panel)',
-                  border: '1px solid var(--line-2)',
-                  display: 'flex',
-                  flexDirection: 'column',
-                  gap: 4,
-                }}>
-                  <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--ink)' }}>{m.filename || '下载文件'}</div>
-                  <div className="mono" style={{ fontSize: 11, color: 'var(--ink-3)' }}>
-                    {m.format ? (m.format + ' · ') : ''}{m.sizeText || ''}
-                  </div>
-                </div>
-                {m.downloadUrl && (
-                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                    <a
-                      href={m.downloadUrl}
-                      target="_blank"
-                      rel="noreferrer"
-                      style={actionBtnPrimaryStyle}
-                    >
-                      <I.download size={11}/>下载文件
-                    </a>
+                {m.downloadUrl ? (
+                  <a href={m.downloadUrl} target="_blank" rel="noreferrer" download className="df-file-row">
+                    <span style={{ width: 26, height: 26, borderRadius: 7, background: 'var(--panel-2)', color: 'var(--ink-2)', display: 'grid', placeItems: 'center', flexShrink: 0 }}>
+                      <I.file size={13}/>
+                    </span>
+                    <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 1 }}>
+                      <span style={{ fontSize: 12, fontWeight: 500, color: 'var(--ink)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{m.filename || '下载文件'}</span>
+                      {(m.format || m.sizeText) && (
+                        <span className="mono" style={{ fontSize: 10.5, color: 'var(--ink-3)' }}>
+                          {m.format ? (m.format + (m.sizeText ? ' · ' : '')) : ''}{m.sizeText || ''}
+                        </span>
+                      )}
+                    </div>
+                    <span style={{ color: 'var(--ink-3)', display: 'inline-flex', padding: 4, flexShrink: 0 }} title="下载文件">
+                      <I.download size={13}/>
+                    </span>
+                  </a>
+                ) : (
+                  <div className="df-file-row">
+                    <span style={{ width: 26, height: 26, borderRadius: 7, background: 'var(--panel-2)', color: 'var(--ink-2)', display: 'grid', placeItems: 'center', flexShrink: 0 }}>
+                      <I.file size={13}/>
+                    </span>
+                    <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 1 }}>
+                      <span style={{ fontSize: 12, fontWeight: 500, color: 'var(--ink)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{m.filename || '下载文件'}</span>
+                      {(m.format || m.sizeText) && (
+                        <span className="mono" style={{ fontSize: 10.5, color: 'var(--ink-3)' }}>
+                          {m.format ? (m.format + (m.sizeText ? ' · ' : '')) : ''}{m.sizeText || ''}
+                        </span>
+                      )}
+                    </div>
                   </div>
                 )}
               </div>
@@ -5453,7 +5489,7 @@ const Composer = ({ onSend, onStop, onParseTable, onSmartDistribute, isLoading, 
             {isLoading && onStop ? (
               <I.stop size={14}/>
             ) : isLoading ? (
-              <div style={{ width: 14, height: 14, borderRadius: 99, border: '2px solid var(--ink-3)', borderRightColor: 'transparent', animation: 'spin 0.7s linear infinite' }}/>
+              <PixelGridLoader/>
             ) : (
               <I.arrowUp size={14} stroke={2.2}/>
             )}
@@ -7508,7 +7544,7 @@ const Chat = ({ template, onComposeComplete, user, onRequestSpecialTemplate, see
         return [...msgs, {
           who: 'ai', type: 'generating',
           logs: specialRouteLogs.concat([`已选择${_cmdLabel}流程，正在启动合成…`]),
-          status: 'running', meta: `AI · ${_cmdLabel}`,
+          status: 'running', meta: _cmdLabel,
           startedAt: Date.now(),
         }];
       });
@@ -7866,7 +7902,7 @@ const Chat = ({ template, onComposeComplete, user, onRequestSpecialTemplate, see
         type: 'generating',
         jobId: null,
         logs: ['正在启动合成任务...'],
-        meta: '生成中',
+        meta: '模板合成',
         startedAt: Date.now(),
       }];
     });
@@ -7892,6 +7928,7 @@ const Chat = ({ template, onComposeComplete, user, onRequestSpecialTemplate, see
               status: status.status,
               logs: status.progress || [],
               resultPath: status.result_path,
+              penpotUrl: status.penpot_edit_url || m.penpotUrl,
               error: status.error,
               ...(finishing && m.startedAt ? { finalElapsed: Math.floor((Date.now() - m.startedAt) / 1000) } : {}),
             };

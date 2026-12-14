@@ -102,7 +102,7 @@ var ElapsedTimer = function(props) {
   var label = m > 0 ? m + 'm ' + String(s).padStart(2, '0') + 's' : s + 's';
   return React.createElement('span', {
     className: 'mono',
-    style: { fontSize: 11, color: 'var(--accent)', fontVariantNumeric: 'tabular-nums' },
+    style: { fontSize: 10.5, color: 'var(--ink-3)', fontVariantNumeric: 'tabular-nums', flexShrink: 0 },
   }, label);
 };
 
@@ -348,7 +348,7 @@ var TemplatePanel = function(_ref2) {
           historyJobs.map(function(job, idx) {
             var isSpecial = job._type === 'special';
             var isAiImage = job._type === 'ai-image';
-            var statusColor = job.status === 'done' ? 'var(--ok)' : job.status === 'failed' ? 'var(--danger)' : 'var(--accent)';
+            var isJobRunning = job.status !== 'done' && job.status !== 'failed';
             var timeStr = job.created_at ? new Date(job.created_at * 1000).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) : '';
             // 缩略图：特殊品取第一帧 url，普通合成取 getImageUrl
             var thumbUrl = null;
@@ -374,11 +374,10 @@ var TemplatePanel = function(_ref2) {
               : ((job.sku ? job.sku + '_特殊品' : (isSpecial ? '特殊品' : '合成')) + ' · ' + (job.status === 'done' ? '已完成' : job.status === 'failed' ? '失败' : '生成中'));
             return React.createElement('div', {
               key: job.id || idx,
+              className: 'df-step-inline',
               style: {
-                padding: '10px 12px',
-                borderRadius: 8,
-                border: '1px solid var(--line)',
-                background: 'var(--panel-2)',
+                padding: '9px 10px',
+                background: 'var(--panel)',
                 marginBottom: 8,
                 cursor: 'pointer'
               },
@@ -409,26 +408,26 @@ var TemplatePanel = function(_ref2) {
                   onError: function(e) { e.target.style.display = 'none'; }
                 }),
                 React.createElement('div', { style: { flex: 1, minWidth: 0 } },
-                  React.createElement('div', { style: { display: 'flex', alignItems: 'center', gap: 8, marginBottom: 2 } },
-                    job.status !== 'done' && job.status !== 'failed'
-                      ? React.createElement('span', { style: {
-                          width: 10, height: 10, borderRadius: 99, flexShrink: 0, boxSizing: 'border-box',
-                          border: '1.5px solid var(--line)',
-                          borderTopColor: 'var(--accent)',
-                          animation: 'spin 0.75s linear infinite',
-                          display: 'inline-block',
-                        } })
-                      : React.createElement('span', { style: { width: 6, height: 6, borderRadius: 99, background: statusColor, flexShrink: 0 } }),
-                    React.createElement('span', { style: { flex: 1, fontSize: 12, fontWeight: 500, color: 'var(--ink)' } }, titleText),
-                    job.status !== 'done' && job.status !== 'failed' && job.created_at
+                  React.createElement('div', { style: { display: 'flex', alignItems: 'center', gap: 7, marginBottom: 2 } },
+                    isJobRunning
+                      ? React.createElement('span', { className: 'df-pixel-grid', 'aria-hidden': 'true' },
+                          Array.from({ length: 9 }).map(function(_, pi) { return React.createElement('span', { key: pi }); })
+                        )
+                      : job.status === 'failed'
+                        ? React.createElement('span', { style: { width: 14, height: 14, borderRadius: 99, background: 'var(--warn-soft)', color: 'var(--warn-ink)', display: 'grid', placeItems: 'center', fontSize: 9.5, fontWeight: 700, lineHeight: 1, flexShrink: 0 } }, '!')
+                        : React.createElement('span', { style: { width: 14, height: 14, borderRadius: 99, background: 'var(--ok-soft)', color: 'var(--ok-ink)', display: 'grid', placeItems: 'center', flexShrink: 0 } },
+                            React.createElement(I.check, { size: 8.5, stroke: 2.6 })
+                          ),
+                    React.createElement('span', { className: isJobRunning ? 'df-shimmer-text' : undefined, style: { flex: 1, fontSize: 12, fontWeight: 500, color: 'var(--ink)', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, titleText),
+                    isJobRunning && job.created_at
                       ? React.createElement(ElapsedTimer, { createdAt: job.created_at })
-                      : React.createElement('span', { style: { fontSize: 11, color: 'var(--ink-3)' } }, timeStr)
+                      : React.createElement('span', { className: 'mono', style: { fontSize: 10.5, color: 'var(--ink-3)', flexShrink: 0 } }, timeStr)
                   ),
-                  subtitle && React.createElement('div', { style: { fontSize: 11, color: 'var(--ink-2)', paddingLeft: 14 } }, subtitle),
+                  subtitle && React.createElement('div', { style: { fontSize: 11, color: 'var(--ink-2)', paddingLeft: 21 } }, subtitle),
                   isAiImage && job.prompt && React.createElement('div', { style: {
                     fontSize: 11,
                     color: 'var(--ink-3)',
-                    paddingLeft: 14,
+                    paddingLeft: 21,
                     marginTop: 4,
                     lineHeight: 1.45,
                     display: '-webkit-box',
