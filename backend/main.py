@@ -44,6 +44,10 @@ import pydantic
 
 from contextlib import asynccontextmanager
 
+from .asyncio_compat import patch_selector_write_send
+
+patch_selector_write_send()
+
 from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, Request, Response, UploadFile
 from starlette.responses import StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
