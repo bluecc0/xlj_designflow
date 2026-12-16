@@ -173,11 +173,12 @@ def _record_ps_expand_operation_log(
             },
             ensure_ascii=False,
         )
+        op_uid, op_uname = job_store.ps_expand_operation_log_user(client_id)
         conn.execute(
             "INSERT INTO operation_logs (user_id, username, action, detail, payload, created_at) VALUES (?, ?, ?, ?, ?, ?)",
             (
-                f"ps:{client_id}" if client_id else "ps:plugin",
-                client_id or "ps-plugin",
+                op_uid,
+                op_uname,
                 "ps_expand",
                 detail,
                 payload,

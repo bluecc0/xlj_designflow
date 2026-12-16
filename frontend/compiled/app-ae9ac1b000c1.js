@@ -15915,6 +15915,7 @@ const ADMIN_ACTIONS = {
   grid_promotional: ['智能铺货', '#4f46c8'],
   admin_alert_acknowledge: ['确认异常', '#bd741d'],
   user_quota_update: ['调整每日限额', '#0f766e'],
+  user_ps_clients_update: ['绑定 PS 设备', '#0d9488'],
   skill_upload: ['上传技能', '#0f8b78'],
   skill_delete: ['删除技能', '#d64545']
 };
@@ -16628,6 +16629,9 @@ function AdminUserRanking({
   }, adminRangeLabel(hours), ranking.length ? ' · 共 ' + ranking.length + ' 人' : '')), ranking.length ? /*#__PURE__*/React.createElement("div", {
     className: "df-admin-ranking df-admin-scroll-y"
   }, ranking.map(function (item, index) {
+    var imgCount = Number(item.image_count || 0);
+    var expandCount = Number(item.ps_expand_count || 0);
+    var showExpandPrimary = imgCount === 0 && expandCount > 0;
     return /*#__PURE__*/React.createElement("div", {
       className: "df-admin-rankrow",
       key: item.user_id
@@ -16637,11 +16641,11 @@ function AdminUserRanking({
       className: "df-admin-rankname"
     }, adminUserLabel(item)), /*#__PURE__*/React.createElement("div", {
       className: "df-admin-rankmeta"
-    }, item.username || item.user_id, " \xB7 \u5408\u6210 ", item.compose_count || 0)), /*#__PURE__*/React.createElement("strong", {
+    }, item.username || item.user_id, " \xB7 \u5408\u6210 ", item.compose_count || 0, " \xB7 \u6269\u56FE ", expandCount)), /*#__PURE__*/React.createElement("strong", {
       className: "df-admin-rankvalue"
-    }, item.image_count || 0, /*#__PURE__*/React.createElement("span", {
+    }, showExpandPrimary ? expandCount : imgCount, /*#__PURE__*/React.createElement("span", {
       className: "df-admin-rankunit"
-    }, "\u6B21")));
+    }, showExpandPrimary ? '扩图' : '次')));
   })) : /*#__PURE__*/React.createElement(AdminEmpty, {
     text: "\u5F53\u524D\u5468\u671F\u6682\u65E0\u751F\u56FE\u4EFB\u52A1"
   }));
@@ -16900,9 +16904,226 @@ function AdminQuotaModal({
     disabled: busy
   }, busy ? '保存中…' : '保存限额'))));
 }
+function parsePsClientIdsText(text) {
+  var parts = String(text || '').replace(/\r\n/g, '\n').replace(/[，、；;]/g, ',').split(/[\n,]+/);
+  var result = [];
+  var seen = {};
+  parts.forEach(function (p) {
+    var clean = String(p || '').trim().slice(0, 128);
+    if (!clean) return;
+    var key = clean.toLowerCase();
+    if (seen[key]) return;
+    seen[key] = true;
+    result.push(clean);
+  });
+  return result;
+}
+function AdminPsClientsModal({
+  item,
+  knownClients,
+  busy,
+  serverError,
+  onClose,
+  onSave
+}) {
+  var initialList = Array.isArray(item && item.ps_client_ids) ? item.ps_client_ids : [];
+  var [raw, setRaw] = React.useState(initialList.join('\n'));
+  var [localErr, setLocalErr] = React.useState('');
+  React.useEffect(function () {
+    var onKey = function (e) {
+      if (e.key === 'Escape' && !busy) onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return function () {
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [busy, onClose]);
+  if (!item) return null;
+  var selectedList = parsePsClientIdsText(raw);
+  var selectedSet = {};
+  selectedList.forEach(function (cid) {
+    selectedSet[cid.toLowerCase()] = true;
+  });
+  var toggleClient = function (clientId) {
+    if (busy) return;
+    var key = String(clientId || '').trim().toLowerCase();
+    if (!key) return;
+    var next;
+    if (selectedSet[key]) {
+      next = selectedList.filter(function (c) {
+        return c.toLowerCase() !== key;
+      });
+    } else {
+      next = selectedList.concat([clientId]);
+    }
+    setRaw(next.join('\n'));
+    setLocalErr('');
+  };
+  var submit = function (e) {
+    if (e) e.preventDefault();
+    if (busy) return;
+    setLocalErr('');
+    onSave(item, parsePsClientIdsText(raw));
+  };
+  var candidates = Array.isArray(knownClients) ? knownClients : [];
+  return /*#__PURE__*/React.createElement("div", {
+    className: "df-admin-modalmask",
+    onMouseDown: function (e) {
+      if (e.target === e.currentTarget && !busy) onClose();
+    }
+  }, /*#__PURE__*/React.createElement("form", {
+    className: "df-admin-modal",
+    style: {
+      width: 490
+    },
+    role: "dialog",
+    "aria-modal": "true",
+    "aria-label": "\u7ED1\u5B9A Photoshop \u6269\u56FE\u8BBE\u5907",
+    noValidate: true,
+    onSubmit: submit
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "df-admin-modalhead"
+  }, /*#__PURE__*/React.createElement("span", {
+    className: "df-admin-modaltitle"
+  }, "\u7ED1\u5B9A Photoshop \u6269\u56FE\u8BBE\u5907"), /*#__PURE__*/React.createElement("button", {
+    type: "button",
+    className: "df-admin-modalclose",
+    disabled: busy,
+    onClick: onClose,
+    "aria-label": "\u5173\u95ED"
+  }, "\xD7")), /*#__PURE__*/React.createElement("div", {
+    className: "df-admin-modalbody"
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "df-admin-quotauser"
+  }, /*#__PURE__*/React.createElement("div", {
+    style: {
+      display: 'flex',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      gap: 10
+    }
+  }, /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("div", {
+    style: {
+      fontSize: 13,
+      fontWeight: 600,
+      color: 'var(--admin-ink)'
+    }
+  }, adminUserLabel(item)), /*#__PURE__*/React.createElement("div", {
+    style: {
+      fontSize: 11,
+      color: 'var(--admin-muted)',
+      marginTop: 2
+    }
+  }, item.username, " \xB7 ", item.id)), /*#__PURE__*/React.createElement("div", {
+    style: {
+      textAlign: 'right'
+    }
+  }, /*#__PURE__*/React.createElement("div", {
+    style: {
+      fontSize: 11,
+      color: 'var(--admin-muted)'
+    }
+  }, "\u5DF2\u7ED1\u5B9A\u8BBE\u5907 / \u7D2F\u8BA1\u6269\u56FE"), /*#__PURE__*/React.createElement("div", {
+    style: {
+      fontSize: 13,
+      fontWeight: 600,
+      marginTop: 2,
+      color: 'var(--admin-ink)'
+    }
+  }, selectedList.length, " \u53F0 \xB7 ", item.total_ps_expand || 0, " \u6B21")))), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("label", {
+    style: {
+      display: 'block',
+      fontSize: 12,
+      fontWeight: 600,
+      color: 'var(--admin-ink)',
+      marginBottom: 6
+    }
+  }, "\u8BBE\u5907\u6807\u8BC6\u5217\u8868\uFF08\u6BCF\u884C\u4E00\u4E2A\u6216\u7528\u9017\u53F7\u5206\u9694\uFF09"), /*#__PURE__*/React.createElement("textarea", {
+    className: "df-admin-control",
+    rows: 3,
+    disabled: busy,
+    value: raw,
+    placeholder: "\u4F8B\u5982\uFF1Axljsh-05-010010:yc",
+    onChange: function (e) {
+      setRaw(e.target.value);
+      setLocalErr('');
+    },
+    style: {
+      width: '100%',
+      height: 'auto',
+      padding: '8px 10px',
+      lineHeight: 1.55,
+      resize: 'vertical',
+      fontFamily: '"JetBrains Mono", monospace',
+      fontSize: 11
+    }
+  })), candidates.length ? /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("div", {
+    style: {
+      fontSize: 11,
+      color: 'var(--admin-muted)',
+      marginBottom: 6
+    }
+  }, "\u8FD1\u671F\u51FA\u73B0\u8FC7\u7684 PS \u6269\u56FE\u8BBE\u5907\uFF08\u70B9\u51FB\u5FEB\u901F\u52A0\u5165 / \u79FB\u9664\uFF09"), /*#__PURE__*/React.createElement("div", {
+    className: "df-admin-quotachips",
+    style: {
+      maxHeight: 150,
+      overflowY: 'auto'
+    }
+  }, candidates.map(function (c) {
+    var cid = c.client_id;
+    var active = !!selectedSet[cid.toLowerCase()];
+    var boundOther = c.match_source === 'explicit' && c.user_id && c.user_id !== item.id;
+    var tag = '';
+    if (boundOther) {
+      tag = ' · 已绑:' + (c.display_name || c.username || c.user_id);
+    } else if (c.match_source === 'auto' && c.user_id) {
+      tag = c.user_id === item.id ? ' · 自动匹配' : ' · 自动:' + (c.display_name || c.username || c.user_id);
+    }
+    return /*#__PURE__*/React.createElement("button", {
+      key: cid,
+      type: "button",
+      disabled: busy || boundOther,
+      title: cid + '（共 ' + (c.count || 0) + ' 次）' + tag,
+      className: 'df-admin-quotachip' + (active ? ' is-active' : ''),
+      style: boundOther ? {
+        opacity: 0.45,
+        cursor: 'not-allowed',
+        fontFamily: '"JetBrains Mono", monospace',
+        fontSize: 10.5
+      } : {
+        fontFamily: '"JetBrains Mono", monospace',
+        fontSize: 10.5
+      },
+      onClick: function () {
+        toggleClient(cid);
+      }
+    }, cid, " (", c.count || 0, ")", tag);
+  }))) : null, localErr || serverError ? /*#__PURE__*/React.createElement("div", {
+    className: "df-admin-error",
+    style: {
+      margin: 0
+    }
+  }, localErr || serverError) : null, /*#__PURE__*/React.createElement("div", {
+    className: "df-admin-quotahint"
+  }, "\u2022 \u652F\u6301\u5B8C\u6574\u8BBE\u5907\u6807\u8BC6\uFF08\u5982 ", /*#__PURE__*/React.createElement("span", {
+    className: "df-admin-mono"
+  }, "xljsh-05-010010:yc"), "\uFF09\u6216\u7CFB\u7EDF\u7528\u6237\u540D/\u4E3B\u673A\u540D\uFF0C\u5FFD\u7565\u5927\u5C0F\u5199\u3002", /*#__PURE__*/React.createElement("br", null), "\u2022 \u4FDD\u5B58\u540E\u7ACB\u5373\u751F\u6548\uFF0C\u5386\u53F2\u4E0E\u65B0\u589E PS \u6269\u56FE\u7EDF\u8BA1\uFF08\u4EFB\u52A1\u4E2D\u5FC3\u3001\u64CD\u4F5C\u65E5\u5FD7\u3001\u8FD0\u8425\u6982\u89C8\uFF09\u4F1A\u81EA\u52A8\u5F52\u5E76\u5230\u6B64\u8D26\u53F7\u3002", /*#__PURE__*/React.createElement("br", null), "\u2022 \u672A\u663E\u5F0F\u7ED1\u5B9A\u7684\u8BBE\u5907\u4F1A\u9ED8\u8BA4\u6309\u5192\u53F7\u540E\u7684\u7CFB\u7EDF\u7528\u6237\u540D\u81EA\u52A8\u5339\u914D\u767B\u5F55\u7528\u6237\u540D\u3002")), /*#__PURE__*/React.createElement("div", {
+    className: "df-admin-modalfoot"
+  }, /*#__PURE__*/React.createElement("button", {
+    type: "button",
+    className: "df-admin-control",
+    disabled: busy,
+    onClick: onClose
+  }, "\u53D6\u6D88"), /*#__PURE__*/React.createElement("button", {
+    type: "submit",
+    className: "df-admin-control df-admin-primary",
+    disabled: busy
+  }, busy ? '保存中…' : '保存绑定'))));
+}
 function AdminUserManagement({
   currentUser,
   users,
+  psExpandClients,
   onReload,
   showTestUsers,
   onToggleShowTest
@@ -16919,6 +17140,8 @@ function AdminUserManagement({
   var [error, setError] = React.useState('');
   var [quotaModalUser, setQuotaModalUser] = React.useState(null);
   var [quotaModalError, setQuotaModalError] = React.useState('');
+  var [psClientModalUser, setPsClientModalUser] = React.useState(null);
+  var [psClientModalError, setPsClientModalError] = React.useState('');
   var createUser = function () {
     if (!form.username.trim() || !form.password.trim() || busy) return;
     var rawLimit = String(form.dailyLimit || '').trim();
@@ -17051,6 +17274,34 @@ function AdminUserManagement({
       setBusy(false);
     });
   };
+  var openPsClientsModal = function (item) {
+    if (busy) return;
+    setError('');
+    setPsClientModalError('');
+    setPsClientModalUser(item);
+  };
+  var savePsClients = function (item, clientIds) {
+    if (busy) return;
+    setBusy(true);
+    setError('');
+    setPsClientModalError('');
+    window.API.updateAdminUser(item.id, {
+      ps_client_ids: clientIds
+    }).then(function () {
+      setPsClientModalUser(null);
+      setPsClientModalError('');
+      window.dfToast(clientIds.length ? '已为「' + adminUserLabel(item) + '」绑定 ' + clientIds.length + ' 台 PS 扩图设备' : '已清空「' + adminUserLabel(item) + '」的 PS 设备绑定', {
+        tone: 'ok'
+      });
+      return onReload();
+    }).catch(function (err) {
+      var msg = err && err.message || 'PS 设备绑定更新失败';
+      setPsClientModalError(msg);
+      setError(msg);
+    }).finally(function () {
+      setBusy(false);
+    });
+  };
   var deleteUser = function (item) {
     if (busy || item.id === currentUser.id) return;
     window.dfConfirm({
@@ -17069,9 +17320,26 @@ function AdminUserManagement({
       });
     });
   };
+  var unmappedPsClients = (psExpandClients || []).filter(function (c) {
+    return !c.mapped;
+  });
   return /*#__PURE__*/React.createElement("div", null, error ? /*#__PURE__*/React.createElement("div", {
     className: "df-admin-error"
-  }, error) : null, /*#__PURE__*/React.createElement("div", {
+  }, error) : null, unmappedPsClients.length ? /*#__PURE__*/React.createElement("div", {
+    className: "df-admin-alert",
+    style: {
+      marginBottom: 10
+    }
+  }, /*#__PURE__*/React.createElement("span", {
+    className: "df-admin-alertdot"
+  }), /*#__PURE__*/React.createElement("span", null, "\u53D1\u73B0 ", unmappedPsClients.length, " \u53F0\u672A\u5339\u914D\u9879\u76EE\u8D26\u53F7\u7684 PS \u6269\u56FE\u8BBE\u5907\uFF1A", /*#__PURE__*/React.createElement("strong", {
+    className: "df-admin-mono",
+    style: {
+      marginLeft: 4
+    }
+  }, unmappedPsClients.map(function (c) {
+    return c.client_id + ' (' + c.count + '次)';
+  }).join('、')), "\uFF0C\u53EF\u5728\u4E0B\u65B9\u5BF9\u5E94\u6210\u5458\u884C\u70B9\u51FB\u300CPS \u8BBE\u5907\u300D\u5B8C\u6210\u7ED1\u5B9A\u3002")) : null, /*#__PURE__*/React.createElement("div", {
     className: "df-admin-card"
   }, /*#__PURE__*/React.createElement("div", {
     className: "df-admin-cardhead"
@@ -17180,7 +17448,7 @@ function AdminUserManagement({
     className: "df-admin-tablewrap"
   }, /*#__PURE__*/React.createElement("table", {
     className: "df-admin-table"
-  }, /*#__PURE__*/React.createElement("thead", null, /*#__PURE__*/React.createElement("tr", null, /*#__PURE__*/React.createElement("th", null, "\u5C55\u793A\u540D\u79F0"), /*#__PURE__*/React.createElement("th", null, "\u89D2\u8272 / \u6807\u8BB0"), /*#__PURE__*/React.createElement("th", null, "\u4ECA\u65E5\u7528\u91CF / \u6BCF\u65E5\u9650\u989D"), /*#__PURE__*/React.createElement("th", null, "\u4EFB\u52A1"), /*#__PURE__*/React.createElement("th", null, "AI \u751F\u56FE"), /*#__PURE__*/React.createElement("th", null, "\u6700\u8FD1\u6D3B\u52A8"), /*#__PURE__*/React.createElement("th", null, "\u52A0\u5165\u65F6\u95F4"), /*#__PURE__*/React.createElement("th", null, "\u64CD\u4F5C"))), /*#__PURE__*/React.createElement("tbody", null, users.map(function (item) {
+  }, /*#__PURE__*/React.createElement("thead", null, /*#__PURE__*/React.createElement("tr", null, /*#__PURE__*/React.createElement("th", null, "\u5C55\u793A\u540D\u79F0"), /*#__PURE__*/React.createElement("th", null, "\u89D2\u8272 / \u6807\u8BB0"), /*#__PURE__*/React.createElement("th", null, "\u4ECA\u65E5\u7528\u91CF / \u6BCF\u65E5\u9650\u989D"), /*#__PURE__*/React.createElement("th", null, "\u4EFB\u52A1"), /*#__PURE__*/React.createElement("th", null, "AI \u751F\u56FE"), /*#__PURE__*/React.createElement("th", null, "PS \u6269\u56FE"), /*#__PURE__*/React.createElement("th", null, "\u6700\u8FD1\u6D3B\u52A8"), /*#__PURE__*/React.createElement("th", null, "\u52A0\u5165\u65F6\u95F4"), /*#__PURE__*/React.createElement("th", null, "\u64CD\u4F5C"))), /*#__PURE__*/React.createElement("tbody", null, users.map(function (item) {
     var isSelf = item.id === currentUser.id;
     var hasLimit = item.daily_cost_limit_cny !== null && item.daily_cost_limit_cny !== undefined;
     var todayCost = Number(item.today_cost_cny || 0);
@@ -17188,11 +17456,17 @@ function AdminUserManagement({
     var exceeded = !!item.today_quota_exceeded;
     var pct = hasLimit ? Math.min(100, Number(item.today_usage_pct || 0)) : 0;
     var barColor = exceeded ? '#dc2626' : pct >= 80 ? '#d97706' : '#0f766e';
+    var boundClients = Array.isArray(item.ps_client_ids) ? item.ps_client_ids : [];
     return /*#__PURE__*/React.createElement("tr", {
       key: item.id
     }, /*#__PURE__*/React.createElement("td", {
       className: "df-admin-useridentity"
-    }, /*#__PURE__*/React.createElement("strong", null, adminUserLabel(item), isSelf ? ' · 当前' : ''), /*#__PURE__*/React.createElement("span", null, item.username, " \xB7 ", item.id)), /*#__PURE__*/React.createElement("td", null, item.role === 'admin' ? '管理员' : '普通用户', item.is_test ? /*#__PURE__*/React.createElement("span", {
+    }, /*#__PURE__*/React.createElement("strong", null, adminUserLabel(item), isSelf ? ' · 当前' : ''), /*#__PURE__*/React.createElement("span", null, item.username, " \xB7 ", item.id), boundClients.length ? /*#__PURE__*/React.createElement("span", {
+      style: {
+        color: '#0f766e'
+      },
+      title: '已绑定 PS 设备：' + boundClients.join(', ')
+    }, "PS: ", boundClients.join(', ')) : null), /*#__PURE__*/React.createElement("td", null, item.role === 'admin' ? '管理员' : '普通用户', item.is_test ? /*#__PURE__*/React.createElement("span", {
       style: {
         marginLeft: '6px',
         color: '#d97706',
@@ -17245,13 +17519,19 @@ function AdminUserManagement({
         background: barColor,
         borderRadius: 99
       }
-    })) : null), /*#__PURE__*/React.createElement("td", null, item.total_jobs || 0), /*#__PURE__*/React.createElement("td", null, item.total_ai_images || 0), /*#__PURE__*/React.createElement("td", {
+    })) : null), /*#__PURE__*/React.createElement("td", null, item.total_jobs || 0), /*#__PURE__*/React.createElement("td", null, item.total_ai_images || 0), /*#__PURE__*/React.createElement("td", null, item.total_ps_expand || 0), /*#__PURE__*/React.createElement("td", {
       className: "df-admin-muted df-admin-nowrap"
     }, item.last_action ? adminActionMeta(item.last_action.action)[0] + ' · ' + adminFormatTime(item.last_action.created_at) : '-'), /*#__PURE__*/React.createElement("td", {
       className: "df-admin-muted df-admin-nowrap"
     }, adminFormatTime(item.created_at)), /*#__PURE__*/React.createElement("td", {
       className: "df-admin-actions"
     }, /*#__PURE__*/React.createElement("button", {
+      className: "df-admin-linkbutton",
+      disabled: busy,
+      onClick: function () {
+        openPsClientsModal(item);
+      }
+    }, "PS \u8BBE\u5907"), /*#__PURE__*/React.createElement("button", {
       className: "df-admin-linkbutton",
       disabled: busy,
       onClick: function () {
@@ -17297,6 +17577,16 @@ function AdminUserManagement({
       setQuotaModalError('');
     },
     onSave: saveDailyLimit
+  }) : null, psClientModalUser ? /*#__PURE__*/React.createElement(AdminPsClientsModal, {
+    item: psClientModalUser,
+    knownClients: psExpandClients,
+    busy: busy,
+    serverError: psClientModalError,
+    onClose: function () {
+      setPsClientModalUser(null);
+      setPsClientModalError('');
+    },
+    onSave: savePsClients
   }) : null);
 }
 function AdminReferenceImage({
@@ -17444,7 +17734,9 @@ function AdminTaskDrawer({
     style: {
       paddingTop: 0
     }
-  }, /*#__PURE__*/React.createElement("dt", null, "\u539F\u59CB\u72B6\u6001"), /*#__PURE__*/React.createElement("dd", {
+  }, request.client_id ? /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("dt", null, "\u6765\u6E90\u8BBE\u5907"), /*#__PURE__*/React.createElement("dd", {
+    className: "df-admin-mono"
+  }, request.client_id)) : null, /*#__PURE__*/React.createElement("dt", null, "\u539F\u59CB\u72B6\u6001"), /*#__PURE__*/React.createElement("dd", {
     className: "df-admin-mono"
   }, data.raw_status || result.raw_status || data.status || '-'), /*#__PURE__*/React.createElement("dt", null, "\u6267\u884C\u8282\u70B9"), /*#__PURE__*/React.createElement("dd", {
     className: "df-admin-mono"
@@ -17576,6 +17868,7 @@ function AdminPage({
   var [health, setHealth] = React.useState(null);
   var [serviceProbes, setServiceProbes] = React.useState([]);
   var [users, setUsers] = React.useState([]);
+  var [psExpandClients, setPsExpandClients] = React.useState([]);
   var [tasks, setTasks] = React.useState([]);
   var [taskTotal, setTaskTotal] = React.useState(0);
   var [taskOffset, setTaskOffset] = React.useState(0);
@@ -17644,6 +17937,7 @@ function AdminPage({
     var queryInclude = includeTest !== undefined ? includeTest : showTestUsers;
     return window.API.getAdminUsers(queryInclude).then(function (data) {
       setUsers(data.users || []);
+      setPsExpandClients(data.ps_expand_clients || []);
       return data.users || [];
     });
   }, [showTestUsers]);
@@ -19575,6 +19869,7 @@ function AdminPage({
   }, error) : null, view === 'overview' ? renderOverview() : null, view === 'cost' ? renderCostCenter() : null, view === 'tasks' ? renderTasks() : null, view === 'services' ? renderServices() : null, view === 'users' ? /*#__PURE__*/React.createElement(AdminUserManagement, {
     currentUser: user,
     users: users,
+    psExpandClients: psExpandClients,
     onReload: function () {
       return loadUsers(showTestUsers);
     },

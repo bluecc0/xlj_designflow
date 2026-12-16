@@ -2292,39 +2292,155 @@ def _test_user_ids_set() -> set[str]:
     return uids
 
 
+def _login_username_map() -> dict[str, str]:
+    return {
+        str(item.get("id") or "").strip(): str(item.get("username") or "").strip()
+        for item in settings.allowed_login_users
+        if str(item.get("id") or "").strip() and str(item.get("username") or "").strip()
+    }
+
+
+def resolve_ps_expand_identity(
+    client_id: str | None,
+    *,
+    allow_ps_prefix: bool = False,
+    test_uids: Optional[set[str]] = None,
+) -> dict:
+    """将 PS 扩图设备标识（client_id 或历史 operation_logs 的 ps:<client_id>）解析为项目用户身份。"""
+    raw = str(client_id or "").strip()
+    if allow_ps_prefix and raw.casefold().startswith("ps:"):
+        raw = raw[3:].strip()
+    resolved = settings.resolve_ps_expand_user(raw)
+    if resolved and resolved.get("id"):
+        uid = str(resolved["id"]).strip()
+        uname = str(resolved.get("username") or uid).strip()
+        dname = str(resolved.get("display_name") or "").strip()
+        t_uids = test_uids if test_uids is not None else _test_user_ids_set()
+        is_test = bool(resolved.get("is_test")) or (uid in t_uids)
+        return {
+            "mapped": True,
+            "user_id": uid,
+            "username": uname,
+            "display_name": dname,
+            "is_test": is_test,
+            "raw_client_id": raw,
+        }
+    fallback = raw if raw and raw.casefold() != "plugin" else "ps-plugin"
+    return {
+        "mapped": False,
+        "user_id": fallback,
+        "username": fallback,
+        "display_name": "",
+        "is_test": False,
+        "raw_client_id": raw,
+    }
+
+
+def ps_expand_operation_log_user(client_id: str | None) -> tuple[str, str]:
+    """返回写入 operation_logs 时应使用的 (user_id, username)。"""
+    identity = resolve_ps_expand_identity(client_id)
+    if identity["mapped"]:
+        return identity["user_id"], identity["username"]
+    raw = identity["raw_client_id"]
+    return (f"ps:{raw}" if raw else "ps:plugin"), (raw or "ps-plugin")
+
+
+def _collect_ps_oplog_user_maps(
+    conn: sqlite3.Connection,
+    test_uids: Optional[set[str]] = None,
+) -> tuple[dict[str, set[str]], set[str]]:
+    """扫描历史 operation_logs 中 ps:* 用户标识，生成 (target_uid -> {raw_ps_uids}, test_raw_ps_uids)。"""
+    by_target: dict[str, set[str]] = {}
+    test_raw_uids: set[str] = set()
+    t_uids = test_uids if test_uids is not None else _test_user_ids_set()
+    rows = conn.execute(
+        "SELECT DISTINCT user_id FROM operation_logs WHERE user_id LIKE 'ps:%'"
+    ).fetchall()
+    for r in rows:
+        raw_uid = str(r["user_id"] or "")
+        if not raw_uid:
+            continue
+        identity = resolve_ps_expand_identity(raw_uid, allow_ps_prefix=True, test_uids=t_uids)
+        if identity["mapped"]:
+            by_target.setdefault(identity["user_id"], set()).add(raw_uid)
+            if identity["is_test"]:
+                test_raw_uids.add(raw_uid)
+    return by_target, test_raw_uids
+
+
+def _extract_ps_oplog_client_id(raw_user_id: str, payload: str = "") -> str:
+    if payload:
+        try:
+            obj = json.loads(payload)
+            if isinstance(obj, dict):
+                cid = str(obj.get("client_id") or "").strip()
+                if cid:
+                    return cid
+        except Exception:
+            pass
+    uid = str(raw_user_id or "").strip()
+    if uid.casefold().startswith("ps:"):
+        return uid[3:].strip()
+    return ""
+
+
 def load_operation_logs(
     limit: int = 50,
     offset: int = 0,
     action: str | None = None,
     user_id: str | None = None,
 ) -> list[dict]:
-    """分页查询操作日志"""
-    clauses: list[str] = []
-    params: list = []
-    if action:
-        clauses.append("action = ?")
-        params.append(action)
-    if user_id:
-        clauses.append("user_id = ?")
-        params.append(user_id)
-    else:
-        test_uids = _test_user_ids_set()
-        if test_uids:
-            placeholders = ",".join("?" for _ in test_uids)
-            clauses.append(f"(user_id IS NULL OR user_id NOT IN ({placeholders}))")
-            params.extend(list(test_uids))
-    where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
-    params.extend([limit, offset])
+    """分页查询操作日志（自动将历史与新增 PS 扩图设备标识归并到项目用户）"""
+    test_uids = _test_user_ids_set()
     with _connect() as conn:
+        by_target, test_raw_uids = _collect_ps_oplog_user_maps(conn, test_uids=test_uids)
+        clauses: list[str] = []
+        params: list = []
+        if action:
+            clauses.append("action = ?")
+            params.append(action)
+        if user_id:
+            match_uids = sorted({user_id} | by_target.get(user_id, set()))
+            if len(match_uids) == 1:
+                clauses.append("user_id = ?")
+                params.append(match_uids[0])
+            else:
+                placeholders = ",".join("?" for _ in match_uids)
+                clauses.append(f"user_id IN ({placeholders})")
+                params.extend(match_uids)
+        else:
+            excluded = test_uids | test_raw_uids
+            if excluded:
+                placeholders = ",".join("?" for _ in excluded)
+                clauses.append(f"(user_id IS NULL OR user_id NOT IN ({placeholders}))")
+                params.extend(list(excluded))
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        params.extend([limit, offset])
         rows = conn.execute(
             f"SELECT * FROM operation_logs{where} ORDER BY created_at DESC LIMIT ? OFFSET ?",
             tuple(params),
         ).fetchall()
     display_name_map = _admin_display_name_map()
+    login_username_map = _login_username_map()
     result = []
     for row in rows:
         item = dict(row)
-        item["display_name"] = display_name_map.get(str(item.get("user_id") or ""), "")
+        raw_uid = str(item.get("user_id") or "")
+        if item.get("action") == "ps_expand" or raw_uid.casefold().startswith("ps:"):
+            raw_cid = _extract_ps_oplog_client_id(raw_uid, str(item.get("payload") or ""))
+            identity = resolve_ps_expand_identity(raw_cid or raw_uid, allow_ps_prefix=True, test_uids=test_uids)
+            if raw_cid:
+                item["client_id"] = raw_cid
+            if identity["mapped"]:
+                item["user_id"] = identity["user_id"]
+                item["username"] = identity["username"]
+                item["display_name"] = identity["display_name"]
+            else:
+                item["display_name"] = display_name_map.get(raw_uid, "")
+        else:
+            if not item.get("username") and raw_uid in login_username_map:
+                item["username"] = login_username_map[raw_uid]
+            item["display_name"] = display_name_map.get(raw_uid, "")
         result.append(item)
     return result
 
@@ -2334,22 +2450,30 @@ def count_operation_logs(
     user_id: str | None = None,
 ) -> int:
     """统计操作日志数量（支持与 load_operation_logs 相同的筛选条件）"""
-    clauses: list[str] = []
-    params: list = []
-    if action:
-        clauses.append("action = ?")
-        params.append(action)
-    if user_id:
-        clauses.append("user_id = ?")
-        params.append(user_id)
-    else:
-        test_uids = _test_user_ids_set()
-        if test_uids:
-            placeholders = ",".join("?" for _ in test_uids)
-            clauses.append(f"(user_id IS NULL OR user_id NOT IN ({placeholders}))")
-            params.extend(list(test_uids))
-    where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+    test_uids = _test_user_ids_set()
     with _connect() as conn:
+        by_target, test_raw_uids = _collect_ps_oplog_user_maps(conn, test_uids=test_uids)
+        clauses: list[str] = []
+        params: list = []
+        if action:
+            clauses.append("action = ?")
+            params.append(action)
+        if user_id:
+            match_uids = sorted({user_id} | by_target.get(user_id, set()))
+            if len(match_uids) == 1:
+                clauses.append("user_id = ?")
+                params.append(match_uids[0])
+            else:
+                placeholders = ",".join("?" for _ in match_uids)
+                clauses.append(f"user_id IN ({placeholders})")
+                params.extend(match_uids)
+        else:
+            excluded = test_uids | test_raw_uids
+            if excluded:
+                placeholders = ",".join("?" for _ in excluded)
+                clauses.append(f"(user_id IS NULL OR user_id NOT IN ({placeholders}))")
+                params.extend(list(excluded))
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
         row = conn.execute(
             f"SELECT COUNT(*) AS c FROM operation_logs{where}",
             tuple(params),
@@ -2407,9 +2531,14 @@ def classify_ps_expand_record_kind(
     if combined and _PS_EXPAND_TEST_RE.search(combined):
         return "test"
 
-    # 若 client_id 形式为 host:username，检查 username 是否属于测试账号
+    # 若 client_id 映射到了项目用户（含显式绑定与自动匹配），按该账号是否测试账号判定
     if cid:
         test_uids = _test_user_ids_set()
+        resolved_user = settings.resolve_ps_expand_user(cid)
+        if resolved_user and resolved_user.get("id"):
+            if resolved_user.get("is_test") or str(resolved_user["id"]) in test_uids:
+                return "test"
+            return "business"
         test_usernames = {
             str(u.get("username") or "").strip().lower()
             for u in settings.allowed_login_users
@@ -2582,11 +2711,12 @@ def upsert_ps_expand_stats_records(records: list[dict]) -> dict:
                     ).fetchone()
                     if not already_logged:
                         cid = rec["client_id"]
+                        op_uid, op_uname = ps_expand_operation_log_user(cid)
                         conn.execute(
                             "INSERT INTO operation_logs (user_id, username, action, detail, payload, created_at) VALUES (?, ?, ?, ?, ?, ?)",
                             (
-                                f"ps:{cid}" if cid else "ps:plugin",
-                                cid or "ps-plugin",
+                                op_uid,
+                                op_uname,
                                 "ps_expand",
                                 detail,
                                 payload,
@@ -2699,24 +2829,61 @@ def _summarize_ps_expand_records(
             "avg_duration_ms": avg_ms,
         }
 
-    business_items = [r for r in filtered if r.get("record_kind") == "business"]
-    probe_items = [r for r in filtered if r.get("record_kind") == "probe"]
-    test_items = [r for r in filtered if r.get("record_kind") == "test"]
+    test_uids = _test_user_ids_set()
+    business_items: list[dict] = []
+    probe_items: list[dict] = []
+    test_items: list[dict] = []
+    identity_by_cid: dict[str, dict] = {}
+
+    def _get_identity(raw_cid: str) -> dict:
+        if raw_cid not in identity_by_cid:
+            identity_by_cid[raw_cid] = resolve_ps_expand_identity(raw_cid, test_uids=test_uids)
+        return identity_by_cid[raw_cid]
+
+    for r in filtered:
+        kind = str(r.get("record_kind") or "business")
+        if kind == "probe":
+            probe_items.append(r)
+        elif kind == "test":
+            test_items.append(r)
+        else:
+            cid_raw = str(r.get("client_id") or "").strip()
+            ident = _get_identity(cid_raw)
+            if ident["is_test"]:
+                test_items.append(r)
+            else:
+                business_items.append(r)
 
     biz = _agg_bucket(business_items)
 
     by_client_map: dict[str, list[dict]] = {}
+    by_client_identity: dict[str, dict] = {}
     for r in business_items:
-        cid = str(r.get("client_id") or "").strip() or "unknown"
-        by_client_map.setdefault(cid, []).append(r)
+        cid_raw = str(r.get("client_id") or "").strip()
+        ident = _get_identity(cid_raw)
+        if ident["mapped"]:
+            group_key = f"user:{ident['user_id']}"
+        else:
+            group_key = f"raw:{cid_raw or 'unknown'}"
+        by_client_map.setdefault(group_key, []).append(r)
+        by_client_identity[group_key] = ident
 
     by_client = []
-    for cid, items in by_client_map.items():
+    for group_key, items in by_client_map.items():
         agg = _agg_bucket(items)
         last_ts = max((float(i.get("created_ts") or 0) for i in items), default=0.0)
+        ident = by_client_identity[group_key]
+        raw_cids = sorted({str(i.get("client_id") or "").strip() or "unknown" for i in items})
+        latest_item = max(items, key=lambda i: float(i.get("created_ts") or 0))
+        primary_cid = str(latest_item.get("client_id") or "").strip() or "unknown"
         by_client.append(
             {
-                "client_id": cid,
+                "client_id": primary_cid,
+                "client_ids": raw_cids,
+                "user_id": ident["user_id"] if ident["mapped"] else primary_cid,
+                "username": ident["username"] if ident["mapped"] else primary_cid,
+                "display_name": ident["display_name"],
+                "mapped": ident["mapped"],
                 "total": agg["total"],
                 "succeeded": agg["succeeded"],
                 "failed": agg["failed"],
@@ -2726,20 +2893,27 @@ def _summarize_ps_expand_records(
                 "last_used_at": last_ts,
             }
         )
-    by_client.sort(key=lambda x: (-x["total"], -x["succeeded"], x["client_id"]))
+    by_client.sort(key=lambda x: (-x["total"], -x["succeeded"], x["user_id"]))
 
-    recent_failures = [
-        {
-            "task_id": r["task_id"],
-            "client_id": str(r.get("client_id") or "").strip() or "unknown",
-            "status": r["status"],
-            "error_code": str(r.get("error_code") or ""),
-            "error_message": str(r.get("error_message") or "未记录失败原因"),
-            "created_at": float(r.get("created_ts") or 0),
-        }
-        for r in business_items
-        if r["status"] in ("failed", "timeout")
-    ]
+    recent_failures = []
+    for r in business_items:
+        if r["status"] not in ("failed", "timeout"):
+            continue
+        cid_raw = str(r.get("client_id") or "").strip()
+        ident = _get_identity(cid_raw)
+        recent_failures.append(
+            {
+                "task_id": r["task_id"],
+                "client_id": cid_raw or "unknown",
+                "user_id": ident["user_id"],
+                "username": ident["username"],
+                "display_name": ident["display_name"],
+                "status": r["status"],
+                "error_code": str(r.get("error_code") or ""),
+                "error_message": str(r.get("error_message") or "未记录失败原因"),
+                "created_at": float(r.get("created_ts") or 0),
+            }
+        )
     recent_failures.sort(key=lambda x: x["created_at"], reverse=True)
 
     return {
@@ -2749,6 +2923,73 @@ def _summarize_ps_expand_records(
         "probe": _agg_bucket(probe_items),
         "test": _agg_bucket(test_items),
     }
+
+
+def list_known_ps_expand_clients() -> list[dict]:
+    """汇总库中所有业务 PS 扩图设备标识及其当前映射状态（供管理后台绑定设备时快捷选择）。"""
+    test_uids = _test_user_ids_set()
+    with _connect() as conn:
+        records = _load_merged_ps_expand_records(conn)
+
+    explicit_by_key: dict[str, str] = {}
+    for u in settings.allowed_login_users:
+        uid = str(u.get("id") or "").strip()
+        for cid in u.get("ps_client_ids") or []:
+            clean = str(cid or "").strip()
+            if clean and uid:
+                explicit_by_key[clean.casefold()] = uid
+
+    grouped: dict[str, dict] = {}
+    for rec in records:
+        if rec.get("record_kind") != "business":
+            continue
+        raw_cid = str(rec.get("client_id") or "").strip()
+        if not raw_cid:
+            continue
+        key = raw_cid.casefold()
+        ts = float(rec.get("created_ts") or 0)
+        entry = grouped.get(key)
+        if entry is None:
+            grouped[key] = {"client_id": raw_cid, "count": 1, "last_used_at": ts}
+        else:
+            entry["count"] += 1
+            if ts >= entry["last_used_at"]:
+                entry["last_used_at"] = ts
+                entry["client_id"] = raw_cid
+
+    items: list[dict] = []
+    for entry in grouped.values():
+        raw_cid = entry["client_id"]
+        ident = resolve_ps_expand_identity(raw_cid, test_uids=test_uids)
+        match_source = "unmapped"
+        if ident["mapped"]:
+            raw_key = raw_cid.casefold()
+            host_key, os_user_key = "", ""
+            if ":" in raw_cid:
+                h, u_part = raw_cid.split(":", 1)
+                host_key, os_user_key = h.strip().casefold(), u_part.strip().casefold()
+            if (
+                explicit_by_key.get(raw_key) == ident["user_id"]
+                or (os_user_key and explicit_by_key.get(os_user_key) == ident["user_id"])
+                or (host_key and explicit_by_key.get(host_key) == ident["user_id"])
+            ):
+                match_source = "explicit"
+            else:
+                match_source = "auto"
+        items.append(
+            {
+                "client_id": raw_cid,
+                "count": entry["count"],
+                "last_used_at": entry["last_used_at"],
+                "mapped": ident["mapped"],
+                "match_source": match_source,
+                "user_id": ident["user_id"] if ident["mapped"] else "",
+                "username": ident["username"] if ident["mapped"] else "",
+                "display_name": ident["display_name"] if ident["mapped"] else "",
+            }
+        )
+    items.sort(key=lambda x: (-x["count"], -x["last_used_at"], x["client_id"]))
+    return items
 
 
 def load_admin_stats() -> dict:
@@ -2791,7 +3032,16 @@ def load_admin_stats() -> dict:
         agent_total = _count("agent_projects")
         chat_total = _count("ai_chat_sessions")
         active_sessions = _count("sessions")
-        op_total = _count("operation_logs")
+        _, test_ps_oplog_uids = _collect_ps_oplog_user_maps(conn, test_uids=test_uids)
+        excluded_op_uids = test_uids | test_ps_oplog_uids
+        if excluded_op_uids:
+            op_placeholders = ",".join("?" for _ in excluded_op_uids)
+            op_total = conn.execute(
+                f"SELECT COUNT(*) AS c FROM operation_logs WHERE (user_id IS NULL OR user_id NOT IN ({op_placeholders}))",
+                tuple(excluded_op_uids),
+            ).fetchone()["c"]
+        else:
+            op_total = conn.execute("SELECT COUNT(*) AS c FROM operation_logs").fetchone()["c"]
 
         ps_expand_stats = _summarize_ps_expand_records(conn, since=None)
     return {
@@ -3096,11 +3346,15 @@ def load_admin_overview(hours: int = 24) -> dict:
     range_start = start_dt.timestamp()
 
     with _connect() as conn:
+        test_uids = _test_user_ids_set()
         rows = [dict(row) for row in _admin_task_rows(conn)]
         expand_records = _load_merged_ps_expand_records(conn)
         # 仅将真实用户业务扩图纳入运营总览业务任务总数；探测/测试任务单独统计
         for rec in expand_records:
             if rec.get("record_kind") != "business":
+                continue
+            identity = resolve_ps_expand_identity(rec.get("client_id"), test_uids=test_uids)
+            if identity["is_test"]:
                 continue
             raw_st = str(rec.get("status") or "")
             mapped_st = "done" if raw_st == "succeeded" else ("cancelled" if raw_st == "cancelled" else "failed")
@@ -3111,7 +3365,7 @@ def load_admin_overview(hours: int = 24) -> dict:
                 {
                     "task_type": "ps_expand",
                     "id": rec["task_id"],
-                    "user_id": rec.get("client_id") or "ps-plugin",
+                    "user_id": identity["user_id"],
                     "status": mapped_st,
                     "created_at": float(rec.get("created_ts") or now),
                     "updated_at": float(rec.get("updated_ts") or now),
@@ -3120,38 +3374,34 @@ def load_admin_overview(hours: int = 24) -> dict:
                     "source": "loom_ai",
                 }
             )
-        test_uids = _test_user_ids_set()
         if all_time:
-            if test_uids:
-                placeholders = ",".join("?" for _ in test_uids)
-                active_user_rows = conn.execute(
-                    f"SELECT COUNT(DISTINCT user_id) AS c FROM operation_logs WHERE (user_id IS NULL OR user_id NOT IN ({placeholders}))",
-                    tuple(test_uids),
-                ).fetchone()
-            else:
-                active_user_rows = conn.execute(
-                    "SELECT COUNT(DISTINCT user_id) AS c FROM operation_logs"
-                ).fetchone()
+            raw_active_rows = conn.execute(
+                "SELECT DISTINCT user_id FROM operation_logs WHERE user_id IS NOT NULL AND user_id != ''"
+            ).fetchall()
         else:
-            if test_uids:
-                placeholders = ",".join("?" for _ in test_uids)
-                active_user_rows = conn.execute(
-                    f"""
-                    SELECT COUNT(DISTINCT user_id) AS c
-                    FROM operation_logs
-                    WHERE created_at >= ? AND (user_id IS NULL OR user_id NOT IN ({placeholders}))
-                    """,
-                    (range_start, *test_uids),
-                ).fetchone()
+            raw_active_rows = conn.execute(
+                """
+                SELECT DISTINCT user_id
+                FROM operation_logs
+                WHERE created_at >= ? AND user_id IS NOT NULL AND user_id != ''
+                """,
+                (range_start,),
+            ).fetchall()
+        canonical_active_users: set[str] = set()
+        for r in raw_active_rows:
+            raw_uid = str(r["user_id"] or "").strip()
+            if not raw_uid:
+                continue
+            if raw_uid.casefold().startswith("ps:"):
+                ident = resolve_ps_expand_identity(raw_uid, allow_ps_prefix=True, test_uids=test_uids)
+                if ident["is_test"]:
+                    continue
+                canonical_active_users.add(ident["user_id"])
             else:
-                active_user_rows = conn.execute(
-                    """
-                    SELECT COUNT(DISTINCT user_id) AS c
-                    FROM operation_logs
-                    WHERE created_at >= ?
-                    """,
-                    (range_start,),
-                ).fetchone()
+                if raw_uid in test_uids:
+                    continue
+                canonical_active_users.add(raw_uid)
+        active_users_count = len(canonical_active_users)
         user_rows = [row for row in conn.execute("SELECT id, username FROM users").fetchall() if row["id"] not in test_uids]
         stale_ack = conn.execute(
             "SELECT * FROM admin_alert_acknowledgements WHERE alert_type = 'stale_tasks'"
@@ -3166,7 +3416,11 @@ def load_admin_overview(hours: int = 24) -> dict:
     # 上一周期取同样长度的同一时段，例如“今天”对比昨天 0 点到昨天此刻
     previous_since = (start_dt - timedelta(days=days)).timestamp()
     previous_end = previous_since + (now - since)
-    username_map = {str(row["id"]): str(row["username"]) for row in user_rows}
+    username_map = _login_username_map()
+    for row in user_rows:
+        uid = str(row["id"])
+        if uid not in username_map or not username_map[uid]:
+            username_map[uid] = str(row["username"])
     display_name_map = _admin_display_name_map()
 
     current = rows if all_time else [
@@ -3335,6 +3589,8 @@ def load_admin_overview(hours: int = 24) -> dict:
             "id": item["id"],
             "type": item["task_type"],
             "user_id": item["user_id"],
+            "username": username_map.get(str(item.get("user_id") or "")) or item["user_id"],
+            "display_name": display_name_map.get(str(item.get("user_id") or ""), ""),
             "model": item["model"],
             "error": item.get("error") or "未记录失败原因",
             "created_at": item["created_at"],
@@ -3357,6 +3613,7 @@ def load_admin_overview(hours: int = 24) -> dict:
                 "display_name": display_name_map.get(uid, ""),
                 "image_count": 0,
                 "compose_count": 0,
+                "ps_expand_count": 0,
                 "total_count": 0,
             },
         )
@@ -3365,9 +3622,11 @@ def load_admin_overview(hours: int = 24) -> dict:
             entry["image_count"] += 1
         elif item["task_type"] in {"compose", "special"}:
             entry["compose_count"] += 1
+        elif item["task_type"] == "ps_expand":
+            entry["ps_expand_count"] += 1
     user_ranking = sorted(
-        (item for item in ranking_by_user.values() if item["image_count"] > 0),
-        key=lambda item: (-item["image_count"], -item["total_count"], item["user_id"]),
+        (item for item in ranking_by_user.values() if item["image_count"] > 0 or item["ps_expand_count"] > 0),
+        key=lambda item: (-item["image_count"], -item["ps_expand_count"], -item["total_count"], item["user_id"]),
     )
 
     return {
@@ -3380,7 +3639,7 @@ def load_admin_overview(hours: int = 24) -> dict:
         "ps_expand": ps_expand_overview,
         "series": series,
         "health_timeline": health_timeline,
-        "active_users": int(active_user_rows["c"] if active_user_rows else 0),
+        "active_users": active_users_count,
         "stale_tasks": stale_tasks[:20],
         "stale_alert_key": stale_alert_key,
         "stale_alert_acknowledged": stale_alert_acknowledged,
@@ -3537,6 +3796,7 @@ def _load_unsynced_local_ps_expand_admin_rows(
         ).fetchall()
 
     now = time.time()
+    test_uids = _test_user_ids_set()
     result: list[dict] = []
     for row in raw_rows:
         spec = _json_object(row["spec_json"])
@@ -3549,6 +3809,7 @@ def _load_unsynced_local_ps_expand_admin_rows(
         )
         if kind != "business":
             continue
+        identity = resolve_ps_expand_identity(client_id, test_uids=test_uids)
         outputs = _json_value(row["outputs_json"], [])
         outputs_count = len(outputs) if isinstance(outputs, list) else 0
         requested_variants = int(row["requested_variants"] or 3)
@@ -3572,7 +3833,8 @@ def _load_unsynced_local_ps_expand_admin_rows(
         result.append(
             {
                 "id": str(row["task_id"]),
-                "user_id": client_id or "ps-plugin",
+                "user_id": identity["user_id"],
+                "client_id": client_id,
                 "status": mapped_status,
                 "created_at": created_ts,
                 "updated_at": effective_updated,
@@ -3603,6 +3865,7 @@ def load_admin_tasks(
     safe_offset = max(0, int(offset or 0))
     clauses: list[str] = []
     params: list = []
+    test_uids = _test_user_ids_set()
     if status:
         if status == "active":
             clauses.append("status IN ('pending', 'queued', 'processing', 'running')")
@@ -3616,7 +3879,6 @@ def load_admin_tasks(
         clauses.append("user_id = ?")
         params.append(user_id)
     else:
-        test_uids = _test_user_ids_set()
         if test_uids:
             placeholders = ",".join("?" for _ in test_uids)
             clauses.append(f"(user_id IS NULL OR user_id NOT IN ({placeholders}))")
@@ -3641,17 +3903,35 @@ def load_admin_tasks(
         clauses.append("source = ''")
     clean_search = (search or "").strip()
     if clean_search:
+        search_cf = clean_search.casefold()
+        matched_login_uids = sorted(
+            {
+                str(u.get("id") or "").strip()
+                for u in settings.allowed_login_users
+                if str(u.get("id") or "").strip()
+                and (
+                    search_cf in str(u.get("username") or "").casefold()
+                    or search_cf in str(u.get("display_name") or "").casefold()
+                )
+            }
+        )
+        login_uid_sql = ""
+        if matched_login_uids:
+            login_placeholders = ",".join("?" for _ in matched_login_uids)
+            login_uid_sql = f" OR user_id IN ({login_placeholders})"
         clauses.append(
-            """
+            f"""
             (
-                id LIKE ? OR user_id LIKE ? OR model LIKE ? OR
+                id LIKE ? OR user_id LIKE ? OR client_id LIKE ? OR model LIKE ? OR
                 summary LIKE ? OR error LIKE ? OR
-                user_id IN (SELECT id FROM users WHERE username LIKE ?)
+                user_id IN (SELECT id FROM users WHERE username LIKE ?){login_uid_sql}
             )
             """
         )
         pattern = f"%{clean_search}%"
-        params.extend([pattern] * 6)
+        params.extend([pattern] * 7)
+        if matched_login_uids:
+            params.extend(matched_login_uids)
     where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
 
     with _connect() as conn:
@@ -3664,35 +3944,58 @@ def load_admin_tasks(
 
         ps_expand_branches: list[str] = []
         cte_params: list = []
+        ps_map_cte = ""
         if has_ps_expand_stats:
+            distinct_cids = [
+                str(r["client_id"] or "")
+                for r in conn.execute(
+                    "SELECT DISTINCT client_id FROM ps_expand_stats_records WHERE record_kind = 'business'"
+                ).fetchall()
+            ]
+            ps_client_map_rows = [
+                {
+                    "client_id": cid,
+                    "user_id": resolve_ps_expand_identity(cid, test_uids=test_uids)["user_id"],
+                }
+                for cid in distinct_cids
+            ]
+            ps_map_cte = """
+                ps_client_map AS (
+                    SELECT json_extract(value, '$.client_id') AS client_id,
+                           json_extract(value, '$.user_id') AS user_id
+                    FROM json_each(?)
+                ),
+            """
+            cte_params.append(json.dumps(ps_client_map_rows, ensure_ascii=False))
             ps_expand_branches.append(
                 """
                 SELECT 'ps_expand' AS task_type,
-                       task_id AS id,
-                       COALESCE(NULLIF(client_id, ''), 'ps-plugin') AS user_id,
+                       r.task_id AS id,
+                       COALESCE(NULLIF(m.user_id, ''), NULLIF(r.client_id, ''), 'ps-plugin') AS user_id,
+                       COALESCE(r.client_id, '') AS client_id,
                        CASE
-                           WHEN status = 'succeeded' THEN 'done'
-                           WHEN status = 'cancelled' THEN 'cancelled'
-                           WHEN status IN ('queued', 'processing', 'pending', 'running') THEN status
+                           WHEN r.status = 'succeeded' THEN 'done'
+                           WHEN r.status = 'cancelled' THEN 'cancelled'
+                           WHEN r.status IN ('queued', 'processing', 'pending', 'running') THEN r.status
                            ELSE 'failed'
                        END AS status,
-                       created_ts AS created_at,
-                       COALESCE(NULLIF(finished_ts, 0), updated_ts, created_ts) AS updated_at,
+                       r.created_ts AS created_at,
+                       COALESCE(NULLIF(r.finished_ts, 0), r.updated_ts, r.created_ts) AS updated_at,
                        CASE
-                           WHEN COALESCE(error_code, '') != '' AND COALESCE(error_message, '') != '' THEN '[' || error_code || '] ' || error_message
-                           WHEN COALESCE(error_code, '') != '' THEN '[' || error_code || ']'
-                           ELSE COALESCE(error_message, '')
+                           WHEN COALESCE(r.error_code, '') != '' AND COALESCE(r.error_message, '') != '' THEN '[' || r.error_code || '] ' || r.error_message
+                           WHEN COALESCE(r.error_code, '') != '' THEN '[' || r.error_code || ']'
+                           ELSE COALESCE(r.error_message, '')
                        END AS error,
                        'Photoshop Generative Expand' AS model,
                        CASE
-                           WHEN source_width > 0 AND source_height > 0 AND target_width > 0 AND target_height > 0 THEN
-                               source_width || '×' || source_height || ' → ' || target_width || '×' || target_height || ' · ' || outputs_count || '/' || requested_variants || ' 张'
+                           WHEN r.source_width > 0 AND r.source_height > 0 AND r.target_width > 0 AND r.target_height > 0 THEN
+                               r.source_width || '×' || r.source_height || ' → ' || r.target_width || '×' || r.target_height || ' · ' || r.outputs_count || '/' || r.requested_variants || ' 张'
                            ELSE
-                               outputs_count || '/' || requested_variants || ' 张'
+                               r.outputs_count || '/' || r.requested_variants || ' 张'
                        END AS summary,
                        CASE
-                           WHEN status = 'succeeded' THEN 100
-                           WHEN status = 'processing' THEN 50
+                           WHEN r.status = 'succeeded' THEN 100
+                           WHEN r.status = 'processing' THEN 50
                            ELSE 0
                        END AS progress,
                        '' AS image_url,
@@ -3702,8 +4005,9 @@ def load_admin_tasks(
                        '' AS resolution,
                        '' AS skill,
                        '' AS source
-                FROM ps_expand_stats_records
-                WHERE record_kind = 'business'
+                FROM ps_expand_stats_records r
+                LEFT JOIN ps_client_map m ON m.client_id = r.client_id
+                WHERE r.record_kind = 'business'
                 """
             )
         if unsynced_local_expand:
@@ -3712,6 +4016,7 @@ def load_admin_tasks(
                 SELECT 'ps_expand' AS task_type,
                        json_extract(value, '$.id') AS id,
                        json_extract(value, '$.user_id') AS user_id,
+                       COALESCE(json_extract(value, '$.client_id'), '') AS client_id,
                        json_extract(value, '$.status') AS status,
                        CAST(json_extract(value, '$.created_at') AS REAL) AS created_at,
                        CAST(json_extract(value, '$.updated_at') AS REAL) AS updated_at,
@@ -3734,28 +4039,28 @@ def load_admin_tasks(
         ps_expand_sql = ("\n            UNION ALL\n" + "\n            UNION ALL\n".join(ps_expand_branches)) if ps_expand_branches else ""
 
         task_cte = f"""
-            WITH all_tasks AS (
-                SELECT 'compose' AS task_type, id, user_id, status, created_at,
+            WITH {ps_map_cte}all_tasks AS (
+                SELECT 'compose' AS task_type, id, user_id, '' AS client_id, status, created_at,
                        updated_at, error, '' AS model, request_json AS summary,
                        0 AS progress, '' AS image_url, 'penpot' AS provider,
                        0 AS has_reference, NULL AS reference_count, '' AS resolution, '' AS skill, '' AS source
                 FROM jobs
                 UNION ALL
-                SELECT 'special' AS task_type, id, user_id, status, created_at,
+                SELECT 'special' AS task_type, id, user_id, '' AS client_id, status, created_at,
                        updated_at, error, '' AS model, sku AS summary,
                        0 AS progress, '' AS image_url, 'penpot' AS provider,
                        0 AS has_reference, NULL AS reference_count, '' AS resolution, '' AS skill,
                        {_SPECIAL_SOURCE_SQL} AS source
                 FROM special_jobs
                 UNION ALL
-                SELECT 'ai_image' AS task_type, id, user_id, status, created_at,
+                SELECT 'ai_image' AS task_type, id, user_id, '' AS client_id, status, created_at,
                        COALESCE(updated_at, created_at) AS updated_at, error, model, prompt AS summary,
                        progress, COALESCE(image_url, '') AS image_url, COALESCE(provider, '') AS provider,
                        has_reference, reference_count, COALESCE(resolution, '') AS resolution,
                        {_SKILL_SQL} AS skill, {_AI_SOURCE_SQL} AS source
                 FROM ai_image_jobs
                 UNION ALL
-                SELECT 'agent_image' AS task_type, id, user_id, 'done' AS status, created_at,
+                SELECT 'agent_image' AS task_type, id, user_id, '' AS client_id, 'done' AS status, created_at,
                        created_at AS updated_at, '' AS error, model, prompt_json AS summary,
                        100 AS progress, COALESCE(image_url, '') AS image_url, COALESCE(provider, '') AS provider,
                        CASE WHEN parent_image_id IS NULL THEN 0 ELSE 1 END AS has_reference,
@@ -3785,6 +4090,7 @@ def load_admin_tasks(
 
     tasks = []
     display_name_map = _admin_display_name_map()
+    login_username_map = _login_username_map()
     for row in rows:
         item = dict(row)
         summary = str(item.get("summary") or "").strip()
@@ -3804,10 +4110,11 @@ def load_admin_tasks(
                 or payload.get("subject")
                 or "Agent 生图"
             )
+        uid = str(item.get("user_id") or "")
         item["summary"] = summary[:240]
         item["error"] = str(item.get("error") or "")[:500]
-        item["username"] = item.get("username") or item.get("user_id") or "未知用户"
-        item["display_name"] = display_name_map.get(str(item.get("user_id") or ""), "")
+        item["username"] = item.get("username") or login_username_map.get(uid) or uid or "未知用户"
+        item["display_name"] = display_name_map.get(uid, "")
         tasks.append(item)
     return tasks, int(total_row["c"] if total_row else 0)
 
@@ -3992,7 +4299,10 @@ def load_admin_task_detail(task_type: str, task_id: str) -> dict | None:
             raw_status = str(stats_dict.get("status") or local_dict.get("status") or "")
             mapped_status = _map_ps_expand_admin_status(raw_status)
             client_id = str(stats_dict.get("client_id") or local_dict.get("client_id") or "").strip()
-            user_id = client_id or "ps-plugin"
+            identity = resolve_ps_expand_identity(client_id)
+            user_id = identity["user_id"]
+            username = identity["username"]
+            display_name = identity["display_name"] or display_name_map.get(user_id, "")
             client_request_id = str(stats_dict.get("client_request_id") or local_dict.get("client_request_id") or "").strip()
             worker_id = str(stats_dict.get("worker_id") or local_dict.get("worker_id") or "").strip()
             record_kind = str(
@@ -4050,8 +4360,9 @@ def load_admin_task_detail(task_type: str, task_id: str) -> dict | None:
                 "raw_status": raw_status,
                 "stage": stage,
                 "user_id": user_id,
-                "username": user_id,
-                "display_name": display_name_map.get(user_id, ""),
+                "username": username,
+                "display_name": display_name,
+                "client_id": client_id,
                 "created_at": created_ts,
                 "updated_at": effective_updated,
                 "duration_ms": duration_ms,
@@ -4097,34 +4408,67 @@ def load_admin_task_detail(task_type: str, task_id: str) -> dict | None:
 
 
 def load_admin_users() -> list[dict]:
-    """用户列表 + 每人活动统计"""
+    """用户列表 + 每人活动统计（含归并到项目用户的 Photoshop 扩图次数与操作日志）"""
+    test_uids = _test_user_ids_set()
     with _connect() as conn:
         rows = conn.execute("SELECT id, username, created_at FROM users ORDER BY created_at DESC").fetchall()
-    users: list[dict] = []
-    for row in rows:
-        uid = row["id"]
-        with _connect() as conn:
+        by_target_ps_oplogs, _ = _collect_ps_oplog_user_maps(conn, test_uids=test_uids)
+        ps_expand_counts: dict[str, int] = {}
+        for rec in _load_merged_ps_expand_records(conn):
+            if rec.get("record_kind") != "business":
+                continue
+            ident = resolve_ps_expand_identity(rec.get("client_id"), test_uids=test_uids)
+            if ident["mapped"]:
+                ps_expand_counts[ident["user_id"]] = ps_expand_counts.get(ident["user_id"], 0) + 1
+
+        seen_ids: set[str] = set()
+        ordered_entries: list[tuple[str, str, float | None]] = []
+        for row in rows:
+            uid = str(row["id"])
+            seen_ids.add(uid)
+            ordered_entries.append((uid, str(row["username"]), row["created_at"]))
+        for u in settings.allowed_login_users:
+            uid = str(u.get("id") or "").strip()
+            if uid and uid not in seen_ids:
+                seen_ids.add(uid)
+                ordered_entries.append((uid, str(u.get("username") or uid), None))
+
+        users: list[dict] = []
+        for uid, uname, created_at in ordered_entries:
             job_c = conn.execute("SELECT COUNT(*) AS c FROM jobs WHERE user_id = ?", (uid,)).fetchone()["c"]
             special_c = conn.execute("SELECT COUNT(*) AS c FROM special_jobs WHERE user_id = ?", (uid,)).fetchone()["c"]
             ai_c = conn.execute("SELECT COUNT(*) AS c FROM ai_image_jobs WHERE user_id = ?", (uid,)).fetchone()["c"]
             agent_image_c = conn.execute("SELECT COUNT(*) AS c FROM agent_images WHERE user_id = ?", (uid,)).fetchone()["c"]
             proj_c = conn.execute("SELECT COUNT(*) AS c FROM agent_projects WHERE user_id = ?", (uid,)).fetchone()["c"]
-            op_c = conn.execute("SELECT COUNT(*) AS c FROM operation_logs WHERE user_id = ?", (uid,)).fetchone()["c"]
-            last_op = conn.execute(
-                "SELECT action, created_at FROM operation_logs WHERE user_id = ? ORDER BY created_at DESC LIMIT 1",
-                (uid,),
-            ).fetchone()
-        users.append({
-            "id": row["id"],
-            "username": row["username"],
-            "created_at": row["created_at"],
-            "total_jobs": job_c + special_c,
-            "total_special_jobs": special_c,
-            "total_ai_images": ai_c + agent_image_c,
-            "total_agent_projects": proj_c,
-            "total_operations": op_c,
-            "last_action": dict(last_op) if last_op else None,
-        })
+            op_uids = sorted({uid} | by_target_ps_oplogs.get(uid, set()))
+            if len(op_uids) == 1:
+                op_c = conn.execute("SELECT COUNT(*) AS c FROM operation_logs WHERE user_id = ?", (uid,)).fetchone()["c"]
+                last_op = conn.execute(
+                    "SELECT action, created_at FROM operation_logs WHERE user_id = ? ORDER BY created_at DESC LIMIT 1",
+                    (uid,),
+                ).fetchone()
+            else:
+                placeholders = ",".join("?" for _ in op_uids)
+                op_c = conn.execute(
+                    f"SELECT COUNT(*) AS c FROM operation_logs WHERE user_id IN ({placeholders})",
+                    tuple(op_uids),
+                ).fetchone()["c"]
+                last_op = conn.execute(
+                    f"SELECT action, created_at FROM operation_logs WHERE user_id IN ({placeholders}) ORDER BY created_at DESC LIMIT 1",
+                    tuple(op_uids),
+                ).fetchone()
+            users.append({
+                "id": uid,
+                "username": uname,
+                "created_at": created_at,
+                "total_jobs": job_c + special_c,
+                "total_special_jobs": special_c,
+                "total_ai_images": ai_c + agent_image_c,
+                "total_ps_expand": ps_expand_counts.get(uid, 0),
+                "total_agent_projects": proj_c,
+                "total_operations": op_c,
+                "last_action": dict(last_op) if last_op else None,
+            })
     return users
 
 
