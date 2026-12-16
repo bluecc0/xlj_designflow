@@ -1457,4 +1457,142 @@ class AdminPsExpandUserMappingTest(unittest.TestCase):
         bare_users[0]["ps_client_ids"] = ["xljsh-05-010008:pf"]
         self.assertEqual(job_store.settings.resolve_ps_expand_user("xljsh-05-010008:pf")["id"], "operator_a")
 
+    def test_rebinding_ps_client_migrates_operation_logs_users_and_overview_immediately(self) -> None:
+        # 新写入的 ps_expand 操作日志应保留原始 ps:<client_id>，以便改绑后实时迁移
+        with job_store._connect() as conn:
+            raw_uids = [
+                r["user_id"]
+                for r in conn.execute(
+                    "SELECT user_id FROM operation_logs WHERE action = 'ps_expand' AND detail LIKE 'task=exp_yc_1 %'"
+                ).fetchall()
+            ]
+        self.assertEqual(raw_uids, ["ps:XLJSH-05-010010:YC"])
+
+        # 把 xljsh-05-010010:yc 从 operator_a 改绑到 designer_f
+        with patch.object(main, "_current_user", return_value={"id": "admin", "username": "admin", "role": "admin"}):
+            main.admin_update_user(object(), "operator_a", {"ps_client_ids": []})
+            main.admin_update_user(object(), "designer_f", {"ps_client_ids": ["xljsh-05-010010:yc"]})
+
+        # 旧账号 operator_a 仅剩自己的网页 ai_image 日志，不再带出改绑后的 PS 扩图日志
+        op_logs = job_store.load_operation_logs(user_id="operator_a")
+        self.assertEqual(job_store.count_operation_logs(user_id="operator_a"), 1)
+        self.assertEqual([item["action"] for item in op_logs], ["ai_image"])
+
+        # 新账号 designer_f 立刻拿到原有 zy + 迁移过来的 2 条 yc 日志（历史 legacy + 新写入 exp_yc_1）
+        df_logs = job_store.load_operation_logs(user_id="designer_f")
+        self.assertEqual(job_store.count_operation_logs(user_id="designer_f"), 3)
+        self.assertTrue(all(item["user_id"] == "designer_f" and item["display_name"] == "张媛媛" for item in df_logs))
+
+        users_by_id = {u["id"]: u for u in job_store.load_admin_users()}
+        self.assertEqual(users_by_id["operator_a"]["total_operations"], 1)
+        self.assertEqual(users_by_id["operator_a"]["total_ps_expand"], 0)
+        self.assertEqual(users_by_id["designer_f"]["total_operations"], 3)
+        self.assertEqual(users_by_id["designer_f"]["total_ps_expand"], 2)
+
+        # 再将设备改绑给测试账号 konne，所有正式统计与活跃用户均即时排除该设备
+        with patch.object(main, "_current_user", return_value={"id": "admin", "username": "admin", "role": "admin"}):
+            main.admin_update_user(object(), "designer_f", {"ps_client_ids": []})
+            main.admin_update_user(object(), "konne", {"ps_client_ids": ["qa-box:dev", "xljsh-05-010010:yc"]})
+
+        self.assertEqual(job_store.count_operation_logs(user_id="designer_f"), 1)
+        all_logs = job_store.load_operation_logs(limit=50)
+        self.assertFalse(any((item.get("client_id") or "").casefold() == "xljsh-05-010010:yc" for item in all_logs))
+        with patch("backend.job_store.time.time", return_value=self.now):
+            overview = job_store.load_admin_overview(24)
+        self.assertEqual(overview["ps_expand"]["total"], 3)
+        self.assertEqual(overview["ps_expand"]["test"]["total"], 2)
+
+    def test_generic_os_usernames_do_not_auto_match_admin_but_allow_explicit_binding(self) -> None:
+        # 常见 Windows 通用系统用户名不得在 Tier 4 自动误匹配到 admin 管理员账号
+        for cid in ("DESKTOP-001:Admin", "WIN-PC:Administrator", "LAPTOP-01:user", "admin"):
+            self.assertIsNone(job_store.settings.resolve_ps_expand_user(cid))
+
+        # 显式绑定后可以正常归属到指定项目账号
+        with patch.object(main, "_current_user", return_value={"id": "admin", "username": "admin", "role": "admin"}):
+            main.admin_update_user(object(), "designer_f", {"ps_client_ids": ["DESKTOP-001:Admin"]})
+        resolved = job_store.settings.resolve_ps_expand_user("desktop-001:admin")
+        self.assertIsNotNone(resolved)
+        self.assertEqual(resolved["id"], "designer_f")
+
+    def test_post_and_put_admin_users_ps_client_validation_conflict_and_clear(self) -> None:
+        with patch.object(main, "_current_user", return_value={"id": "admin", "username": "admin", "role": "admin"}):
+            # POST 非法类型 ps_client_ids 返回 400
+            with self.assertRaises(HTTPException) as bad_ctx:
+                main.admin_create_user(
+                    object(),
+                    {"username": "newbie", "password": "secret", "ps_client_ids": {"bad": 1}},
+                )
+            self.assertEqual(bad_ctx.exception.status_code, 400)
+
+            # POST 跨账号冲突返回 409
+            with self.assertRaises(HTTPException) as conflict_ctx:
+                main.admin_create_user(
+                    object(),
+                    {"username": "newbie", "password": "secret", "ps_client_ids": ["XLJSH-05-010010:YC"]},
+                )
+            self.assertEqual(conflict_ctx.exception.status_code, 409)
+
+            # PUT 传入空数组可清空绑定并持久化
+            cleared = main.admin_update_user(object(), "operator_a", {"ps_client_ids": []})
+            self.assertEqual(cleared["user"]["ps_client_ids"], [])
+            persisted = json.loads(self.temp_login_users_path.read_text(encoding="utf-8"))
+            op_entry = next(u for u in persisted if u["id"] == "operator_a")
+            self.assertNotIn("ps_client_ids", op_entry)
+
+    def test_unsynced_local_expand_tasks_map_user_and_filter_test_accounts(self) -> None:
+        with job_store._connect() as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS expand_tasks (
+                    task_id TEXT PRIMARY KEY,
+                    status TEXT NOT NULL,
+                    stage TEXT DEFAULT '',
+                    client_id TEXT DEFAULT '',
+                    client_request_id TEXT DEFAULT '',
+                    worker_id TEXT DEFAULT '',
+                    input_filename TEXT NOT NULL,
+                    spec_json TEXT NOT NULL,
+                    outputs_json TEXT DEFAULT '[]',
+                    requested_variants INTEGER DEFAULT 3,
+                    variants_complete INTEGER DEFAULT 1,
+                    variant_warning TEXT DEFAULT '',
+                    error_code TEXT,
+                    error_message TEXT,
+                    duration_ms INTEGER,
+                    created_at TEXT NOT NULL,
+                    started_at REAL,
+                    finished_at TEXT,
+                    updated_ts REAL NOT NULL
+                )
+                """
+            )
+            now_iso = datetime.now().astimezone().isoformat(timespec="seconds")
+            spec_json = '{"source_width": 800, "source_height": 800, "target_width": 1200, "target_height": 800}'
+            conn.executemany(
+                """
+                INSERT INTO expand_tasks (
+                    task_id, status, stage, client_id, client_request_id, worker_id,
+                    input_filename, spec_json, outputs_json, requested_variants,
+                    created_at, updated_ts
+                ) VALUES (?, 'processing', 'generating', ?, ?, 'worker-ps-01', 'in.png', ?, '[]', 3, ?, ?)
+                """,
+                [
+                    ("exp_local_yc", "xljsh-05-010010:yc", "req-local-yc", spec_json, now_iso, self.now),
+                    ("exp_local_test_bound", "qa-box:dev", "req-local-test", spec_json, now_iso, self.now),
+                ],
+            )
+            conn.commit()
+
+        active_tasks, active_total = job_store.load_admin_tasks(task_type="ps_expand", status="active")
+        self.assertEqual(active_total, 1)
+        self.assertEqual(active_tasks[0]["id"], "exp_local_yc")
+        self.assertEqual(active_tasks[0]["user_id"], "operator_a")
+        self.assertEqual(active_tasks[0]["display_name"], "余丛")
+        self.assertEqual(active_tasks[0]["client_id"], "xljsh-05-010010:yc")
+
+        op_tasks, op_total = job_store.load_admin_tasks(task_type="ps_expand", user_id="operator_a")
+        self.assertEqual(op_total, 2)
+        self.assertEqual({t["id"] for t in op_tasks}, {"exp_yc_1", "exp_local_yc"})
+
+
 

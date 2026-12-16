@@ -30,6 +30,24 @@ DEFAULT_PS_CLIENT_USER_MAP: dict[str, str] = {
 }
 
 
+_GENERIC_OS_USERNAMES: set[str] = {
+    "admin",
+    "administrator",
+    "root",
+    "user",
+    "users",
+    "guest",
+    "default",
+    "owner",
+    "system",
+    "pc",
+    "desktop",
+    "mac",
+    "macbook",
+    "windows",
+}
+
+
 def normalize_ps_client_ids(raw: object) -> list[str]:
     """规范化 Photoshop 扩图设备标识列表（支持 list 或逗号/换行分隔字符串，忽略大小写去重）。"""
     if raw is None:
@@ -550,19 +568,23 @@ class Settings:
                     return _format(u)
 
         # 4. 自动兜底：匹配项目用户的 username / id（非测试且有密码的账号优先）
+        # 跳过常见通用系统用户名（如 Admin / Administrator / User），避免误归并到管理员账号
+        allow_raw_fallback = bool(raw_key) and raw_key not in _GENERIC_OS_USERNAMES
+        allow_os_user_fallback = bool(os_user_key) and os_user_key not in _GENERIC_OS_USERNAMES
         candidates: list[tuple[int, int, dict]] = []
-        for idx, u in enumerate(users):
-            uid_key = str(u.get("id") or "").strip().casefold()
-            uname_key = str(u.get("username") or "").strip().casefold()
-            matched_tier: int | None = None
-            if raw_key and (raw_key == uid_key or raw_key == uname_key):
-                matched_tier = 0
-            elif os_user_key and (os_user_key == uname_key or os_user_key == uid_key):
-                matched_tier = 1
-            if matched_tier is not None:
-                is_test_rank = 1 if u.get("is_test") else 0
-                no_pwd_rank = 0 if str(u.get("password_hash") or "").strip() else 1
-                candidates.append((matched_tier * 10 + is_test_rank * 4 + no_pwd_rank * 2, idx, u))
+        if allow_raw_fallback or allow_os_user_fallback:
+            for idx, u in enumerate(users):
+                uid_key = str(u.get("id") or "").strip().casefold()
+                uname_key = str(u.get("username") or "").strip().casefold()
+                matched_tier: int | None = None
+                if allow_raw_fallback and (raw_key == uid_key or raw_key == uname_key):
+                    matched_tier = 0
+                elif allow_os_user_fallback and (os_user_key == uname_key or os_user_key == uid_key):
+                    matched_tier = 1
+                if matched_tier is not None:
+                    is_test_rank = 1 if u.get("is_test") else 0
+                    no_pwd_rank = 0 if str(u.get("password_hash") or "").strip() else 1
+                    candidates.append((matched_tier * 10 + is_test_rank * 4 + no_pwd_rank * 2, idx, u))
 
         if candidates:
             candidates.sort(key=lambda item: (item[0], item[1]))

@@ -8195,7 +8195,10 @@ def admin_create_user(request: Request, body: dict):
     password = (body.get("password") or "").strip()
     display_name = (body.get("display_name") or "").strip()
     is_test = bool(body.get("is_test", False))
-    ps_client_ids = normalize_ps_client_ids(body.get("ps_client_ids"))
+    raw_ps_clients = body.get("ps_client_ids")
+    if raw_ps_clients is not None and not isinstance(raw_ps_clients, (list, str)):
+        raise HTTPException(400, "ps_client_ids 必须是字符串数组或逗号分隔字符串")
+    ps_client_ids = normalize_ps_client_ids(raw_ps_clients)
     try:
         daily_cost_limit_cny = normalize_daily_cost_limit(body.get("daily_cost_limit_cny"))
     except ValueError as exc:

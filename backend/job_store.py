@@ -2337,12 +2337,17 @@ def resolve_ps_expand_identity(
 
 
 def ps_expand_operation_log_user(client_id: str | None) -> tuple[str, str]:
-    """返回写入 operation_logs 时应使用的 (user_id, username)。"""
-    identity = resolve_ps_expand_identity(client_id)
-    if identity["mapped"]:
-        return identity["user_id"], identity["username"]
-    raw = identity["raw_client_id"]
-    return (f"ps:{raw}" if raw else "ps:plugin"), (raw or "ps-plugin")
+    """返回写入 operation_logs 时应使用的原始 (user_id, username)。
+
+    写入时始终保留原始 `ps:{client_id}`，避免设备后续改绑或切换测试标记时历史日志固化在旧账号上；
+    查询、筛选、计数与活跃用户去重统一在读取侧按最新绑定配置动态解析。
+    """
+    raw = str(client_id or "").strip()
+    if raw.casefold().startswith("ps:"):
+        raw = raw[3:].strip()
+    if not raw or raw.casefold() in {"plugin", "ps-plugin"}:
+        return "ps:plugin", "ps-plugin"
+    return f"ps:{raw}", raw
 
 
 def _collect_ps_oplog_user_maps(
