@@ -21,12 +21,11 @@
       <textarea
         id="promptInput"
         class="prompt-input"
-        placeholder="提示词（留空：扩图无缝延伸 / 选区自然移除）"
+        placeholder="提示词（有选区：局部生成/留空移除；无选区：扩图）"
       ></textarea>
 
       <div class="action-stack">
-        <button id="fillButton" class="primary-button" type="button">局部生成 / 移除</button>
-        <button id="expandButton" class="primary-button" type="button">生成式扩展</button>
+        <button id="generateButton" class="primary-button" type="button">创成式填充</button>
         <div class="upscale-row">
           <div class="scale-toggle" role="group" aria-label="放大倍率">
             <button id="scale2xButton" class="scale-option scale-option--active" type="button" data-scale="2">2x</button>

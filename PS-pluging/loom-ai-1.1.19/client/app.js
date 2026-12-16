@@ -19,8 +19,7 @@
   var connectionStatus = document.getElementById("connectionStatus");
 
   var promptInput = document.getElementById("promptInput");
-  var fillButton = document.getElementById("fillButton");
-  var expandButton = document.getElementById("expandButton");
+  var generateButton = document.getElementById("generateButton");
   var upscaleButton = document.getElementById("upscaleButton");
   var scale2xButton = document.getElementById("scale2xButton");
   var scale4xButton = document.getElementById("scale4xButton");
@@ -115,22 +114,15 @@
   }
 
   function updateActionButtonsLabel() {
-    if (fillButton) {
-      if (phase === "waiting_result" && activeTask && activeTask.mode === "fill") {
-        var fillSecs = Math.max(0, Math.floor((Date.now() - activeTask.startedAt) / 1000));
-        fillButton.textContent = (activeTask.stageText || "生成中") + " · " + fillSecs + "s";
-      } else {
-        fillButton.textContent = "局部生成 / 移除";
-      }
-    }
-    if (expandButton) {
+    if (generateButton) {
       if (phase === "selecting_crop") {
-        expandButton.textContent = "拖出范围 · Enter 确认";
-      } else if (phase === "waiting_result" && activeTask && activeTask.mode === "expand") {
-        var expSecs = Math.max(0, Math.floor((Date.now() - activeTask.startedAt) / 1000));
-        expandButton.textContent = (activeTask.stageText || "扩图中") + " · " + expSecs + "s";
+        generateButton.textContent = "拖出范围 · Enter 确认";
+      } else if (phase === "waiting_result" && activeTask && (activeTask.mode === "fill" || activeTask.mode === "expand")) {
+        var genSecs = Math.max(0, Math.floor((Date.now() - activeTask.startedAt) / 1000));
+        var fallbackStage = activeTask.mode === "expand" ? "扩图中" : "生成中";
+        generateButton.textContent = (activeTask.stageText || fallbackStage) + " · " + genSecs + "s";
       } else {
-        expandButton.textContent = "生成式扩展";
+        generateButton.textContent = "创成式填充";
       }
     }
     if (upscaleButton) {
@@ -181,8 +173,7 @@
     phase = nextPhase;
     var locked = phase !== "idle";
 
-    if (fillButton) fillButton.disabled = locked;
-    if (expandButton) expandButton.disabled = locked;
+    if (generateButton) generateButton.disabled = locked;
     if (upscaleButton) upscaleButton.disabled = locked;
     if (scale2xButton) scale2xButton.disabled = locked;
     if (scale4xButton) scale4xButton.disabled = locked;
@@ -380,6 +371,28 @@
         }
       } catch (_pollErr) {}
     }, CONFIG.cropFallbackPollMs || 700);
+  }
+
+  // ─── 统一入口：创成式填充（有选区 → 局部生成/移除；无选区 → 裁剪扩图） ───
+
+  async function handleStartGenerative() {
+    try {
+      ensureHostReady();
+      if (phase !== "idle") return;
+
+      var entry = await hostBridge.evalHost("detectGenerativeEntry", {});
+      if (entry && entry.hasSelection) {
+        await handleStartFill();
+      } else {
+        await handleStartExpand();
+      }
+    } catch (error) {
+      setPhase("idle");
+      var entryErrMsg = toUserFacingError(error, "操作失败，请重试。");
+      setStatus(entryErrMsg, "error");
+      appendLog(entryErrMsg, "error");
+      refreshWorkerStatus();
+    }
   }
 
   // ─── 生成式扩展主流程 ─────────────────────────────────
@@ -1151,8 +1164,7 @@
 
   // ─── 事件绑定与启动 ───────────────────────────────────
 
-  if (fillButton) fillButton.addEventListener("click", handleStartFill);
-  if (expandButton) expandButton.addEventListener("click", handleStartExpand);
+  if (generateButton) generateButton.addEventListener("click", handleStartGenerative);
   if (upscaleButton) upscaleButton.addEventListener("click", handleStartUpscale);
   if (scale2xButton) scale2xButton.addEventListener("click", function () { setUpscaleFactor(2); });
   if (scale4xButton) scale4xButton.addEventListener("click", function () { setUpscaleFactor(4); });
@@ -1164,7 +1176,7 @@
   if (promptInput) {
     promptInput.addEventListener("keydown", function (event) {
       if ((event.ctrlKey || event.metaKey) && event.key === "Enter" && phase === "idle") {
-        handleStartFill();
+        handleStartGenerative();
       }
     });
   }
