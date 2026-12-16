@@ -213,6 +213,7 @@
     // 仅放行明确由设计师本地画布状态导致的可操作提示
     if (/请先在 Photoshop 中打开|请先打开/.test(raw)) return "请先在 Photoshop 中打开图片文档。";
     if (/请先在 Photoshop 中拉出选区/.test(raw)) return "请先在 Photoshop 中拉出选区后再执行局部生成或移除。";
+    if (/全选整张画布无法执行局部填充/.test(raw)) return "全选整张画布无法执行局部填充，请框选需要编辑或移除的局部区域后重试。";
     if (/目标文档已关闭/.test(raw)) return "目标文档已关闭，请重新打开后再试。";
     if (/扩展图层已不存在/.test(raw)) return "当前生成图层已不存在，无法切换变体。";
     if (/请先将模板副本另存为货号文件名/.test(raw)) return "请先将模板副本另存为货号文件名，例如 ABC-123.psd。";

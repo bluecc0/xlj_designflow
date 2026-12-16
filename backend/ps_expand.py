@@ -1706,6 +1706,7 @@ async def create_expand_task(
         try:
             with Image.open(BytesIO(mask_bytes)) as m_img:
                 mask_w, mask_h = m_img.size
+                mask_min, mask_max = m_img.convert("L").getextrema()
         except (UnidentifiedImageError, OSError):
             raise HTTPException(
                 status_code=400,
@@ -1717,6 +1718,22 @@ async def create_expand_task(
                 detail={
                     "error_code": "INVALID_FILL_MASK",
                     "error_message": f"选区蒙版尺寸 {mask_w}x{mask_h} 与原图 {orig_w}x{orig_h} 不一致。",
+                },
+            )
+        if mask_max <= 0:
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "error_code": "INVALID_FILL_MASK",
+                    "error_message": "选区蒙版为空白（未选中任何区域），请先拉出选区后重试。",
+                },
+            )
+        if mask_min >= 255:
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "error_code": "INVALID_FILL_MASK",
+                    "error_message": "全选整张画布无法执行局部填充，请框选需要编辑或移除的局部区域后重试。",
                 },
             )
         mask_filename = "mask.png"
