@@ -122,7 +122,7 @@ from .bfl_outpainting import (
 from .special_compose_full import run_special_full_compose
 from .special_export import SpecialExportSizeError, prepare_special_export_image
 from .compose import get_client, run_compose
-from .config import settings
+from .config import normalize_ps_client_ids, settings
 from .model_routing import get_model_routes, has_free_model_route, routed_chat_completion, routed_chat_stream
 from .agent_skill_loader import build_skill_context, list_agent_skills, load_agent_skill
 from .agent2.memory import list_all_memories
@@ -209,6 +209,7 @@ from .job_store import (
     load_admin_tasks,
     load_skill_usage_stats,
     load_admin_users,
+    list_known_ps_expand_clients,
     update_ai_image_job_cost,
     claim_service_probe,
     complete_service_probe,
@@ -830,7 +831,27 @@ def _public_login_user(user: dict) -> dict:
         "role": user.get("role", "user"),
         "is_test": bool(user.get("is_test", False)),
         "daily_cost_limit_cny": user.get("daily_cost_limit_cny"),
+        "ps_client_ids": list(user.get("ps_client_ids") or []),
     }
+
+
+def _check_ps_client_ids_conflict(users: list[dict], target_user_id: str, client_ids: list[str]) -> None:
+    """防止同一个 PS 扩图设备标识同时绑定给两个不同的项目账号。"""
+    if not client_ids:
+        return
+    wanted = {cid.casefold(): cid for cid in client_ids}
+    for u in users:
+        uid = str(u.get("id") or "").strip()
+        if not uid or uid == target_user_id:
+            continue
+        for existing in normalize_ps_client_ids(u.get("ps_client_ids")):
+            key = existing.casefold()
+            if key in wanted:
+                label = str(u.get("display_name") or u.get("username") or uid).strip()
+                raise HTTPException(
+                    409,
+                    f"设备标识「{wanted[key]}」已绑定到账号「{label}（{uid}）」，请先从原账号移除",
+                )
 
 
 def _is_public_asset_path(path: str) -> bool:
@@ -8141,6 +8162,7 @@ def admin_users(request: Request, include_test: bool = False):
             "role": u.get("role", "user"),
             "is_test": is_test,
             "daily_cost_limit_cny": u.get("daily_cost_limit_cny"),
+            "ps_client_ids": list(u.get("ps_client_ids") or []),
             "today_cost_cny": quota.get("used_cny", 0.0),
             "today_done_cost_cny": quota.get("done_cost_cny", 0.0),
             "today_inflight_cost_cny": quota.get("inflight_cost_cny", 0.0),
@@ -8151,11 +8173,15 @@ def admin_users(request: Request, include_test: bool = False):
             "total_jobs": stats.get("total_jobs", 0),
             "total_special_jobs": stats.get("total_special_jobs", 0),
             "total_ai_images": stats.get("total_ai_images", 0),
+            "total_ps_expand": stats.get("total_ps_expand", 0),
             "total_agent_projects": stats.get("total_agent_projects", 0),
             "total_operations": stats.get("total_operations", 0),
             "last_action": stats.get("last_action"),
         })
-    return {"users": merged}
+    return {
+        "users": merged,
+        "ps_expand_clients": list_known_ps_expand_clients(),
+    }
 
 
 @app.post("/admin/users")
@@ -8169,6 +8195,10 @@ def admin_create_user(request: Request, body: dict):
     password = (body.get("password") or "").strip()
     display_name = (body.get("display_name") or "").strip()
     is_test = bool(body.get("is_test", False))
+    raw_ps_clients = body.get("ps_client_ids")
+    if raw_ps_clients is not None and not isinstance(raw_ps_clients, (list, str)):
+        raise HTTPException(400, "ps_client_ids 必须是字符串数组或逗号分隔字符串")
+    ps_client_ids = normalize_ps_client_ids(raw_ps_clients)
     try:
         daily_cost_limit_cny = normalize_daily_cost_limit(body.get("daily_cost_limit_cny"))
     except ValueError as exc:
@@ -8182,6 +8212,7 @@ def admin_create_user(request: Request, body: dict):
     new_id = username.casefold().replace(" ", "_")
     if any(u["id"] == new_id for u in settings.allowed_login_users):
         raise HTTPException(409, f"用户 {new_id} 已存在")
+    _check_ps_client_ids_conflict(settings.allowed_login_users, new_id, ps_client_ids)
     new_user = {
         "id": new_id,
         "username": username,
@@ -8192,6 +8223,8 @@ def admin_create_user(request: Request, body: dict):
     }
     if daily_cost_limit_cny is not None:
         new_user["daily_cost_limit_cny"] = daily_cost_limit_cny
+    if ps_client_ids:
+        new_user["ps_client_ids"] = ps_client_ids
     settings.save_login_users(list(settings.allowed_login_users) + [new_user])
     sync_user_test_status(new_id, is_test)
     return {"user": _public_login_user(new_user)}
@@ -8209,8 +8242,11 @@ def admin_update_user(request: Request, user_id: str, body: dict):
         raise HTTPException(404, f"用户 {user_id} 不存在")
     updates = {}
     clear_limit = False
+    clear_ps_clients = False
     quota_changed = False
+    ps_clients_changed = False
     old_limit = users[idx].get("daily_cost_limit_cny")
+    old_ps_clients = list(users[idx].get("ps_client_ids") or [])
     if "role" in body and body["role"] in ("admin", "user"):
         updates["role"] = body["role"]
     if "username" in body and body["username"].strip():
@@ -8229,11 +8265,24 @@ def admin_update_user(request: Request, user_id: str, body: dict):
             clear_limit = True
         else:
             updates["daily_cost_limit_cny"] = parsed_limit
-    if not updates and not clear_limit:
-        raise HTTPException(400, "至少需要 role、username、display_name、is_test 或 daily_cost_limit_cny 字段")
+    if "ps_client_ids" in body:
+        raw_ps_clients = body.get("ps_client_ids")
+        if raw_ps_clients is not None and not isinstance(raw_ps_clients, (list, str)):
+            raise HTTPException(400, "ps_client_ids 必须是字符串数组或逗号分隔字符串")
+        parsed_ps_clients = normalize_ps_client_ids(raw_ps_clients)
+        _check_ps_client_ids_conflict(users, user_id, parsed_ps_clients)
+        ps_clients_changed = True
+        if parsed_ps_clients:
+            updates["ps_client_ids"] = parsed_ps_clients
+        else:
+            clear_ps_clients = True
+    if not updates and not clear_limit and not clear_ps_clients:
+        raise HTTPException(400, "至少需要 role、username、display_name、is_test、daily_cost_limit_cny 或 ps_client_ids 字段")
     users[idx].update(updates)
     if clear_limit:
         users[idx].pop("daily_cost_limit_cny", None)
+    if clear_ps_clients:
+        users[idx].pop("ps_client_ids", None)
     settings.save_login_users(users)
     if "is_test" in updates:
         sync_user_test_status(user_id, updates["is_test"])
@@ -8252,6 +8301,21 @@ def admin_update_user(request: Request, user_id: str, body: dict):
             )
         except Exception:
             logger.exception("failed to write user_quota_update operation log")
+    if ps_clients_changed:
+        new_ps_clients = list(users[idx].get("ps_client_ids") or [])
+        try:
+            log_operation(
+                user_id=admin["id"],
+                username=admin.get("username", ""),
+                action="user_ps_clients_update",
+                detail=f"target={user_id} clients={','.join(new_ps_clients) or 'none'}",
+                payload=json.dumps(
+                    {"target_user_id": user_id, "old_ps_client_ids": old_ps_clients, "new_ps_client_ids": new_ps_clients},
+                    ensure_ascii=False,
+                ),
+            )
+        except Exception:
+            logger.exception("failed to write user_ps_clients_update operation log")
     return {"user": _public_login_user(users[idx])}
 
 

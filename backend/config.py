@@ -21,6 +21,64 @@ if _penpot_url_from_env:
     os.environ["PENPOT_BASE_URL"] = str(_penpot_url_from_env)
 
 
+DEFAULT_PS_CLIENT_USER_MAP: dict[str, str] = {
+    "xljsh-05-010010:yc": "operator_a",
+    "xljsh-05-010015:wangping": "wp",
+    "xljsh-05-010002:hfpy": "designer_j",
+    "win-rh1r63ncgba:nijie": "operator_g",
+    "xljsh-05-010008:pf": "designer_l",
+}
+
+
+_GENERIC_OS_USERNAMES: set[str] = {
+    "admin",
+    "administrator",
+    "root",
+    "user",
+    "users",
+    "guest",
+    "default",
+    "owner",
+    "system",
+    "pc",
+    "desktop",
+    "mac",
+    "macbook",
+    "windows",
+}
+
+
+def normalize_ps_client_ids(raw: object) -> list[str]:
+    """规范化 Photoshop 扩图设备标识列表（支持 list 或逗号/换行分隔字符串，忽略大小写去重）。"""
+    if raw is None:
+        return []
+    tokens: list[str] = []
+    if isinstance(raw, str):
+        for part in raw.replace("\r\n", "\n").replace("\r", "\n").replace("，", ",").replace("、", ",").replace("；", ",").replace(";", ",").split("\n"):
+            tokens.extend(part.split(","))
+    elif isinstance(raw, (list, tuple, set)):
+        for item in raw:
+            if isinstance(item, str):
+                tokens.append(item)
+            elif item is not None:
+                tokens.append(str(item))
+    else:
+        return []
+
+    result: list[str] = []
+    seen: set[str] = set()
+    for token in tokens:
+        clean = str(token or "").strip()[:128]
+        if not clean:
+            continue
+        key = clean.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(clean)
+    return result
+
+
 class Settings:
     # Penpot 本地实例
     penpot_base_url: str = os.getenv("PENPOT_BASE_URL", "http://localhost:9001")
@@ -375,6 +433,7 @@ class Settings:
                 password_hash = str(item.get("password_hash", "")).strip()
                 display_name = str(item.get("display_name", "")).strip()
                 is_test = bool(item.get("is_test", False))
+                ps_client_ids = normalize_ps_client_ids(item.get("ps_client_ids"))
                 raw_limit = item.get("daily_cost_limit_cny")
                 daily_cost_limit_cny = None
                 if raw_limit is not None and raw_limit != "" and not isinstance(raw_limit, bool):
@@ -395,6 +454,8 @@ class Settings:
                     }
                     if daily_cost_limit_cny is not None:
                         entry["daily_cost_limit_cny"] = daily_cost_limit_cny
+                    if ps_client_ids:
+                        entry["ps_client_ids"] = ps_client_ids
                     users.append(entry)
         return users or default_users
 
@@ -438,6 +499,98 @@ class Settings:
             for u in getattr(self, "allowed_login_users", [])
             if u.get("is_test")
         }
+
+    def resolve_ps_expand_user(
+        self,
+        client_id: str | None,
+        *,
+        allow_ps_prefix: bool = False,
+    ) -> dict[str, object] | None:
+        """将 Photoshop 扩图的 client_id（如 host:os_user）解析为项目用户。
+
+        匹配优先级（均忽略大小写）：
+        1. login_users.json 中 ps_client_ids 显式完整匹配（如 xljsh-05-010010:yc）
+        2. ps_client_ids 显式匹配冒号后的系统用户名或主机名（不含冒号的条目）
+        3. 内置默认设备映射 DEFAULT_PS_CLIENT_USER_MAP（仅目标账号存在时生效，可被显式绑定覆盖）
+        4. 自动兜底：按完整值或冒号后的系统用户名匹配项目用户的 username / id
+        """
+        raw = str(client_id or "").strip()
+        if allow_ps_prefix and raw.casefold().startswith("ps:"):
+            raw = raw[3:].strip()
+        if not raw:
+            return None
+        raw_key = raw.casefold()
+        if raw_key in {"plugin", "ps-plugin", "unknown"}:
+            return None
+
+        host_key = ""
+        os_user_key = ""
+        if ":" in raw:
+            host_part, os_user_part = raw.split(":", 1)
+            host_key = host_part.strip().casefold()
+            os_user_key = os_user_part.strip().casefold()
+
+        users = [u for u in getattr(self, "allowed_login_users", []) if isinstance(u, dict)]
+        if not users:
+            return None
+
+        def _format(u: dict) -> dict[str, object]:
+            return {
+                "id": str(u.get("id") or "").strip(),
+                "username": str(u.get("username") or "").strip(),
+                "display_name": str(u.get("display_name") or "").strip(),
+                "is_test": bool(u.get("is_test", False)),
+            }
+
+        # 1. 显式完整匹配
+        for u in users:
+            bound = normalize_ps_client_ids(u.get("ps_client_ids"))
+            if any(item.casefold() == raw_key for item in bound):
+                return _format(u)
+
+        # 2. 显式段匹配（不含冒号的绑定项匹配系统用户名优先，其次主机名）
+        if os_user_key:
+            for u in users:
+                bound = normalize_ps_client_ids(u.get("ps_client_ids"))
+                if any(":" not in item and item.casefold() == os_user_key for item in bound):
+                    return _format(u)
+        if host_key:
+            for u in users:
+                bound = normalize_ps_client_ids(u.get("ps_client_ids"))
+                if any(":" not in item and item.casefold() == host_key for item in bound):
+                    return _format(u)
+
+        # 3. 内置默认设备映射（仅当目标账号存在于当前用户列表时生效；随时可被显式绑定覆盖）
+        default_uid = DEFAULT_PS_CLIENT_USER_MAP.get(raw_key)
+        if default_uid:
+            for u in users:
+                if str(u.get("id") or "").strip() == default_uid:
+                    return _format(u)
+
+        # 4. 自动兜底：匹配项目用户的 username / id（非测试且有密码的账号优先）
+        # 跳过常见通用系统用户名（如 Admin / Administrator / User），避免误归并到管理员账号
+        allow_raw_fallback = bool(raw_key) and raw_key not in _GENERIC_OS_USERNAMES
+        allow_os_user_fallback = bool(os_user_key) and os_user_key not in _GENERIC_OS_USERNAMES
+        candidates: list[tuple[int, int, dict]] = []
+        if allow_raw_fallback or allow_os_user_fallback:
+            for idx, u in enumerate(users):
+                uid_key = str(u.get("id") or "").strip().casefold()
+                uname_key = str(u.get("username") or "").strip().casefold()
+                matched_tier: int | None = None
+                if allow_raw_fallback and (raw_key == uid_key or raw_key == uname_key):
+                    matched_tier = 0
+                elif allow_os_user_fallback and (os_user_key == uname_key or os_user_key == uid_key):
+                    matched_tier = 1
+                if matched_tier is not None:
+                    is_test_rank = 1 if u.get("is_test") else 0
+                    no_pwd_rank = 0 if str(u.get("password_hash") or "").strip() else 1
+                    candidates.append((matched_tier * 10 + is_test_rank * 4 + no_pwd_rank * 2, idx, u))
+
+        if candidates:
+            candidates.sort(key=lambda item: (item[0], item[1]))
+            return _format(candidates[0][2])
+
+        return None
 
     def get_user_daily_cost_limit_cny(self, user_id: str | None) -> float | None:
         """返回指定用户的每日费用上限（人民币元），未设置或为空则返回 None（不限制）。"""

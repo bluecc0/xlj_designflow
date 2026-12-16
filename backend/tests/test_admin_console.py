@@ -1118,3 +1118,481 @@ class AdminPsExpandTasksTest(unittest.TestCase):
         cancelled_tasks, cancelled_total = job_store.load_admin_tasks(task_type="ps_expand", status="cancelled")
         self.assertEqual(cancelled_total, 1)
         self.assertEqual(cancelled_tasks[0]["id"], "exp_bulk_0000")
+
+
+class AdminPsExpandUserMappingTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.original_db_path = job_store._DB_PATH
+        self.original_login_users = list(job_store.settings.allowed_login_users)
+        self.original_login_users_path = job_store.settings.login_users_path
+        self.temp_login_users_path = Path(self.temp_dir.name) / "login_users.json"
+
+        initial_users = [
+            {"id": "admin", "username": "admin", "display_name": "管理员", "role": "admin", "is_test": False},
+            {
+                "id": "operator_a",
+                "username": "ccz",
+                "display_name": "余丛",
+                "role": "user",
+                "is_test": False,
+                "ps_client_ids": ["xljsh-05-010010:yc"],
+            },
+            {
+                "id": "designer_f",
+                "username": "zyy",
+                "display_name": "张媛媛",
+                "role": "user",
+                "is_test": False,
+            },
+            {
+                "id": "designer_c",
+                "username": "pf",
+                "display_name": "彭芳·备用",
+                "role": "user",
+                "password_hash": "",
+                "is_test": False,
+            },
+            {
+                "id": "designer_l",
+                "username": "sunshine",
+                "display_name": "彭芳",
+                "role": "admin",
+                "password_hash": "hashed",
+                "is_test": False,
+                "ps_client_ids": ["xljsh-05-010008:pf"],
+            },
+            {
+                "id": "konne",
+                "username": "konne",
+                "display_name": "测试号",
+                "role": "user",
+                "is_test": True,
+                "ps_client_ids": ["qa-box:dev"],
+            },
+        ]
+        self.temp_login_users_path.write_text(json.dumps(initial_users, ensure_ascii=False), encoding="utf-8")
+        job_store.settings.login_users_path = self.temp_login_users_path
+        job_store.settings.reload_login_users()
+
+        job_store._DB_PATH = Path(self.temp_dir.name) / "ps-expand-map.db"
+        job_store.init_db()
+        self.now = time.time()
+
+        with job_store._connect() as conn:
+            conn.executemany(
+                "INSERT INTO users (id, username, username_key, created_at) VALUES (?, ?, ?, ?)",
+                [
+                    ("operator_a", "ccz", "ccz", self.now - 5000),
+                    ("designer_l", "sunshine", "sunshine", self.now - 4000),
+                ],
+            )
+            conn.execute(
+                """
+                INSERT INTO ai_image_jobs
+                  (id, user_id, status, model, prompt, size, error, progress, created_at)
+                VALUES (?, ?, 'done', 'gpt-image-2.6', '春季海报', 'auto', '', 100, ?)
+                """,
+                ("ai-op-a", "operator_a", self.now - 200),
+            )
+            # 模拟历史操作日志（升级前写成了 ps:<client_id>）+ 网页端操作日志
+            conn.executemany(
+                """
+                INSERT INTO operation_logs
+                  (user_id, username, action, detail, payload, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    ("operator_a", "ccz", "ai_image", "web-img", "{}", self.now - 180),
+                    (
+                        "ps:xljsh-05-010010:yc",
+                        "xljsh-05-010010:yc",
+                        "ps_expand",
+                        "task=exp_legacy_yc status=succeeded",
+                        json.dumps({"task_id": "exp_legacy_yc", "client_id": "xljsh-05-010010:yc"}),
+                        self.now - 150,
+                    ),
+                    (
+                        "ps:qa-box:dev",
+                        "qa-box:dev",
+                        "ps_expand",
+                        "task=exp_legacy_test status=succeeded",
+                        json.dumps({"task_id": "exp_legacy_test", "client_id": "qa-box:dev"}),
+                        self.now - 140,
+                    ),
+                ],
+            )
+            conn.commit()
+
+        job_store.upsert_ps_expand_stats_records(
+            [
+                {
+                    "task_id": "exp_yc_1",
+                    "status": "succeeded",
+                    "record_kind": "business",
+                    "client_id": "XLJSH-05-010010:YC",  # 大小写混合，应命中显式绑定 operator_a
+                    "source_width": 1000,
+                    "source_height": 1000,
+                    "target_width": 1600,
+                    "target_height": 1000,
+                    "requested_variants": 3,
+                    "outputs_count": 3,
+                    "duration_ms": 15000,
+                    "created_ts": self.now - 120,
+                    "finished_ts": self.now - 105,
+                    "updated_ts": self.now - 105,
+                },
+                {
+                    "task_id": "exp_zyy_1",
+                    "status": "succeeded",
+                    "record_kind": "business",
+                    "client_id": "XLJSH-05-010012:zyy",  # 未显式绑定，自动匹配 designer_f
+                    "source_width": 800,
+                    "source_height": 800,
+                    "target_width": 1200,
+                    "target_height": 800,
+                    "requested_variants": 3,
+                    "outputs_count": 3,
+                    "duration_ms": 12000,
+                    "created_ts": self.now - 100,
+                    "finished_ts": self.now - 88,
+                    "updated_ts": self.now - 88,
+                },
+                {
+                    "task_id": "exp_pf_1",
+                    "status": "succeeded",
+                    "record_kind": "business",
+                    "client_id": "xljsh-05-010008:pf",  # 显式绑定到 designer_l，不能被 designer_c(pf) 抢走
+                    "source_width": 900,
+                    "source_height": 900,
+                    "target_width": 1200,
+                    "target_height": 900,
+                    "requested_variants": 3,
+                    "outputs_count": 3,
+                    "duration_ms": 10000,
+                    "created_ts": self.now - 90,
+                    "finished_ts": self.now - 80,
+                    "updated_ts": self.now - 80,
+                },
+                {
+                    "task_id": "exp_unknown_1",
+                    "status": "succeeded",
+                    "record_kind": "business",
+                    "client_id": "xuduoMacBook.local:xuduo",  # 无匹配项目账号，保留原始值
+                    "source_width": 600,
+                    "source_height": 600,
+                    "target_width": 900,
+                    "target_height": 600,
+                    "requested_variants": 3,
+                    "outputs_count": 3,
+                    "duration_ms": 9000,
+                    "created_ts": self.now - 80,
+                    "finished_ts": self.now - 71,
+                    "updated_ts": self.now - 71,
+                },
+                {
+                    "task_id": "exp_bound_test_1",
+                    "status": "succeeded",
+                    "record_kind": "business",
+                    "client_id": "qa-box:dev",  # 绑定到测试账号 konne，应自动归类为 test 并排除出业务统计
+                    "source_width": 500,
+                    "source_height": 500,
+                    "target_width": 700,
+                    "target_height": 500,
+                    "requested_variants": 3,
+                    "outputs_count": 3,
+                    "duration_ms": 8000,
+                    "created_ts": self.now - 70,
+                    "finished_ts": self.now - 62,
+                    "updated_ts": self.now - 62,
+                },
+            ]
+        )
+
+    def tearDown(self) -> None:
+        job_store._DB_PATH = self.original_db_path
+        job_store.settings.login_users_path = self.original_login_users_path
+        job_store.settings.allowed_login_users = self.original_login_users
+        self.temp_dir.cleanup()
+
+    def test_tasks_and_detail_resolve_project_user_and_preserve_raw_client_id(self) -> None:
+        tasks, total = job_store.load_admin_tasks(task_type="ps_expand")
+        # 5 条中 qa-box:dev 属于测试账号，被默认过滤，剩 4 条业务任务
+        self.assertEqual(total, 4)
+        by_id = {t["id"]: t for t in tasks}
+        self.assertNotIn("exp_bound_test_1", by_id)
+
+        self.assertEqual(by_id["exp_yc_1"]["user_id"], "operator_a")
+        self.assertEqual(by_id["exp_yc_1"]["username"], "ccz")
+        self.assertEqual(by_id["exp_yc_1"]["display_name"], "余丛")
+        self.assertEqual(by_id["exp_yc_1"]["client_id"], "XLJSH-05-010010:YC")
+
+        # 未在 users 表登录过的 designer_f 也能正确拿到 username 和 display_name
+        self.assertEqual(by_id["exp_zyy_1"]["user_id"], "designer_f")
+        self.assertEqual(by_id["exp_zyy_1"]["username"], "zyy")
+        self.assertEqual(by_id["exp_zyy_1"]["display_name"], "张媛媛")
+
+        # 显式绑定优先于 username 自动匹配：pf 归主号 designer_l（彭芳）而非 designer_c（彭芳·备用）
+        self.assertEqual(by_id["exp_pf_1"]["user_id"], "designer_l")
+        self.assertEqual(by_id["exp_pf_1"]["username"], "sunshine")
+        self.assertEqual(by_id["exp_pf_1"]["display_name"], "彭芳")
+
+        # 未映射设备安全保留原始值
+        self.assertEqual(by_id["exp_unknown_1"]["user_id"], "xuduoMacBook.local:xuduo")
+        self.assertEqual(by_id["exp_unknown_1"]["display_name"], "")
+
+        # 按项目 user_id 筛选应同时命中网页 AI 生图和 PS 扩图
+        op_tasks, op_total = job_store.load_admin_tasks(user_id="operator_a")
+        self.assertEqual(op_total, 2)
+        self.assertEqual({t["id"] for t in op_tasks}, {"ai-op-a", "exp_yc_1"})
+
+        # 搜索真实姓名与原始计算机名均可命中
+        by_name, name_total = job_store.load_admin_tasks(search="张媛媛")
+        self.assertEqual(name_total, 1)
+        self.assertEqual(by_name[0]["id"], "exp_zyy_1")
+        by_host, host_total = job_store.load_admin_tasks(search="010008")
+        self.assertEqual(host_total, 1)
+        self.assertEqual(by_host[0]["id"], "exp_pf_1")
+
+        # 任务详情同样解析项目用户，同时在 request.client_id 保留原始设备标识
+        detail = job_store.load_admin_task_detail("ps_expand", "exp_pf_1")
+        self.assertIsNotNone(detail)
+        self.assertEqual(detail["user_id"], "designer_l")
+        self.assertEqual(detail["username"], "sunshine")
+        self.assertEqual(detail["display_name"], "彭芳")
+        self.assertEqual(detail["request"]["client_id"], "xljsh-05-010008:pf")
+
+    def test_overview_dedupes_active_users_and_merges_ranking_and_ps_expand_clients(self) -> None:
+        with patch("backend.job_store.time.time", return_value=self.now):
+            overview = job_store.load_admin_overview(24)
+
+        # 活跃用户：operator_a（网页+历史ps日志+新ps日志合并为1）、designer_f、designer_l、xuduoMacBook.local:xuduo = 4 人
+        # 测试账号 qa-box:dev 被排除
+        self.assertEqual(overview["active_users"], 4)
+
+        ranking_by_uid = {item["user_id"]: item for item in overview["user_ranking"]}
+        self.assertIn("operator_a", ranking_by_uid)
+        self.assertEqual(ranking_by_uid["operator_a"]["image_count"], 1)
+        self.assertEqual(ranking_by_uid["operator_a"]["ps_expand_count"], 1)
+        self.assertEqual(ranking_by_uid["operator_a"]["display_name"], "余丛")
+        # 仅有 PS 扩图的成员也会展示在排行中
+        self.assertEqual(ranking_by_uid["designer_f"]["ps_expand_count"], 1)
+        self.assertEqual(ranking_by_uid["designer_l"]["display_name"], "彭芳")
+
+        ps_clients = {item["user_id"]: item for item in overview["ps_expand"]["by_client"]}
+        self.assertEqual(ps_clients["operator_a"]["display_name"], "余丛")
+        self.assertTrue(ps_clients["operator_a"]["mapped"])
+        self.assertEqual(ps_clients["designer_l"]["username"], "sunshine")
+        self.assertFalse(ps_clients["xuduoMacBook.local:xuduo"]["mapped"])
+        self.assertEqual(overview["ps_expand"]["total"], 4)
+        self.assertEqual(overview["ps_expand"]["test"]["total"], 1)
+
+    def test_operation_logs_unify_legacy_and_new_ps_expand_entries(self) -> None:
+        # 筛选 operator_a 应同时包含网页 ai_image、历史 ps:xljsh-05-010010:yc 与新写入的 exp_yc_1
+        logs = job_store.load_operation_logs(user_id="operator_a")
+        count = job_store.count_operation_logs(user_id="operator_a")
+        self.assertEqual(count, 3)
+        self.assertEqual(len(logs), 3)
+        for item in logs:
+            self.assertEqual(item["user_id"], "operator_a")
+            self.assertEqual(item["username"], "ccz")
+            self.assertEqual(item["display_name"], "余丛")
+
+        # 默认列表应排除映射到测试账号的 ps:qa-box:dev 历史日志
+        all_logs = job_store.load_operation_logs(limit=50)
+        all_count = job_store.count_operation_logs()
+        self.assertEqual(all_count, len(all_logs))
+        self.assertFalse(any(item.get("client_id") == "qa-box:dev" for item in all_logs))
+
+    def test_admin_users_api_supports_ps_client_binding_and_conflict_check(self) -> None:
+        with patch.object(main, "_current_user", return_value={"id": "admin", "username": "admin", "role": "admin"}):
+            resp = main.admin_users(object(), include_test=False)
+            users_by_id = {u["id"]: u for u in resp["users"]}
+            self.assertEqual(users_by_id["operator_a"]["total_ps_expand"], 1)
+            self.assertEqual(users_by_id["operator_a"]["ps_client_ids"], ["xljsh-05-010010:yc"])
+            self.assertEqual(users_by_id["designer_f"]["total_ps_expand"], 1)
+            self.assertEqual(users_by_id["designer_l"]["total_ps_expand"], 1)
+
+            clients_by_id = {c["client_id"]: c for c in resp["ps_expand_clients"]}
+            self.assertEqual(clients_by_id["XLJSH-05-010010:YC"]["match_source"], "explicit")
+            self.assertEqual(clients_by_id["XLJSH-05-010012:zyy"]["match_source"], "auto")
+            self.assertEqual(clients_by_id["xuduoMacBook.local:xuduo"]["match_source"], "unmapped")
+
+            # 把已被 operator_a 绑定的设备绑给 designer_f 应报 409 冲突
+            with self.assertRaises(HTTPException) as ctx:
+                main.admin_update_user(object(), "designer_f", {"ps_client_ids": ["XLJSH-05-010010:YC"]})
+            self.assertEqual(ctx.exception.status_code, 409)
+
+            # 把未映射的 xuduoMacBook.local:xuduo 绑定给 designer_f，历史统计立即生效
+            updated = main.admin_update_user(
+                object(),
+                "designer_f",
+                {"ps_client_ids": ["xuduoMacBook.local:xuduo"]},
+            )
+            self.assertEqual(updated["user"]["ps_client_ids"], ["xuduoMacBook.local:xuduo"])
+
+        tasks, total = job_store.load_admin_tasks(task_type="ps_expand", user_id="designer_f")
+        self.assertEqual(total, 2)
+        self.assertEqual({t["id"] for t in tasks}, {"exp_zyy_1", "exp_unknown_1"})
+
+    def test_builtin_default_ps_client_map_works_without_config_and_can_be_overridden(self) -> None:
+        # 即使 login_users.json 里完全没有配置 ps_client_ids，这 5 台已知设备也能直接映射
+        bare_users = [
+            {"id": "operator_a", "username": "ccz", "display_name": "余丛", "role": "user"},
+            {"id": "wp", "username": "wp", "display_name": "王屏", "role": "user"},
+            {"id": "designer_j", "username": "hf", "display_name": "皇甫", "role": "user"},
+            {"id": "operator_g", "username": "nj", "display_name": "倪杰", "role": "user"},
+            {"id": "designer_c", "username": "pf", "display_name": "彭芳·备用", "role": "user"},
+            {"id": "designer_l", "username": "sunshine", "display_name": "彭芳", "role": "admin"},
+        ]
+        job_store.settings.allowed_login_users = bare_users
+
+        self.assertEqual(job_store.settings.resolve_ps_expand_user("xljsh-05-010010:yc")["id"], "operator_a")
+        self.assertEqual(job_store.settings.resolve_ps_expand_user("XLJSH-05-010015:wangping")["id"], "wp")
+        self.assertEqual(job_store.settings.resolve_ps_expand_user("xljsh-05-010002:hfpy")["id"], "designer_j")
+        self.assertEqual(job_store.settings.resolve_ps_expand_user("WIN-RH1R63NCGBA:nijie")["id"], "operator_g")
+        self.assertEqual(job_store.settings.resolve_ps_expand_user("xljsh-05-010008:pf")["id"], "designer_l")
+
+        # 显式绑定到其他账号时，应覆盖内置默认映射
+        bare_users[0]["ps_client_ids"] = ["xljsh-05-010008:pf"]
+        self.assertEqual(job_store.settings.resolve_ps_expand_user("xljsh-05-010008:pf")["id"], "operator_a")
+
+    def test_rebinding_ps_client_migrates_operation_logs_users_and_overview_immediately(self) -> None:
+        # 新写入的 ps_expand 操作日志应保留原始 ps:<client_id>，以便改绑后实时迁移
+        with job_store._connect() as conn:
+            raw_uids = [
+                r["user_id"]
+                for r in conn.execute(
+                    "SELECT user_id FROM operation_logs WHERE action = 'ps_expand' AND detail LIKE 'task=exp_yc_1 %'"
+                ).fetchall()
+            ]
+        self.assertEqual(raw_uids, ["ps:XLJSH-05-010010:YC"])
+
+        # 把 xljsh-05-010010:yc 从 operator_a 改绑到 designer_f
+        with patch.object(main, "_current_user", return_value={"id": "admin", "username": "admin", "role": "admin"}):
+            main.admin_update_user(object(), "operator_a", {"ps_client_ids": []})
+            main.admin_update_user(object(), "designer_f", {"ps_client_ids": ["xljsh-05-010010:yc"]})
+
+        # 旧账号 operator_a 仅剩自己的网页 ai_image 日志，不再带出改绑后的 PS 扩图日志
+        op_logs = job_store.load_operation_logs(user_id="operator_a")
+        self.assertEqual(job_store.count_operation_logs(user_id="operator_a"), 1)
+        self.assertEqual([item["action"] for item in op_logs], ["ai_image"])
+
+        # 新账号 designer_f 立刻拿到原有 zy + 迁移过来的 2 条 yc 日志（历史 legacy + 新写入 exp_yc_1）
+        df_logs = job_store.load_operation_logs(user_id="designer_f")
+        self.assertEqual(job_store.count_operation_logs(user_id="designer_f"), 3)
+        self.assertTrue(all(item["user_id"] == "designer_f" and item["display_name"] == "张媛媛" for item in df_logs))
+
+        users_by_id = {u["id"]: u for u in job_store.load_admin_users()}
+        self.assertEqual(users_by_id["operator_a"]["total_operations"], 1)
+        self.assertEqual(users_by_id["operator_a"]["total_ps_expand"], 0)
+        self.assertEqual(users_by_id["designer_f"]["total_operations"], 3)
+        self.assertEqual(users_by_id["designer_f"]["total_ps_expand"], 2)
+
+        # 再将设备改绑给测试账号 konne，所有正式统计与活跃用户均即时排除该设备
+        with patch.object(main, "_current_user", return_value={"id": "admin", "username": "admin", "role": "admin"}):
+            main.admin_update_user(object(), "designer_f", {"ps_client_ids": []})
+            main.admin_update_user(object(), "konne", {"ps_client_ids": ["qa-box:dev", "xljsh-05-010010:yc"]})
+
+        self.assertEqual(job_store.count_operation_logs(user_id="designer_f"), 1)
+        all_logs = job_store.load_operation_logs(limit=50)
+        self.assertFalse(any((item.get("client_id") or "").casefold() == "xljsh-05-010010:yc" for item in all_logs))
+        with patch("backend.job_store.time.time", return_value=self.now):
+            overview = job_store.load_admin_overview(24)
+        self.assertEqual(overview["ps_expand"]["total"], 3)
+        self.assertEqual(overview["ps_expand"]["test"]["total"], 2)
+
+    def test_generic_os_usernames_do_not_auto_match_admin_but_allow_explicit_binding(self) -> None:
+        # 常见 Windows 通用系统用户名不得在 Tier 4 自动误匹配到 admin 管理员账号
+        for cid in ("DESKTOP-001:Admin", "WIN-PC:Administrator", "LAPTOP-01:user", "admin"):
+            self.assertIsNone(job_store.settings.resolve_ps_expand_user(cid))
+
+        # 显式绑定后可以正常归属到指定项目账号
+        with patch.object(main, "_current_user", return_value={"id": "admin", "username": "admin", "role": "admin"}):
+            main.admin_update_user(object(), "designer_f", {"ps_client_ids": ["DESKTOP-001:Admin"]})
+        resolved = job_store.settings.resolve_ps_expand_user("desktop-001:admin")
+        self.assertIsNotNone(resolved)
+        self.assertEqual(resolved["id"], "designer_f")
+
+    def test_post_and_put_admin_users_ps_client_validation_conflict_and_clear(self) -> None:
+        with patch.object(main, "_current_user", return_value={"id": "admin", "username": "admin", "role": "admin"}):
+            # POST 非法类型 ps_client_ids 返回 400
+            with self.assertRaises(HTTPException) as bad_ctx:
+                main.admin_create_user(
+                    object(),
+                    {"username": "newbie", "password": "secret", "ps_client_ids": {"bad": 1}},
+                )
+            self.assertEqual(bad_ctx.exception.status_code, 400)
+
+            # POST 跨账号冲突返回 409
+            with self.assertRaises(HTTPException) as conflict_ctx:
+                main.admin_create_user(
+                    object(),
+                    {"username": "newbie", "password": "secret", "ps_client_ids": ["XLJSH-05-010010:YC"]},
+                )
+            self.assertEqual(conflict_ctx.exception.status_code, 409)
+
+            # PUT 传入空数组可清空绑定并持久化
+            cleared = main.admin_update_user(object(), "operator_a", {"ps_client_ids": []})
+            self.assertEqual(cleared["user"]["ps_client_ids"], [])
+            persisted = json.loads(self.temp_login_users_path.read_text(encoding="utf-8"))
+            op_entry = next(u for u in persisted if u["id"] == "operator_a")
+            self.assertNotIn("ps_client_ids", op_entry)
+
+    def test_unsynced_local_expand_tasks_map_user_and_filter_test_accounts(self) -> None:
+        with job_store._connect() as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS expand_tasks (
+                    task_id TEXT PRIMARY KEY,
+                    status TEXT NOT NULL,
+                    stage TEXT DEFAULT '',
+                    client_id TEXT DEFAULT '',
+                    client_request_id TEXT DEFAULT '',
+                    worker_id TEXT DEFAULT '',
+                    input_filename TEXT NOT NULL,
+                    spec_json TEXT NOT NULL,
+                    outputs_json TEXT DEFAULT '[]',
+                    requested_variants INTEGER DEFAULT 3,
+                    variants_complete INTEGER DEFAULT 1,
+                    variant_warning TEXT DEFAULT '',
+                    error_code TEXT,
+                    error_message TEXT,
+                    duration_ms INTEGER,
+                    created_at TEXT NOT NULL,
+                    started_at REAL,
+                    finished_at TEXT,
+                    updated_ts REAL NOT NULL
+                )
+                """
+            )
+            now_iso = datetime.now().astimezone().isoformat(timespec="seconds")
+            spec_json = '{"source_width": 800, "source_height": 800, "target_width": 1200, "target_height": 800}'
+            conn.executemany(
+                """
+                INSERT INTO expand_tasks (
+                    task_id, status, stage, client_id, client_request_id, worker_id,
+                    input_filename, spec_json, outputs_json, requested_variants,
+                    created_at, updated_ts
+                ) VALUES (?, 'processing', 'generating', ?, ?, 'worker-ps-01', 'in.png', ?, '[]', 3, ?, ?)
+                """,
+                [
+                    ("exp_local_yc", "xljsh-05-010010:yc", "req-local-yc", spec_json, now_iso, self.now),
+                    ("exp_local_test_bound", "qa-box:dev", "req-local-test", spec_json, now_iso, self.now),
+                ],
+            )
+            conn.commit()
+
+        active_tasks, active_total = job_store.load_admin_tasks(task_type="ps_expand", status="active")
+        self.assertEqual(active_total, 1)
+        self.assertEqual(active_tasks[0]["id"], "exp_local_yc")
+        self.assertEqual(active_tasks[0]["user_id"], "operator_a")
+        self.assertEqual(active_tasks[0]["display_name"], "余丛")
+        self.assertEqual(active_tasks[0]["client_id"], "xljsh-05-010010:yc")
+
+        op_tasks, op_total = job_store.load_admin_tasks(task_type="ps_expand", user_id="operator_a")
+        self.assertEqual(op_total, 2)
+        self.assertEqual({t["id"] for t in op_tasks}, {"exp_yc_1", "exp_local_yc"})
+
+
+

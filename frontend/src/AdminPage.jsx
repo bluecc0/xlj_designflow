@@ -16,6 +16,7 @@ const ADMIN_ACTIONS = {
   grid_promotional: ['智能铺货', '#4f46c8'],
   admin_alert_acknowledge: ['确认异常', '#bd741d'],
   user_quota_update: ['调整每日限额', '#0f766e'],
+  user_ps_clients_update: ['绑定 PS 设备', '#0d9488'],
   skill_upload: ['上传技能', '#0f8b78'],
   skill_delete: ['删除技能', '#d64545'],
 };
@@ -685,14 +686,22 @@ function AdminUserRanking({ items, hours }) {
       {ranking.length ? (
         <div className="df-admin-ranking df-admin-scroll-y">
           {ranking.map(function(item, index) {
+            var imgCount = Number(item.image_count || 0);
+            var expandCount = Number(item.ps_expand_count || 0);
+            var showExpandPrimary = imgCount === 0 && expandCount > 0;
             return (
               <div className="df-admin-rankrow" key={item.user_id}>
                 <span className="df-admin-rankno">{String(index + 1).padStart(2, '0')}</span>
                 <div>
                   <div className="df-admin-rankname">{adminUserLabel(item)}</div>
-                  <div className="df-admin-rankmeta">{item.username || item.user_id} · 合成 {item.compose_count || 0}</div>
+                  <div className="df-admin-rankmeta">
+                    {item.username || item.user_id} · 合成 {item.compose_count || 0} · 扩图 {expandCount}
+                  </div>
                 </div>
-                <strong className="df-admin-rankvalue">{item.image_count || 0}<span className="df-admin-rankunit">次</span></strong>
+                <strong className="df-admin-rankvalue">
+                  {showExpandPrimary ? expandCount : imgCount}
+                  <span className="df-admin-rankunit">{showExpandPrimary ? '扩图' : '次'}</span>
+                </strong>
               </div>
             );
           })}
@@ -878,12 +887,170 @@ function AdminQuotaModal({ item, busy, serverError, onClose, onSave }) {
   );
 }
 
-function AdminUserManagement({ currentUser, users, onReload, showTestUsers, onToggleShowTest }) {
+function parsePsClientIdsText(text) {
+  var parts = String(text || '').replace(/\r\n/g, '\n').replace(/[，、；;]/g, ',').split(/[\n,]+/);
+  var result = [];
+  var seen = {};
+  parts.forEach(function(p) {
+    var clean = String(p || '').trim().slice(0, 128);
+    if (!clean) return;
+    var key = clean.toLowerCase();
+    if (seen[key]) return;
+    seen[key] = true;
+    result.push(clean);
+  });
+  return result;
+}
+
+function AdminPsClientsModal({ item, knownClients, busy, serverError, onClose, onSave }) {
+  var initialList = Array.isArray(item && item.ps_client_ids) ? item.ps_client_ids : [];
+  var [raw, setRaw] = React.useState(initialList.join('\n'));
+  var [localErr, setLocalErr] = React.useState('');
+
+  React.useEffect(function() {
+    var onKey = function(e) {
+      if (e.key === 'Escape' && !busy) onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return function() { window.removeEventListener('keydown', onKey); };
+  }, [busy, onClose]);
+
+  if (!item) return null;
+
+  var selectedList = parsePsClientIdsText(raw);
+  var selectedSet = {};
+  selectedList.forEach(function(cid) { selectedSet[cid.toLowerCase()] = true; });
+
+  var toggleClient = function(clientId) {
+    if (busy) return;
+    var key = String(clientId || '').trim().toLowerCase();
+    if (!key) return;
+    var next;
+    if (selectedSet[key]) {
+      next = selectedList.filter(function(c) { return c.toLowerCase() !== key; });
+    } else {
+      next = selectedList.concat([clientId]);
+    }
+    setRaw(next.join('\n'));
+    setLocalErr('');
+  };
+
+  var submit = function(e) {
+    if (e) e.preventDefault();
+    if (busy) return;
+    setLocalErr('');
+    onSave(item, parsePsClientIdsText(raw));
+  };
+
+  var candidates = Array.isArray(knownClients) ? knownClients : [];
+
+  return (
+    <div className="df-admin-modalmask" onMouseDown={function(e) { if (e.target === e.currentTarget && !busy) onClose(); }}>
+      <form className="df-admin-modal" style={{ width: 490 }} role="dialog" aria-modal="true" aria-label="绑定 Photoshop 扩图设备" noValidate onSubmit={submit}>
+        <div className="df-admin-modalhead">
+          <span className="df-admin-modaltitle">绑定 Photoshop 扩图设备</span>
+          <button type="button" className="df-admin-modalclose" disabled={busy} onClick={onClose} aria-label="关闭">×</button>
+        </div>
+        <div className="df-admin-modalbody">
+          <div className="df-admin-quotauser">
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+              <div>
+                <div style={{ fontSize: 13, fontWeight: 600, color: 'var(--admin-ink)' }}>{adminUserLabel(item)}</div>
+                <div style={{ fontSize: 11, color: 'var(--admin-muted)', marginTop: 2 }}>{item.username} · {item.id}</div>
+              </div>
+              <div style={{ textAlign: 'right' }}>
+                <div style={{ fontSize: 11, color: 'var(--admin-muted)' }}>已绑定设备 / 累计扩图</div>
+                <div style={{ fontSize: 13, fontWeight: 600, marginTop: 2, color: 'var(--admin-ink)' }}>
+                  {selectedList.length} 台 · {item.total_ps_expand || 0} 次
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div>
+            <label style={{ display: 'block', fontSize: 12, fontWeight: 600, color: 'var(--admin-ink)', marginBottom: 6 }}>
+              设备标识列表（每行一个或用逗号分隔）
+            </label>
+            <textarea
+              className="df-admin-control"
+              rows={3}
+              disabled={busy}
+              value={raw}
+              placeholder="例如：xljsh-05-010010:yc"
+              onChange={function(e) { setRaw(e.target.value); setLocalErr(''); }}
+              style={{
+                width: '100%',
+                height: 'auto',
+                padding: '8px 10px',
+                lineHeight: 1.55,
+                resize: 'vertical',
+                fontFamily: '"JetBrains Mono", monospace',
+                fontSize: 11,
+              }}
+            />
+          </div>
+
+          {candidates.length ? (
+            <div>
+              <div style={{ fontSize: 11, color: 'var(--admin-muted)', marginBottom: 6 }}>
+                近期出现过的 PS 扩图设备（点击快速加入 / 移除）
+              </div>
+              <div className="df-admin-quotachips" style={{ maxHeight: 150, overflowY: 'auto' }}>
+                {candidates.map(function(c) {
+                  var cid = c.client_id;
+                  var active = !!selectedSet[cid.toLowerCase()];
+                  var boundOther = c.match_source === 'explicit' && c.user_id && c.user_id !== item.id;
+                  var tag = '';
+                  if (boundOther) {
+                    tag = ' · 已绑:' + (c.display_name || c.username || c.user_id);
+                  } else if (c.match_source === 'auto' && c.user_id) {
+                    tag = c.user_id === item.id ? ' · 自动匹配' : (' · 自动:' + (c.display_name || c.username || c.user_id));
+                  }
+                  return (
+                    <button
+                      key={cid}
+                      type="button"
+                      disabled={busy || boundOther}
+                      title={cid + '（共 ' + (c.count || 0) + ' 次）' + tag}
+                      className={'df-admin-quotachip' + (active ? ' is-active' : '')}
+                      style={boundOther ? { opacity: 0.45, cursor: 'not-allowed', fontFamily: '"JetBrains Mono", monospace', fontSize: 10.5 } : { fontFamily: '"JetBrains Mono", monospace', fontSize: 10.5 }}
+                      onClick={function() { toggleClient(cid); }}
+                    >
+                      {cid} ({c.count || 0}){tag}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          ) : null}
+
+          {(localErr || serverError) ? <div className="df-admin-error" style={{ margin: 0 }}>{localErr || serverError}</div> : null}
+
+          <div className="df-admin-quotahint">
+            • 支持完整设备标识（如 <span className="df-admin-mono">xljsh-05-010010:yc</span>）或系统用户名/主机名，忽略大小写。<br/>
+            • 保存后立即生效，历史与新增 PS 扩图统计（任务中心、操作日志、运营概览）会自动归并到此账号。<br/>
+            • 未显式绑定的设备会默认按冒号后的系统用户名自动匹配登录用户名。
+          </div>
+        </div>
+        <div className="df-admin-modalfoot">
+          <button type="button" className="df-admin-control" disabled={busy} onClick={onClose}>取消</button>
+          <button type="submit" className="df-admin-control df-admin-primary" disabled={busy}>
+            {busy ? '保存中…' : '保存绑定'}
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+}
+
+function AdminUserManagement({ currentUser, users, psExpandClients, onReload, showTestUsers, onToggleShowTest }) {
   var [form, setForm] = React.useState({ username: '', displayName: '', role: 'user', password: '', isTest: false, dailyLimit: '' });
   var [busy, setBusy] = React.useState(false);
   var [error, setError] = React.useState('');
   var [quotaModalUser, setQuotaModalUser] = React.useState(null);
   var [quotaModalError, setQuotaModalError] = React.useState('');
+  var [psClientModalUser, setPsClientModalUser] = React.useState(null);
+  var [psClientModalError, setPsClientModalError] = React.useState('');
 
   var createUser = function() {
     if (!form.username.trim() || !form.password.trim() || busy) return;
@@ -986,6 +1153,36 @@ function AdminUserManagement({ currentUser, users, onReload, showTestUsers, onTo
       .finally(function() { setBusy(false); });
   };
 
+  var openPsClientsModal = function(item) {
+    if (busy) return;
+    setError('');
+    setPsClientModalError('');
+    setPsClientModalUser(item);
+  };
+
+  var savePsClients = function(item, clientIds) {
+    if (busy) return;
+    setBusy(true); setError(''); setPsClientModalError('');
+    window.API.updateAdminUser(item.id, { ps_client_ids: clientIds })
+      .then(function() {
+        setPsClientModalUser(null);
+        setPsClientModalError('');
+        window.dfToast(
+          clientIds.length
+            ? '已为「' + adminUserLabel(item) + '」绑定 ' + clientIds.length + ' 台 PS 扩图设备'
+            : '已清空「' + adminUserLabel(item) + '」的 PS 设备绑定',
+          { tone: 'ok' }
+        );
+        return onReload();
+      })
+      .catch(function(err) {
+        var msg = (err && err.message) || 'PS 设备绑定更新失败';
+        setPsClientModalError(msg);
+        setError(msg);
+      })
+      .finally(function() { setBusy(false); });
+  };
+
   var deleteUser = function(item) {
     if (busy || item.id === currentUser.id) return;
     window.dfConfirm({ title: '删除用户', message: '删除用户「' + adminUserLabel(item) + '」？该操作不会删除其历史任务。', confirmText: '删除', danger: true }).then(function(ok) {
@@ -998,9 +1195,23 @@ function AdminUserManagement({ currentUser, users, onReload, showTestUsers, onTo
     });
   };
 
+  var unmappedPsClients = (psExpandClients || []).filter(function(c) { return !c.mapped; });
+
   return (
     <div>
       {error ? <div className="df-admin-error">{error}</div> : null}
+      {unmappedPsClients.length ? (
+        <div className="df-admin-alert" style={{ marginBottom: 10 }}>
+          <span className="df-admin-alertdot" />
+          <span>
+            发现 {unmappedPsClients.length} 台未匹配项目账号的 PS 扩图设备：
+            <strong className="df-admin-mono" style={{ marginLeft: 4 }}>
+              {unmappedPsClients.map(function(c) { return c.client_id + ' (' + c.count + '次)'; }).join('、')}
+            </strong>
+            ，可在下方对应成员行点击「PS 设备」完成绑定。
+          </span>
+        </div>
+      ) : null}
       <div className="df-admin-card">
         <div className="df-admin-cardhead">
           <span className="df-admin-cardtitle">账号与权限</span>
@@ -1035,7 +1246,7 @@ function AdminUserManagement({ currentUser, users, onReload, showTestUsers, onTo
         </div>
         <div className="df-admin-tablewrap">
           <table className="df-admin-table">
-            <thead><tr><th>展示名称</th><th>角色 / 标记</th><th>今日用量 / 每日限额</th><th>任务</th><th>AI 生图</th><th>最近活动</th><th>加入时间</th><th>操作</th></tr></thead>
+            <thead><tr><th>展示名称</th><th>角色 / 标记</th><th>今日用量 / 每日限额</th><th>任务</th><th>AI 生图</th><th>PS 扩图</th><th>最近活动</th><th>加入时间</th><th>操作</th></tr></thead>
             <tbody>
               {users.map(function(item) {
                 var isSelf = item.id === currentUser.id;
@@ -1045,11 +1256,17 @@ function AdminUserManagement({ currentUser, users, onReload, showTestUsers, onTo
                 var exceeded = !!item.today_quota_exceeded;
                 var pct = hasLimit ? Math.min(100, Number(item.today_usage_pct || 0)) : 0;
                 var barColor = exceeded ? '#dc2626' : (pct >= 80 ? '#d97706' : '#0f766e');
+                var boundClients = Array.isArray(item.ps_client_ids) ? item.ps_client_ids : [];
                 return (
                   <tr key={item.id}>
                     <td className="df-admin-useridentity">
                       <strong>{adminUserLabel(item)}{isSelf ? ' · 当前' : ''}</strong>
                       <span>{item.username} · {item.id}</span>
+                      {boundClients.length ? (
+                        <span style={{ color: '#0f766e' }} title={'已绑定 PS 设备：' + boundClients.join(', ')}>
+                          PS: {boundClients.join(', ')}
+                        </span>
+                      ) : null}
                     </td>
                     <td>
                       {item.role === 'admin' ? '管理员' : '普通用户'}
@@ -1077,9 +1294,11 @@ function AdminUserManagement({ currentUser, users, onReload, showTestUsers, onTo
                     </td>
                     <td>{item.total_jobs || 0}</td>
                     <td>{item.total_ai_images || 0}</td>
+                    <td>{item.total_ps_expand || 0}</td>
                     <td className="df-admin-muted df-admin-nowrap">{item.last_action ? adminActionMeta(item.last_action.action)[0] + ' · ' + adminFormatTime(item.last_action.created_at) : '-'}</td>
                     <td className="df-admin-muted df-admin-nowrap">{adminFormatTime(item.created_at)}</td>
                     <td className="df-admin-actions">
+                      <button className="df-admin-linkbutton" disabled={busy} onClick={function() { openPsClientsModal(item); }}>PS 设备</button>
                       <button className="df-admin-linkbutton" disabled={busy} onClick={function() { openDailyLimitModal(item); }}>设限额</button>
                       <button className="df-admin-linkbutton" disabled={busy} onClick={function() { updateDisplayName(item); }}>编辑名称</button>
                       <button className="df-admin-linkbutton" disabled={isSelf || busy} onClick={function() { toggleTestStatus(item); }}>{item.is_test ? '设为正常' : '设为测试'}</button>
@@ -1101,6 +1320,16 @@ function AdminUserManagement({ currentUser, users, onReload, showTestUsers, onTo
           serverError={quotaModalError}
           onClose={function() { setQuotaModalUser(null); setQuotaModalError(''); }}
           onSave={saveDailyLimit}
+        />
+      ) : null}
+      {psClientModalUser ? (
+        <AdminPsClientsModal
+          item={psClientModalUser}
+          knownClients={psExpandClients}
+          busy={busy}
+          serverError={psClientModalError}
+          onClose={function() { setPsClientModalUser(null); setPsClientModalError(''); }}
+          onSave={savePsClients}
         />
       ) : null}
     </div>
@@ -1208,6 +1437,7 @@ function AdminTaskDrawer({ task, detail, loading, error, onClose }) {
               <section className="df-admin-detailsection">
                 <div className="df-admin-detailtitle">扩图执行详情</div>
                 <dl className="df-admin-detailgrid" style={{ paddingTop: 0 }}>
+                  {request.client_id ? <><dt>来源设备</dt><dd className="df-admin-mono">{request.client_id}</dd></> : null}
                   <dt>原始状态</dt><dd className="df-admin-mono">{data.raw_status || result.raw_status || data.status || '-'}</dd>
                   <dt>执行节点</dt><dd className="df-admin-mono">{request.worker_id || result.worker_id || '-'}</dd>
                   <dt>变体产出</dt><dd>{(result.outputs_count != null ? result.outputs_count : '-') + ' / ' + (result.requested_variants != null ? result.requested_variants : '-') + ' 张' + (result.variants_complete === false ? '（不完整）' : '')}</dd>
@@ -1304,6 +1534,7 @@ function AdminPage({ user, onBack }) {
   var [health, setHealth] = React.useState(null);
   var [serviceProbes, setServiceProbes] = React.useState([]);
   var [users, setUsers] = React.useState([]);
+  var [psExpandClients, setPsExpandClients] = React.useState([]);
   var [tasks, setTasks] = React.useState([]);
   var [taskTotal, setTaskTotal] = React.useState(0);
   var [taskOffset, setTaskOffset] = React.useState(0);
@@ -1362,6 +1593,7 @@ function AdminPage({ user, onBack }) {
     var queryInclude = includeTest !== undefined ? includeTest : showTestUsers;
     return window.API.getAdminUsers(queryInclude).then(function(data) {
       setUsers(data.users || []);
+      setPsExpandClients(data.ps_expand_clients || []);
       return data.users || [];
     });
   }, [showTestUsers]);
@@ -2462,7 +2694,7 @@ function AdminPage({ user, onBack }) {
             {view === 'cost' ? renderCostCenter() : null}
             {view === 'tasks' ? renderTasks() : null}
             {view === 'services' ? renderServices() : null}
-            {view === 'users' ? <AdminUserManagement currentUser={user} users={users} onReload={function() { return loadUsers(showTestUsers); }} showTestUsers={showTestUsers} onToggleShowTest={handleToggleShowTestUsers} /> : null}
+            {view === 'users' ? <AdminUserManagement currentUser={user} users={users} psExpandClients={psExpandClients} onReload={function() { return loadUsers(showTestUsers); }} showTestUsers={showTestUsers} onToggleShowTest={handleToggleShowTestUsers} /> : null}
             {view === 'skills' ? renderSkills() : null}
             {view === 'memories' ? renderMemories() : null}
             {view === 'audit' ? renderAudit() : null}
