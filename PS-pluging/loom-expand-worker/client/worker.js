@@ -328,30 +328,59 @@
     var enteredQuarantine = false;
     try {
       if (!fs.existsSync(workDir)) fs.mkdirSync(workDir, { recursive: true });
+      var spec = msg.spec || {};
+      var mode = String(spec.mode || "padding").toLowerCase();
       var inputExt = path.extname(String(msg.image_url || ".png")) || ".png";
       var inputPath = path.join(workDir, "input" + inputExt);
+      var maskPath = "";
 
       sendWsJson({ type: "task.progress", task_id: taskId, stage: "downloading" });
-      appendLog("接单 " + taskId + "：下载原图...", "muted");
+      appendLog("接单 " + taskId + "（" + mode + "）：下载原图...", "muted");
       await downloadFile(msg.image_url, inputPath);
 
-      sendWsJson({ type: "task.progress", task_id: taskId, stage: "expanding" });
-      appendLog("执行 Photoshop 原生生成式扩展...", "muted");
+      if (mode === "generative_fill") {
+        if (!msg.mask_url) {
+          throw makeCodedError("任务缺少选区蒙版下载地址。", "INVALID_FILL_MASK");
+        }
+        maskPath = path.join(workDir, "mask.png");
+        appendLog("下载选区蒙版...", "muted");
+        await downloadFile(msg.mask_url, maskPath);
+      }
+
+      var hostMethod = "runGenerativeExpand";
+      var hostArgs = {
+        inputPath: inputPath,
+        outputDir: workDir,
+        spec: spec,
+        purgeAfter: false
+      };
+      var progressStage = "expanding";
+      var actionLabel = "执行 Photoshop 原生生成式扩展...";
+
+      if (mode === "generative_fill") {
+        hostMethod = "runGenerativeFill";
+        hostArgs.maskPath = maskPath;
+        progressStage = "filling";
+        actionLabel = "执行 Photoshop 原生局部生成 / 移除...";
+      } else if (mode === "generative_upscale") {
+        hostMethod = "runGenerativeUpscale";
+        progressStage = "upscaling";
+        actionLabel = "执行 Photoshop 原生生成式放大 (" + (spec.scale || 2) + "x)...";
+      }
+
+      sendWsJson({ type: "task.progress", task_id: taskId, stage: progressStage });
+      appendLog(actionLabel, "muted");
       completedCount += 1;
       var shouldPurge = (completedCount % ($W.CONFIG.purgeEveryNTasks || 10)) === 0;
+      hostArgs.purgeAfter = shouldPurge;
       var softTimeout = Math.min(
         Number($W.CONFIG.evalTimeoutMs || 75000),
         Math.max(30000, (Number(msg.timeout_sec || 90) - 10) * 1000)
       );
 
       var jsxRes = await hostBridge.evalHost(
-        "runGenerativeExpand",
-        {
-          inputPath: inputPath,
-          outputDir: workDir,
-          spec: msg.spec || {},
-          purgeAfter: shouldPurge
-        },
+        hostMethod,
+        hostArgs,
         softTimeout,
         function () {
           // 若超时后 Photoshop 最终自行结束了原生脚本（未触发 Watchdog 强杀），此时再安全清理并解除隔离

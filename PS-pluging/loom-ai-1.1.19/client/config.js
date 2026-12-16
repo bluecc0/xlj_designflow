@@ -21,7 +21,7 @@ function loadLocalExpandOverride() {
 var localOverride = loadLocalExpandOverride();
 
 window.__loom.CONFIG = {
-  version: "2.0.0",
+  version: "2.1.0",
   providerName: "PS Expand",
   // 局域网 DesignFlow FastAPI 扩图服务地址与访问令牌：
   // 内部打包发布前填入正式机地址与 PS_EXPAND_CLIENT_TOKEN（或在本机 %APPDATA%\loom-ai\expand.json 覆写，切勿将真实密钥提交到仓库）

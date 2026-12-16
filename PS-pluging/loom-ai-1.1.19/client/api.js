@@ -76,8 +76,11 @@
     if (status === 413) {
       return makeUserError("原图文件过大，请缩小后重试。", "INVALID_EXPAND_SPEC", status);
     }
-    if (status === 400 || code === "INVALID_EXPAND_SPEC") {
-      return makeUserError("扩图参数不符合要求，请调整范围后重试。", "INVALID_EXPAND_SPEC", status);
+    if (status === 400 || code === "INVALID_FILL_MASK") {
+      if (code === "INVALID_FILL_MASK") {
+        return makeUserError("选区蒙版无效，请重新拉取选区后重试。", "INVALID_FILL_MASK", status);
+      }
+      return makeUserError("任务参数不符合要求，请调整后重试。", "INVALID_EXPAND_SPEC", status);
     }
     return makeUserError(fallbackMessage || "扩图服务异常，请稍后重试。", code || "SERVER_ERROR", status);
   }
@@ -333,6 +336,110 @@
     });
   }
 
+  function submitFillTask(params) {
+    var imagePath = params && params.imagePath;
+    var maskPath = params && params.maskPath;
+    if (!imagePath || !fs.existsSync(imagePath)) {
+      return Promise.reject(makeUserError("未找到待处理的原图，请重试。", "LOCAL_SOURCE_MISSING"));
+    }
+    if (!maskPath || !fs.existsSync(maskPath)) {
+      return Promise.reject(makeUserError("未找到选区蒙版，请重新拉取选区后重试。", "INVALID_FILL_MASK"));
+    }
+
+    var fileBytes = u.getFileSize(imagePath);
+    var maskBytes = u.getFileSize(maskPath);
+    if (fileBytes > CONFIG.maxUploadBytes || maskBytes > CONFIG.maxUploadBytes) {
+      return Promise.reject(makeUserError("原图或选区蒙版文件过大，请缩小后重试。", "FILE_TOO_LARGE"));
+    }
+
+    var spec = {
+      mode: "generative_fill",
+      prompt: String((params && params.prompt) || "").trim(),
+      feather_px: Math.max(0, Math.min(20, Math.round(Number(params && params.featherPx) || 0))),
+      return_all_variants: CONFIG.returnAllVariants !== false,
+      output_format: (params && params.outputFormat) || CONFIG.outputFormat || "jpg",
+      quality: Number((params && params.quality) || CONFIG.outputQuality || 92),
+      client_id: getClientId(),
+      client_request_id: (params && params.clientRequestId) || ("loom-fill-" + Date.now())
+    };
+
+    var boundary = "----loom-fill-" + Date.now() + "-" + Math.random().toString(16).slice(2);
+    var chunks = [];
+    appendMultipartText(chunks, boundary, "spec", JSON.stringify(spec));
+    appendMultipartFile(chunks, boundary, "image", imagePath, "source" + (path.extname(imagePath) || ".png"));
+    appendMultipartFile(chunks, boundary, "mask", maskPath, "mask.png");
+    chunks.push(Buffer.from("--" + boundary + "--\r\n", "utf8"));
+    var body = Buffer.concat(chunks);
+
+    var endpoint = joinUrl(getBaseApiUrl(), "/tasks");
+    log("提交局部生成/移除任务：" + u.formatBytes(fileBytes) + "（蒙版 " + u.formatBytes(maskBytes) + "）。", "muted");
+
+    return requestJson({
+      url: endpoint,
+      method: "POST",
+      headers: buildAuthHeaders({
+        "Content-Type": "multipart/form-data; boundary=" + boundary,
+        Accept: "application/json"
+      }),
+      body: body,
+      timeoutMs: 60000
+    }).then(function (response) {
+      if (!response.ok || !response.json) {
+        throw createApiError(response, "提交局部生成任务失败，请稍后重试。");
+      }
+      return response.json;
+    });
+  }
+
+  function submitUpscaleTask(params) {
+    var imagePath = params && params.imagePath;
+    if (!imagePath || !fs.existsSync(imagePath)) {
+      return Promise.reject(makeUserError("未找到待放大的原图，请重试。", "LOCAL_SOURCE_MISSING"));
+    }
+
+    var fileBytes = u.getFileSize(imagePath);
+    if (fileBytes > CONFIG.maxUploadBytes) {
+      return Promise.reject(makeUserError("原图文件过大，请缩小后重试。", "FILE_TOO_LARGE"));
+    }
+
+    var scale = Number(params && params.scale) === 4 ? 4 : 2;
+    var spec = {
+      mode: "generative_upscale",
+      scale: scale,
+      return_all_variants: false,
+      output_format: (params && params.outputFormat) || "png",
+      quality: Number((params && params.quality) || CONFIG.outputQuality || 92),
+      client_id: getClientId(),
+      client_request_id: (params && params.clientRequestId) || ("loom-upscale-" + Date.now())
+    };
+
+    var boundary = "----loom-upscale-" + Date.now() + "-" + Math.random().toString(16).slice(2);
+    var chunks = [];
+    appendMultipartText(chunks, boundary, "spec", JSON.stringify(spec));
+    appendMultipartFile(chunks, boundary, "image", imagePath, "source" + (path.extname(imagePath) || ".png"));
+    chunks.push(Buffer.from("--" + boundary + "--\r\n", "utf8"));
+    var body = Buffer.concat(chunks);
+
+    var endpoint = joinUrl(getBaseApiUrl(), "/tasks");
+    log("提交生成式放大任务：" + u.formatBytes(fileBytes) + "，倍率=" + scale + "x。", "muted");
+
+    return requestJson({
+      url: endpoint,
+      method: "POST",
+      headers: buildAuthHeaders({
+        "Content-Type": "multipart/form-data; boundary=" + boundary,
+        Accept: "application/json"
+      }),
+      body: body,
+      timeoutMs: 60000
+    }).then(function (response) {
+      if (!response.ok || !response.json) {
+        throw createApiError(response, "提交生成式放大任务失败，请稍后重试。");
+      }
+      return response.json;
+    });
+  }
+
   function getExpandTask(taskId) {
     var endpoint = joinUrl(getBaseApiUrl(), "/tasks/" + encodeURIComponent(String(taskId)));
     return requestJson({
@@ -431,6 +538,8 @@
     sleep: sleep,
     getWorkerStatus: getWorkerStatus,
     submitExpandTask: submitExpandTask,
+    submitFillTask: submitFillTask,
+    submitUpscaleTask: submitUpscaleTask,
     getExpandTask: getExpandTask,
     cancelExpandTask: cancelExpandTask,
     downloadVariantImages: downloadVariantImages

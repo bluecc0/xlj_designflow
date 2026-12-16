@@ -1326,9 +1326,10 @@ $._loomAiPainter.applyExpandVariant = function (rawArgs) {
       $._loomAiPainter._tmpVariantDoc = targetDoc;
       $._loomAiPainter._tmpVariantResult = null;
       $._loomAiPainter._tmpVariantError = null;
+      var historyLabel = args.historyLabel || "AI 扩展";
       try {
         targetDoc.suspendHistory(
-          "AI 扩展",
+          historyLabel,
           "try { $._loomAiPainter._tmpVariantResult = $._loomAiPainter._applyExpandVariantInner($._loomAiPainter._tmpVariantDoc, $._loomAiPainter._tmpVariantArgs); } catch (e) { $._loomAiPainter._tmpVariantError = e; }"
         );
       } finally {
@@ -1343,6 +1344,257 @@ $._loomAiPainter.applyExpandVariant = function (rawArgs) {
       }
       var res = $._loomAiPainter._tmpVariantResult;
       $._loomAiPainter._tmpVariantResult = null;
+      return res;
+    }));
+  } catch (error) {
+    return $._loomAiPainter._error(error.message || error.toString());
+  }
+};
+
+
+// ─── 选区局部生成 / 移除（全画布不透明黑白蒙版，保留任意套索与羽化） ─────
+
+$._loomAiPainter._saveFullCanvasSelectionMask = function (doc, outputPath) {
+  var originalDoc = app.activeDocument;
+  var originalLayer = null;
+  var sourceMaskLayer = null;
+  var maskDup = null;
+
+  try {
+    app.activeDocument = doc;
+    try { originalLayer = doc.activeLayer; } catch (_origLayerErr) {}
+
+    var white = new SolidColor();
+    white.rgb.red = 255;
+    white.rgb.green = 255;
+    white.rgb.blue = 255;
+
+    var black = new SolidColor();
+    black.rgb.red = 0;
+    black.rgb.green = 0;
+    black.rgb.blue = 0;
+
+    sourceMaskLayer = doc.artLayers.add();
+    sourceMaskLayer.name = "__loom_fill_mask__";
+    doc.activeLayer = sourceMaskLayer;
+    doc.selection.fill(white, ColorBlendMode.NORMAL, 100, false);
+
+    maskDup = doc.duplicate();
+
+    app.activeDocument = doc;
+    sourceMaskLayer.remove();
+    sourceMaskLayer = null;
+    try {
+      if (originalLayer) doc.activeLayer = originalLayer;
+    } catch (_restoreLayerErr) {}
+
+    app.activeDocument = maskDup;
+    var dupMaskLayer = maskDup.artLayers.getByName("__loom_fill_mask__");
+    $._loomAiPainter._setLayerVisibilityExcept(maskDup, dupMaskLayer);
+
+    var blackBg = maskDup.artLayers.add();
+    blackBg.name = "__loom_fill_bg__";
+    blackBg.move(dupMaskLayer, ElementPlacement.PLACEAFTER);
+    maskDup.activeLayer = blackBg;
+    maskDup.selection.selectAll();
+    maskDup.selection.fill(black, ColorBlendMode.NORMAL, 100, false);
+    maskDup.selection.deselect();
+
+    dupMaskLayer.visible = true;
+    blackBg.visible = true;
+    maskDup.flatten();
+
+    if (maskDup.mode !== DocumentMode.RGB) {
+      maskDup.changeMode(ChangeMode.RGB);
+    }
+    if (maskDup.bitsPerChannel !== BitsPerChannelType.EIGHT) {
+      maskDup.bitsPerChannel = BitsPerChannelType.EIGHT;
+    }
+
+    var outFile = new File(outputPath);
+    var pngOpt = new PNGSaveOptions();
+    pngOpt.compression = 6;
+    pngOpt.interlaced = false;
+    maskDup.saveAs(outFile, pngOpt, true, Extension.LOWERCASE);
+    return $._loomAiPainter._getDocumentPixelSize(maskDup);
+  } finally {
+    if (sourceMaskLayer) {
+      try {
+        app.activeDocument = doc;
+        sourceMaskLayer.remove();
+      } catch (_rmSrcErr) {}
+    }
+    if (maskDup) {
+      try { maskDup.close(SaveOptions.DONOTSAVECHANGES); } catch (_clDupErr) {}
+    }
+    try {
+      if (originalDoc && app.documents.length) {
+        app.activeDocument = originalDoc;
+        if (originalLayer) originalDoc.activeLayer = originalLayer;
+      }
+    } catch (_restoreDocErr) {}
+  }
+};
+
+$._loomAiPainter.captureGenerativeFillInputs = function () {
+  try {
+    return $._loomAiPainter._ok($._loomAiPainter._withPixels(function () {
+      if (!app.documents.length) {
+        throw new Error("请先在 Photoshop 中打开图片文档。");
+      }
+
+      var doc = app.activeDocument;
+      var selectionBounds = $._loomAiPainter._getSelectionBounds(doc);
+      if (!selectionBounds) {
+        throw new Error("请先在 Photoshop 中拉出选区后再执行局部生成或移除。");
+      }
+
+      var origWidth = Math.round($._loomAiPainter._toPx(doc.width));
+      var origHeight = Math.round($._loomAiPainter._toPx(doc.height));
+      var ts = $._loomAiPainter._now();
+      var imagePath = Folder.temp.fsName + "/loom-fill-src-" + ts + ".png";
+      var maskPath = Folder.temp.fsName + "/loom-fill-mask-" + ts + ".png";
+
+      $._loomAiPainter._appendHostLog("captureGenerativeFillInputs: doc=" + doc.name + " " + origWidth + "x" + origHeight);
+      $._loomAiPainter._saveFlatDocumentSnapshot(doc, imagePath);
+      $._loomAiPainter._saveFullCanvasSelectionMask(doc, maskPath);
+
+      return {
+        documentId: doc.id,
+        documentName: doc.name,
+        origWidth: origWidth,
+        origHeight: origHeight,
+        imagePath: imagePath,
+        maskPath: maskPath,
+        selectionBounds: selectionBounds
+      };
+    }));
+  } catch (error) {
+    return $._loomAiPainter._error(error.message || error.toString());
+  }
+};
+
+$._loomAiPainter.captureUpscaleSource = function () {
+  try {
+    return $._loomAiPainter._ok($._loomAiPainter._withPixels(function () {
+      if (!app.documents.length) {
+        throw new Error("请先在 Photoshop 中打开图片文档。");
+      }
+
+      var doc = app.activeDocument;
+      var origWidth = Math.round($._loomAiPainter._toPx(doc.width));
+      var origHeight = Math.round($._loomAiPainter._toPx(doc.height));
+      var ts = $._loomAiPainter._now();
+      var imagePath = Folder.temp.fsName + "/loom-upscale-src-" + ts + ".png";
+
+      $._loomAiPainter._appendHostLog("captureUpscaleSource: doc=" + doc.name + " " + origWidth + "x" + origHeight);
+      $._loomAiPainter._saveFlatDocumentSnapshot(doc, imagePath);
+
+      return {
+        documentId: doc.id,
+        documentName: doc.name,
+        origWidth: origWidth,
+        origHeight: origHeight,
+        imagePath: imagePath
+      };
+    }));
+  } catch (error) {
+    return $._loomAiPainter._error(error.message || error.toString());
+  }
+};
+
+$._loomAiPainter._applyUpscaleResultInner = function (targetDoc, args) {
+  app.activeDocument = targetDoc;
+  var imageFile = new File(args.imagePath);
+  if (!imageFile.exists) {
+    throw new Error("放大结果文件不存在：" + args.imagePath);
+  }
+
+  var srcDoc = app.open(imageFile);
+  var newW = 0;
+  var newH = 0;
+  var insertedLayer = null;
+  try {
+    newW = Math.round($._loomAiPainter._toPx(srcDoc.width));
+    newH = Math.round($._loomAiPainter._toPx(srcDoc.height));
+    try {
+      if (srcDoc.artLayers.length > 1 || srcDoc.layerSets.length > 0) {
+        srcDoc.flatten();
+      }
+    } catch (_flErr) {}
+
+    // 先将目标文档等比放大到结果尺寸（保留原图层结构，且包裹在 suspendHistory 内支持单步 Ctrl+Z 撤销）
+    app.activeDocument = targetDoc;
+    var curW = Math.round($._loomAiPainter._toPx(targetDoc.width));
+    var curH = Math.round($._loomAiPainter._toPx(targetDoc.height));
+    if (curW !== newW || curH !== newH) {
+      targetDoc.resizeImage(
+        UnitValue(newW, "px"),
+        UnitValue(newH, "px"),
+        null,
+        ResampleMethod.BICUBIC
+      );
+    }
+
+    app.activeDocument = srcDoc;
+    insertedLayer = srcDoc.layers[0].duplicate(targetDoc, ElementPlacement.PLACEATBEGINNING);
+  } finally {
+    try { srcDoc.close(SaveOptions.DONOTSAVECHANGES); } catch (_clErr) {}
+  }
+
+  app.activeDocument = targetDoc;
+  insertedLayer.name = args.layerName || "AI 放大";
+  try {
+    var lb = insertedLayer.bounds;
+    var left = $._loomAiPainter._toPx(lb[0]);
+    var top = $._loomAiPainter._toPx(lb[1]);
+    if (Math.abs(left) > 0.5 || Math.abs(top) > 0.5) {
+      insertedLayer.translate(-left, -top);
+    }
+  } catch (_trErr) {}
+  targetDoc.activeLayer = insertedLayer;
+
+  return {
+    layerId: insertedLayer.id,
+    layerName: insertedLayer.name,
+    width: newW,
+    height: newH
+  };
+};
+
+$._loomAiPainter.applyUpscaleResult = function (rawArgs) {
+  try {
+    var args = $._loomAiPainter._parse(rawArgs);
+    return $._loomAiPainter._ok($._loomAiPainter._withPixels(function () {
+      if (!app.documents.length) {
+        throw new Error("请先打开目标 Photoshop 文档。");
+      }
+      var targetDoc = args.documentId ? $._loomAiPainter._findDocumentById(args.documentId) : app.activeDocument;
+      if (!targetDoc) {
+        throw new Error("目标文档已关闭，无法置入放大结果。");
+      }
+
+      $._loomAiPainter._tmpUpscaleArgs = args;
+      $._loomAiPainter._tmpUpscaleDoc = targetDoc;
+      $._loomAiPainter._tmpUpscaleResult = null;
+      $._loomAiPainter._tmpUpscaleError = null;
+      try {
+        targetDoc.suspendHistory(
+          args.historyLabel || "AI 放大",
+          "try { $._loomAiPainter._tmpUpscaleResult = $._loomAiPainter._applyUpscaleResultInner($._loomAiPainter._tmpUpscaleDoc, $._loomAiPainter._tmpUpscaleArgs); } catch (e) { $._loomAiPainter._tmpUpscaleError = e; }"
+        );
+      } finally {
+        $._loomAiPainter._tmpUpscaleArgs = null;
+        $._loomAiPainter._tmpUpscaleDoc = null;
+      }
+
+      if ($._loomAiPainter._tmpUpscaleError) {
+        var capturedErr = $._loomAiPainter._tmpUpscaleError;
+        $._loomAiPainter._tmpUpscaleError = null;
+        throw capturedErr;
+      }
+      var res = $._loomAiPainter._tmpUpscaleResult;
+      $._loomAiPainter._tmpUpscaleResult = null;
       return res;
     }));
   } catch (error) {

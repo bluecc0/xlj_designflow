@@ -139,6 +139,36 @@ $._loomExpandWorker._classifyExpandError = function (step, e) {
       rawError: rawMsg
     };
   }
+  if (stepName === "load_mask") {
+    return {
+      code: "INVALID_FILL_MASK",
+      message: "加载选区蒙版失败（" + detail + "）",
+      step: stepName,
+      psErrorNumber: errNum,
+      psErrorLine: errLine,
+      rawError: rawMsg
+    };
+  }
+  if (stepName === "generative_upscale") {
+    if (/not\s*currently\s*available|不可用|不支持|unsupported|syntax\s*error/i.test(rawMsg) || errNum === 8) {
+      return {
+        code: "PS_UPSCALE_UNSUPPORTED",
+        message: "当前 Photoshop (" + app.version + ") 不支持通过 ExtendScript 直接执行生成式放大，需 PS 27.2+ 或先用 spike 脚本校准（原始返回: " + detail + "）",
+        step: stepName,
+        psErrorNumber: errNum,
+        psErrorLine: errLine,
+        rawError: rawMsg
+      };
+    }
+    return {
+      code: "PS_UPSCALE_FAILED",
+      message: "Photoshop 生成式放大执行失败（" + detail + "）",
+      step: stepName,
+      psErrorNumber: errNum,
+      psErrorLine: errLine,
+      rawError: rawMsg
+    };
+  }
   if (stepName === "preprocess" || stepName === "expand_canvas" || stepName === "select_region") {
     return {
       code: "PS_CANVAS_PREP_FAILED",
@@ -263,20 +293,168 @@ $._loomExpandWorker._selectExpandedRegion = function (doc, origRect) {
   doc.selection.invert();
 };
 
-$._loomExpandWorker._executeGenerativeFillDescriptor = function (promptText) {
-  var desc = new ActionDescriptor();
-  var ref = new ActionReference();
-  ref.putEnumerated(charIDToTypeID("Dcmn"), charIDToTypeID("Ordn"), charIDToTypeID("Trgt"));
-  desc.putReference(charIDToTypeID("null"), ref);
-  desc.putString(stringIDToTypeID("prompt"), String(promptText || ""));
-  desc.putString(stringIDToTypeID("serviceID"), "clio");
-  desc.putString(stringIDToTypeID("workflow"), "out_painting");
-  desc.putEnumerated(
-    stringIDToTypeID("dualCrop"),
-    stringIDToTypeID("dualCrop"),
-    stringIDToTypeID("dualCrop")
-  );
-  executeAction(stringIDToTypeID("syntheticFill"), desc, DialogModes.NO);
+$._loomExpandWorker._executeGenerativeFillDescriptor = function (promptText, workflowMode) {
+  var workflow = workflowMode || "out_painting";
+  var text = String(promptText || "");
+
+  if (workflow === "out_painting") {
+    var desc = new ActionDescriptor();
+    var ref = new ActionReference();
+    ref.putEnumerated(charIDToTypeID("Dcmn"), charIDToTypeID("Ordn"), charIDToTypeID("Trgt"));
+    desc.putReference(charIDToTypeID("null"), ref);
+    desc.putString(stringIDToTypeID("prompt"), text);
+    desc.putString(stringIDToTypeID("serviceID"), "clio");
+    desc.putString(stringIDToTypeID("workflow"), "out_painting");
+    desc.putEnumerated(
+      stringIDToTypeID("dualCrop"),
+      stringIDToTypeID("dualCrop"),
+      stringIDToTypeID("dualCrop")
+    );
+    executeAction(stringIDToTypeID("syntheticFill"), desc, DialogModes.NO);
+    return;
+  }
+
+  // in_painting（选区局部生成 / 移除）：先尝试标准 syntheticFill 描述符，失败时再尝试带 serviceOptionsList.clio 的兼容描述符
+  var lastErr = null;
+  var attempts = [false, true];
+  for (var i = 0; i < attempts.length; i += 1) {
+    try {
+      var fillDesc = new ActionDescriptor();
+      var fillRef = new ActionReference();
+      fillRef.putEnumerated(charIDToTypeID("Dcmn"), charIDToTypeID("Ordn"), charIDToTypeID("Trgt"));
+      fillDesc.putReference(charIDToTypeID("null"), fillRef);
+      fillDesc.putString(stringIDToTypeID("prompt"), text);
+      fillDesc.putString(stringIDToTypeID("serviceID"), "clio");
+      fillDesc.putString(stringIDToTypeID("workflow"), "in_painting");
+      fillDesc.putEnumerated(
+        stringIDToTypeID("workflowType"),
+        stringIDToTypeID("genWorkflow"),
+        stringIDToTypeID("in_painting")
+      );
+      if (attempts[i]) {
+        var clio = new ActionDescriptor();
+        clio.putString(stringIDToTypeID("gi_PROMPT"), text);
+        clio.putString(stringIDToTypeID("gi_MODE"), "ginp");
+        var opts = new ActionDescriptor();
+        opts.putObject(stringIDToTypeID("clio"), stringIDToTypeID("clio"), clio);
+        fillDesc.putObject(stringIDToTypeID("serviceOptionsList"), stringIDToTypeID("null"), opts);
+      }
+      executeAction(stringIDToTypeID("syntheticFill"), fillDesc, DialogModes.NO);
+      return;
+    } catch (eFill) {
+      lastErr = eFill;
+      var errNum = (eFill && typeof eFill.number !== "undefined" && eFill.number !== null) ? Number(eFill.number) : null;
+      var rawMsg = String((eFill && eFill.message) || eFill || "");
+      // 账号未登录、额度不足、安全拦截、用户静默取消等非参数错误直接抛出，不重复触发第二次 Firefly 请求
+      if (
+        errNum === 8007 || errNum === -128 ||
+        /sign\s*in|log\s*in|auth|credit|quota|guideline|violation|policy|safety|network|offline|user\s*cancell?ed|用户取消/i.test(rawMsg)
+      ) {
+        throw eFill;
+      }
+    }
+  }
+  throw lastErr || new Error("syntheticFill (in_painting) failed");
+};
+
+$._loomExpandWorker._loadSelectionFromMaskFile = function (doc, maskPath, featherPx) {
+  var maskFile = new File(maskPath);
+  if (!maskFile.exists) {
+    throw new Error("选区蒙版文件不存在: " + maskPath);
+  }
+  var baseLayer = doc.activeLayer;
+  var maskDoc = app.open(maskFile);
+  var tempMaskLayer = null;
+  try {
+    if (maskDoc.mode !== DocumentMode.RGB) maskDoc.changeMode(ChangeMode.RGB);
+    if (maskDoc.bitsPerChannel !== BitsPerChannelType.EIGHT) maskDoc.bitsPerChannel = BitsPerChannelType.EIGHT;
+    try { maskDoc.flatten(); } catch (_fErr) {}
+    tempMaskLayer = maskDoc.layers[0].duplicate(doc, ElementPlacement.PLACEATBEGINNING);
+  } finally {
+    try { maskDoc.close(SaveOptions.DONOTSAVECHANGES); } catch (_mcErr) {}
+  }
+
+  app.activeDocument = doc;
+  doc.activeLayer = tempMaskLayer;
+  try {
+    // 强制左上角对齐 (0, 0)，确保全画布不透明黑白蒙版零像素偏移
+    var lb = tempMaskLayer.bounds;
+    var left = Number(lb[0].as("px"));
+    var top = Number(lb[1].as("px"));
+    if (Math.abs(left) > 0.5 || Math.abs(top) > 0.5) {
+      tempMaskLayer.translate(-left, -top);
+    }
+
+    // 加载 RGB 复合通道亮度作为选区（白=选中，黑=未选，灰度=精确羽化）
+    var selDesc = new ActionDescriptor();
+    var selRef = new ActionReference();
+    selRef.putProperty(charIDToTypeID("Chnl"), charIDToTypeID("fsel"));
+    selDesc.putReference(charIDToTypeID("null"), selRef);
+    var rgbRef = new ActionReference();
+    rgbRef.putEnumerated(charIDToTypeID("Chnl"), charIDToTypeID("Chnl"), charIDToTypeID("RGB "));
+    selDesc.putReference(charIDToTypeID("T   "), rgbRef);
+    executeAction(charIDToTypeID("setd"), selDesc, DialogModes.NO);
+  } finally {
+    try { tempMaskLayer.remove(); } catch (_rmErr) {}
+    try { doc.activeLayer = baseLayer; } catch (_blErr) {}
+  }
+
+  // 确认蒙版包含有效选区
+  var hasSelection = false;
+  try {
+    hasSelection = doc.selection.bounds != null;
+  } catch (_selCheckErr) {
+    hasSelection = false;
+  }
+  if (!hasSelection) {
+    throw new Error("选区蒙版为空白，未检测到有效选区。");
+  }
+
+  var feather = Math.max(0, Math.min(20, Math.round(Number(featherPx) || 0)));
+  if (feather > 0) {
+    try {
+      doc.selection.feather(UnitValue(feather, "px"));
+    } catch (_featherErr) {}
+  }
+};
+
+$._loomExpandWorker._exportGenerativeVariantsAndPsd = function (doc, outputDir, format, quality, returnAll) {
+  var exported = [];
+  var maxVariants = returnAll ? 3 : 1;
+  var variantWarning = "";
+  for (var i = 0; i < maxVariants; i += 1) {
+    if (i > 0) {
+      try {
+        $._loomExpandWorker._selectVariationIndex(i, 3);
+      } catch (varErr) {
+        variantWarning = "PS " + app.version + " 变体切换不可用（" + (varErr.message || varErr.toString()) + "），仅导出 " + exported.length + "/" + maxVariants + " 个变体";
+        break;
+      }
+    }
+    var previewPath = outputDir + "/v" + i + "." + format;
+    $._loomExpandWorker._exportCurrentDocPreview(doc, previewPath, format, quality);
+    exported.push({
+      variantIndex: i,
+      previewPath: previewPath
+    });
+  }
+
+  // 切回默认变体 0 后只保存 1 份分层 PSD，避免传输 3 份重复 PSD
+  if (exported.length > 1) {
+    try {
+      $._loomExpandWorker._selectVariationIndex(0, 3);
+    } catch (_resetVarErr) {}
+  }
+  var resultPsdPath = outputDir + "/result.psd";
+  $._loomExpandWorker._exportCurrentDocLayeredPsd(doc, resultPsdPath);
+
+  return {
+    variants: exported,
+    psdPath: resultPsdPath,
+    requested_variants: maxVariants,
+    variants_complete: exported.length >= maxVariants,
+    variant_warning: variantWarning
+  };
 };
 
 $._loomExpandWorker._selectVariationIndex = function (index, totalCount) {
@@ -354,39 +532,11 @@ $._loomExpandWorker.runGenerativeExpand = function (args) {
 
       // 3. 执行 Adobe 原生 Generative Expand
       step = "synthetic_fill";
-      $._loomExpandWorker._executeGenerativeFillDescriptor(spec.prompt || "");
+      $._loomExpandWorker._executeGenerativeFillDescriptor(spec.prompt || "", "out_painting");
 
       // 4. 导出 1~3 个原生变体预览图，并只保存 1 份原生分层 PSD（内嵌全部 3 个变体 + 原生蒙版）
       step = "export_variants";
-      var exported = [];
-      var maxVariants = returnAll ? 3 : 1;
-      var variantWarning = "";
-      for (var i = 0; i < maxVariants; i += 1) {
-        if (i > 0) {
-          try {
-            $._loomExpandWorker._selectVariationIndex(i, 3);
-          } catch (varErr) {
-            variantWarning = "PS " + app.version + " 变体切换不可用（" + (varErr.message || varErr.toString()) + "），仅导出 " + exported.length + "/" + maxVariants + " 个变体";
-            break;
-          }
-        }
-        var previewPath = args.outputDir + "/v" + i + "." + format;
-        $._loomExpandWorker._exportCurrentDocPreview(doc, previewPath, format, quality);
-        exported.push({
-          variantIndex: i,
-          previewPath: previewPath
-        });
-      }
-
-      // 切回默认变体 0 后只保存 1 份分层 PSD，避免传输 3 份重复 PSD
-      step = "export_psd";
-      if (exported.length > 1) {
-        try {
-          $._loomExpandWorker._selectVariationIndex(0, 3);
-        } catch (_resetVarErr) {}
-      }
-      var resultPsdPath = args.outputDir + "/result.psd";
-      $._loomExpandWorker._exportCurrentDocLayeredPsd(doc, resultPsdPath);
+      var exportRes = $._loomExpandWorker._exportGenerativeVariantsAndPsd(doc, args.outputDir, format, quality, returnAll);
 
       step = "cleanup";
       doc.close(SaveOptions.DONOTSAVECHANGES);
@@ -397,18 +547,337 @@ $._loomExpandWorker.runGenerativeExpand = function (args) {
       }
 
       return {
-        variants: exported,
-        psdPath: resultPsdPath,
+        variants: exportRes.variants,
+        psdPath: exportRes.psdPath,
         width: expanded.width,
         height: expanded.height,
-        requested_variants: maxVariants,
-        variants_complete: exported.length >= maxVariants,
-        variant_warning: variantWarning
+        requested_variants: exportRes.requested_variants,
+        variants_complete: exportRes.variants_complete,
+        variant_warning: exportRes.variant_warning
       };
     }));
   } catch (e) {
     if (doc) {
       try { doc.close(SaveOptions.DONOTSAVECHANGES); } catch (_ce) {}
+    }
+    var info = $._loomExpandWorker._classifyExpandError(step, e);
+    return $._loomExpandWorker._err(info.message, info.code, {
+      step: info.step,
+      psErrorNumber: info.psErrorNumber,
+      psErrorLine: info.psErrorLine,
+      rawError: info.rawError
+    });
+  }
+};
+
+$._loomExpandWorker._executeGenerativeUpscaleDescriptor = function (doc, targetScale) {
+  var origW = Math.round(Number(doc.width.as("px")));
+  var origH = Math.round(Number(doc.height.as("px")));
+  var prevIds = {};
+  for (var d = 0; d < app.documents.length; d += 1) {
+    prevIds[app.documents[d].id] = true;
+  }
+
+  var actionNames = ["generativeUpscale", "superResolution", "enhanceDetail"];
+  var lastErr = null;
+  for (var i = 0; i < actionNames.length; i += 1) {
+    try {
+      var desc = new ActionDescriptor();
+      desc.putInteger(stringIDToTypeID("scale"), targetScale);
+      executeAction(stringIDToTypeID(actionNames[i]), desc, DialogModes.NO);
+
+      // PS 27+ Generative Upscale 通常会新建一个放大后的文档，优先检测新文档
+      for (var k = 0; k < app.documents.length; k += 1) {
+        var candidate = app.documents[k];
+        if (!prevIds[candidate.id]) {
+          var cw = Math.round(Number(candidate.width.as("px")));
+          var ch = Math.round(Number(candidate.height.as("px")));
+          if (cw > origW || ch > origH) {
+            return { resultDoc: candidate, createdNewDoc: true, actionId: actionNames[i] };
+          }
+        }
+      }
+      // 若为原地放大，校验当前文档尺寸确实增大（绝不静默返回未放大的原图）
+      var curW = Math.round(Number(doc.width.as("px")));
+      var curH = Math.round(Number(doc.height.as("px")));
+      if (curW > origW || curH > origH) {
+        return { resultDoc: doc, createdNewDoc: false, actionId: actionNames[i] };
+      }
+      lastErr = new Error("Action " + actionNames[i] + " returned without resizing document");
+    } catch (upErr) {
+      lastErr = upErr;
+      var errNum = (upErr && typeof upErr.number !== "undefined" && upErr.number !== null) ? Number(upErr.number) : null;
+      var rawMsg = String((upErr && upErr.message) || upErr || "");
+      if (
+        errNum === 8007 || errNum === -128 ||
+        /sign\s*in|log\s*in|auth|credit|quota|guideline|violation|policy|safety|network|offline/i.test(rawMsg)
+      ) {
+        throw upErr;
+      }
+    }
+  }
+  throw lastErr || new Error("Generative Upscale action unsupported on Photoshop " + app.version);
+};
+
+$._loomExpandWorker.runGenerativeUpscale = function (args) {
+  var doc = null;
+  var upscaledDoc = null;
+  var step = "init";
+  try {
+    return $._loomExpandWorker._ok($._loomExpandWorker._withPixels(function () {
+      step = "open_input";
+      var inputFile = new File(args.inputPath);
+      if (!inputFile.exists) throw new Error("输入原图不存在: " + args.inputPath);
+
+      var spec = args.spec || {};
+      var scale = Number(spec.scale) === 4 ? 4 : 2;
+      var format = (spec.output_format === "jpg" || spec.output_format === "jpeg") ? "jpg" : "png";
+      var quality = Number(spec.quality || 95);
+
+      doc = app.open(inputFile);
+
+      step = "preprocess";
+      if (doc.mode !== DocumentMode.RGB) doc.changeMode(ChangeMode.RGB);
+      if (doc.bitsPerChannel !== BitsPerChannelType.EIGHT) doc.bitsPerChannel = BitsPerChannelType.EIGHT;
+      try { doc.convertProfile("sRGB IEC61966-2.1", Intent.RELATIVECOLORIMETRIC, true, false); } catch (_iccErr) {}
+      $._loomExpandWorker._unlockBackgroundLayer(doc);
+
+      step = "generative_upscale";
+      var upRes = $._loomExpandWorker._executeGenerativeUpscaleDescriptor(doc, scale);
+      var targetDoc = upRes.resultDoc || doc;
+      if (upRes.createdNewDoc && targetDoc !== doc) {
+        upscaledDoc = targetDoc;
+      }
+
+      step = "export_variants";
+      var outW = Math.round(Number(targetDoc.width.as("px")));
+      var outH = Math.round(Number(targetDoc.height.as("px")));
+      var previewPath = args.outputDir + "/v0." + format;
+      $._loomExpandWorker._exportCurrentDocPreview(targetDoc, previewPath, format, quality);
+
+      step = "cleanup";
+      if (upscaledDoc) {
+        try { upscaledDoc.close(SaveOptions.DONOTSAVECHANGES); } catch (_ucErr) {}
+        upscaledDoc = null;
+      }
+      doc.close(SaveOptions.DONOTSAVECHANGES);
+      doc = null;
+
+      if (args.purgeAfter) {
+        try { app.purge(PurgeTarget.ALLCACHES); } catch (_pErr) {}
+      }
+
+      return {
+        variants: [{ variantIndex: 0, previewPath: previewPath }],
+        psdPath: "",
+        width: outW,
+        height: outH,
+        requested_variants: 1,
+        variants_complete: true,
+        variant_warning: ""
+      };
+    }));
+  } catch (e) {
+    if (upscaledDoc) {
+      try { upscaledDoc.close(SaveOptions.DONOTSAVECHANGES); } catch (_ce1) {}
+    }
+    if (doc) {
+      try { doc.close(SaveOptions.DONOTSAVECHANGES); } catch (_ce2) {}
+    }
+    var info = $._loomExpandWorker._classifyExpandError(step, e);
+    return $._loomExpandWorker._err(info.message, info.code, {
+      step: info.step,
+      psErrorNumber: info.psErrorNumber,
+      psErrorLine: info.psErrorLine,
+      rawError: info.rawError
+    });
+  }
+};
+
+$._loomExpandWorker.runGenerativeFill = function (args) {
+  var doc = null;
+  var step = "init";
+  try {
+    return $._loomExpandWorker._ok($._loomExpandWorker._withPixels(function () {
+      step = "open_input";
+      var inputFile = new File(args.inputPath);
+      if (!inputFile.exists) throw new Error("输入原图不存在: " + args.inputPath);
+
+      var spec = args.spec || {};
+      var format = (spec.output_format === "png") ? "png" : "jpg";
+      var quality = Number(spec.quality || 92);
+      var returnAll = spec.return_all_variants !== false;
+      var featherPx = Number(spec.feather_px || 0);
+
+      doc = app.open(inputFile);
+
+      // 1. 色彩与图层预处理（RGB 8-bit + sRGB + 解锁背景层）
+      step = "preprocess";
+      if (doc.mode !== DocumentMode.RGB) doc.changeMode(ChangeMode.RGB);
+      if (doc.bitsPerChannel !== BitsPerChannelType.EIGHT) doc.bitsPerChannel = BitsPerChannelType.EIGHT;
+      try { doc.convertProfile("sRGB IEC61966-2.1", Intent.RELATIVECOLORIMETRIC, true, false); } catch (_iccErr) {}
+      $._loomExpandWorker._unlockBackgroundLayer(doc);
+
+      var docW = Math.round(Number(doc.width.as("px")));
+      var docH = Math.round(Number(doc.height.as("px")));
+
+      // 2. 加载客户端导出的像素级选区蒙版（保留套索形状与羽化）
+      step = "load_mask";
+      $._loomExpandWorker._loadSelectionFromMaskFile(doc, args.maskPath, featherPx);
+
+      // 3. 执行 Adobe 原生 Generative Fill（局部生成 / 移除，留空 prompt 则自动无缝移除填补）
+      step = "synthetic_fill";
+      $._loomExpandWorker._executeGenerativeFillDescriptor(spec.prompt || "", "in_painting");
+
+      // 4. 导出 1~3 个原生变体预览图 + 1 份原生分层 PSD（自带选区蒙版与全部 3 变体）
+      step = "export_variants";
+      var exportRes = $._loomExpandWorker._exportGenerativeVariantsAndPsd(doc, args.outputDir, format, quality, returnAll);
+
+      step = "cleanup";
+      doc.close(SaveOptions.DONOTSAVECHANGES);
+      doc = null;
+
+      if (args.purgeAfter) {
+        try { app.purge(PurgeTarget.ALLCACHES); } catch (_pErr) {}
+      }
+
+      return {
+        variants: exportRes.variants,
+        psdPath: exportRes.psdPath,
+        width: docW,
+        height: docH,
+        requested_variants: exportRes.requested_variants,
+        variants_complete: exportRes.variants_complete,
+        variant_warning: exportRes.variant_warning
+      };
+    }));
+  } catch (e) {
+    if (doc) {
+      try { doc.close(SaveOptions.DONOTSAVECHANGES); } catch (_ce) {}
+    }
+    var info = $._loomExpandWorker._classifyExpandError(step, e);
+    return $._loomExpandWorker._err(info.message, info.code, {
+      step: info.step,
+      psErrorNumber: info.psErrorNumber,
+      psErrorLine: info.psErrorLine,
+      rawError: info.rawError
+    });
+  }
+};
+
+$._loomExpandWorker._executeGenerativeUpscaleDescriptor = function (doc, targetScale) {
+  var origW = Math.round(Number(doc.width.as("px")));
+  var origH = Math.round(Number(doc.height.as("px")));
+  var prevIds = {};
+  for (var d = 0; d < app.documents.length; d += 1) {
+    prevIds[app.documents[d].id] = true;
+  }
+
+  var actionNames = ["generativeUpscale", "superResolution", "enhanceDetail"];
+  var lastErr = null;
+  for (var i = 0; i < actionNames.length; i += 1) {
+    try {
+      var desc = new ActionDescriptor();
+      desc.putInteger(stringIDToTypeID("scale"), targetScale);
+      executeAction(stringIDToTypeID(actionNames[i]), desc, DialogModes.NO);
+
+      // PS 27+ Generative Upscale 通常会新建一个放大后的文档，优先检测新文档
+      for (var k = 0; k < app.documents.length; k += 1) {
+        var candidate = app.documents[k];
+        if (!prevIds[candidate.id]) {
+          var cw = Math.round(Number(candidate.width.as("px")));
+          var ch = Math.round(Number(candidate.height.as("px")));
+          if (cw > origW || ch > origH) {
+            return { resultDoc: candidate, createdNewDoc: true, actionId: actionNames[i] };
+          }
+        }
+      }
+      // 若为原地放大，校验当前文档尺寸确实增大（绝不静默返回未放大的原图）
+      var curW = Math.round(Number(doc.width.as("px")));
+      var curH = Math.round(Number(doc.height.as("px")));
+      if (curW > origW || curH > origH) {
+        return { resultDoc: doc, createdNewDoc: false, actionId: actionNames[i] };
+      }
+      lastErr = new Error("Action " + actionNames[i] + " returned without resizing document");
+    } catch (upErr) {
+      lastErr = upErr;
+      var errNum = (upErr && typeof upErr.number !== "undefined" && upErr.number !== null) ? Number(upErr.number) : null;
+      var rawMsg = String((upErr && upErr.message) || upErr || "");
+      if (
+        errNum === 8007 || errNum === -128 ||
+        /sign\s*in|log\s*in|auth|credit|quota|guideline|violation|policy|safety|network|offline/i.test(rawMsg)
+      ) {
+        throw upErr;
+      }
+    }
+  }
+  throw lastErr || new Error("Generative Upscale action unsupported on Photoshop " + app.version);
+};
+
+$._loomExpandWorker.runGenerativeUpscale = function (args) {
+  var doc = null;
+  var upscaledDoc = null;
+  var step = "init";
+  try {
+    return $._loomExpandWorker._ok($._loomExpandWorker._withPixels(function () {
+      step = "open_input";
+      var inputFile = new File(args.inputPath);
+      if (!inputFile.exists) throw new Error("输入原图不存在: " + args.inputPath);
+
+      var spec = args.spec || {};
+      var scale = Number(spec.scale) === 4 ? 4 : 2;
+      var format = (spec.output_format === "jpg" || spec.output_format === "jpeg") ? "jpg" : "png";
+      var quality = Number(spec.quality || 95);
+
+      doc = app.open(inputFile);
+
+      step = "preprocess";
+      if (doc.mode !== DocumentMode.RGB) doc.changeMode(ChangeMode.RGB);
+      if (doc.bitsPerChannel !== BitsPerChannelType.EIGHT) doc.bitsPerChannel = BitsPerChannelType.EIGHT;
+      try { doc.convertProfile("sRGB IEC61966-2.1", Intent.RELATIVECOLORIMETRIC, true, false); } catch (_iccErr) {}
+      $._loomExpandWorker._unlockBackgroundLayer(doc);
+
+      step = "generative_upscale";
+      var upRes = $._loomExpandWorker._executeGenerativeUpscaleDescriptor(doc, scale);
+      var targetDoc = upRes.resultDoc || doc;
+      if (upRes.createdNewDoc && targetDoc !== doc) {
+        upscaledDoc = targetDoc;
+      }
+
+      step = "export_variants";
+      var outW = Math.round(Number(targetDoc.width.as("px")));
+      var outH = Math.round(Number(targetDoc.height.as("px")));
+      var previewPath = args.outputDir + "/v0." + format;
+      $._loomExpandWorker._exportCurrentDocPreview(targetDoc, previewPath, format, quality);
+
+      step = "cleanup";
+      if (upscaledDoc) {
+        try { upscaledDoc.close(SaveOptions.DONOTSAVECHANGES); } catch (_ucErr) {}
+        upscaledDoc = null;
+      }
+      doc.close(SaveOptions.DONOTSAVECHANGES);
+      doc = null;
+
+      if (args.purgeAfter) {
+        try { app.purge(PurgeTarget.ALLCACHES); } catch (_pErr) {}
+      }
+
+      return {
+        variants: [{ variantIndex: 0, previewPath: previewPath }],
+        psdPath: "",
+        width: outW,
+        height: outH,
+        requested_variants: 1,
+        variants_complete: true,
+        variant_warning: ""
+      };
+    }));
+  } catch (e) {
+    if (upscaledDoc) {
+      try { upscaledDoc.close(SaveOptions.DONOTSAVECHANGES); } catch (_ce1) {}
+    }
+    if (doc) {
+      try { doc.close(SaveOptions.DONOTSAVECHANGES); } catch (_ce2) {}
     }
     var info = $._loomExpandWorker._classifyExpandError(step, e);
     return $._loomExpandWorker._err(info.message, info.code, {
