@@ -947,6 +947,23 @@ $._loomAiPainter._selectTool = function (toolStringId) {
 };
 
 $._loomAiPainter._saveFlatDocumentSnapshot = function (doc, outputPath) {
+  var file = new File(outputPath);
+  var options = new PNGSaveOptions();
+  options.compression = 1;
+  options.interlaced = false;
+
+  // 极速零闪烁通道：RGB 8-bit 文档直接原地 asCopy 写出 PNG，无需复制整份多层 PSD 或切换窗口
+  if (doc.mode === DocumentMode.RGB && doc.bitsPerChannel === BitsPerChannelType.EIGHT) {
+    try {
+      doc.saveAs(file, options, true, Extension.LOWERCASE);
+      if (file.exists && file.length > 0) {
+        return $._loomAiPainter._getDocumentPixelSize(doc);
+      }
+    } catch (_fastSaveErr) {
+      // 某些含特殊画板或非标准配置文档可能拒绝直接 PNG 副本保存，自动降级到副本拼合通道
+    }
+  }
+
   var duplicate = doc.duplicate();
   try {
     try {
@@ -962,16 +979,31 @@ $._loomAiPainter._saveFlatDocumentSnapshot = function (doc, outputPath) {
       duplicate.bitsPerChannel = BitsPerChannelType.EIGHT;
     }
 
-    var file = new File(outputPath);
-    var options = new PNGSaveOptions();
-    options.compression = 6;
-    options.interlaced = false;
     duplicate.saveAs(file, options, true, Extension.LOWERCASE);
     return $._loomAiPainter._getDocumentPixelSize(duplicate);
   } finally {
     try {
       duplicate.close(SaveOptions.DONOTSAVECHANGES);
     } catch (_closeErr) {}
+  }
+};
+
+$._loomAiPainter.detectGenerativeEntry = function () {
+  try {
+    return $._loomAiPainter._ok($._loomAiPainter._withPixels(function () {
+      if (!app.documents.length) {
+        throw new Error("请先在 Photoshop 中打开一张图片文档。");
+      }
+      var doc = app.activeDocument;
+      var selectionBounds = $._loomAiPainter._getSelectionBounds(doc);
+      return {
+        documentId: doc.id,
+        documentName: doc.name,
+        hasSelection: Boolean(selectionBounds)
+      };
+    }));
+  } catch (error) {
+    return $._loomAiPainter._error(error.message || error.toString());
   }
 };
 
@@ -1357,13 +1389,61 @@ $._loomAiPainter.applyExpandVariant = function (rawArgs) {
 $._loomAiPainter._saveFullCanvasSelectionMask = function (doc, outputPath) {
   var originalDoc = app.activeDocument;
   var originalLayer = null;
+  var maskDoc = null;
+  var outFile = new File(outputPath);
+  var pngOpt = new PNGSaveOptions();
+  pngOpt.compression = 1;
+  pngOpt.interlaced = false;
+
+  app.activeDocument = doc;
+  try { originalLayer = doc.activeLayer; } catch (_origLayerErr) {}
+
+  // 优先通道（零闪白 + 0 历史污染 + 极速）：通过原生 ActionManager 将选区直接提取为独立单通道灰度文档
+  try {
+    var mkDesc = new ActionDescriptor();
+    mkDesc.putClass(charIDToTypeID("Nw  "), charIDToTypeID("Dcmn"));
+    var fselRef = new ActionReference();
+    fselRef.putProperty(charIDToTypeID("Chnl"), charIDToTypeID("fsel"));
+    mkDesc.putReference(charIDToTypeID("Usng"), fselRef);
+    executeAction(charIDToTypeID("Mk  "), mkDesc, DialogModes.NO);
+
+    maskDoc = app.activeDocument;
+    if (maskDoc && maskDoc !== doc) {
+      if (maskDoc.mode !== DocumentMode.GRAYSCALE && maskDoc.mode !== DocumentMode.RGB) {
+        maskDoc.changeMode(ChangeMode.GRAYSCALE);
+      }
+      if (maskDoc.bitsPerChannel !== BitsPerChannelType.EIGHT) {
+        maskDoc.bitsPerChannel = BitsPerChannelType.EIGHT;
+      }
+      maskDoc.saveAs(outFile, pngOpt, true, Extension.LOWERCASE);
+      var fastSize = $._loomAiPainter._getDocumentPixelSize(maskDoc);
+      maskDoc.close(SaveOptions.DONOTSAVECHANGES);
+      maskDoc = null;
+      app.activeDocument = doc;
+      if (outFile.exists && outFile.length > 0) {
+        return fastSize;
+      }
+    }
+  } catch (_amErr) {
+    $._loomAiPainter._appendHostLog("ActionManager mask export fallback: " + (_amErr.message || String(_amErr)));
+    if (maskDoc && maskDoc !== doc) {
+      try { maskDoc.close(SaveOptions.DONOTSAVECHANGES); } catch (_clAmErr) {}
+      maskDoc = null;
+    }
+  } finally {
+    try {
+      if (originalDoc && app.documents.length) {
+        app.activeDocument = originalDoc;
+        if (originalLayer) originalDoc.activeLayer = originalLayer;
+      }
+    } catch (_restoreFastErr) {}
+  }
+
+  // 兜底通道：临时图层置 0% 不透明度（避免原画布闪白），复制到副本后再恢复 100% 不透明度导出
   var sourceMaskLayer = null;
   var maskDup = null;
-
   try {
     app.activeDocument = doc;
-    try { originalLayer = doc.activeLayer; } catch (_origLayerErr) {}
-
     var white = new SolidColor();
     white.rgb.red = 255;
     white.rgb.green = 255;
@@ -1376,6 +1456,7 @@ $._loomAiPainter._saveFullCanvasSelectionMask = function (doc, outputPath) {
 
     sourceMaskLayer = doc.artLayers.add();
     sourceMaskLayer.name = "__loom_fill_mask__";
+    sourceMaskLayer.opacity = 0;
     doc.activeLayer = sourceMaskLayer;
     doc.selection.fill(white, ColorBlendMode.NORMAL, 100, false);
 
@@ -1390,6 +1471,7 @@ $._loomAiPainter._saveFullCanvasSelectionMask = function (doc, outputPath) {
 
     app.activeDocument = maskDup;
     var dupMaskLayer = maskDup.artLayers.getByName("__loom_fill_mask__");
+    dupMaskLayer.opacity = 100;
     $._loomAiPainter._setLayerVisibilityExcept(maskDup, dupMaskLayer);
 
     var blackBg = maskDup.artLayers.add();
@@ -1411,10 +1493,6 @@ $._loomAiPainter._saveFullCanvasSelectionMask = function (doc, outputPath) {
       maskDup.bitsPerChannel = BitsPerChannelType.EIGHT;
     }
 
-    var outFile = new File(outputPath);
-    var pngOpt = new PNGSaveOptions();
-    pngOpt.compression = 6;
-    pngOpt.interlaced = false;
     maskDup.saveAs(outFile, pngOpt, true, Extension.LOWERCASE);
     return $._loomAiPainter._getDocumentPixelSize(maskDup);
   } finally {
