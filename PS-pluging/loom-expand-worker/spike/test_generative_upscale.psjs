@@ -1,0 +1,50 @@
+/**
+ * UXP Script (.psjs) Spike 验证脚本：在 Photoshop 27.2+（2026）上验证官方 Generative Upscale API。
+ *
+ * 使用方法：
+ *   1. 在 PS 27.2+ 中打开一张测试图片；
+ *   2. 菜单栏：文件 > 脚本 > 浏览...，选择本 .psjs 文件运行；
+ *   3. 成功后 Photoshop 会打开一张 2x 高清放大结果新文档，并弹窗提示新尺寸。
+ *
+ * 若需要获取当前 PS 版本的底层 ActionDescriptor 供 CEP ExtendScript 调用：
+ *   可在 PS 菜单「插件 > 开发 > 录制动作命令」手动执行一次「图像 > 生成式放大」，
+ *   把录得的 `_obj` 与参数核对并同步到 `host/main.jsx` 的 `_executeGenerativeUpscaleDescriptor`。
+ */
+const { app, core, constants } = require("photoshop");
+
+async function main() {
+  if (!app.activeDocument) {
+    await app.showAlert("请先在 Photoshop 中打开一张测试图片。");
+    return;
+  }
+
+  const doc = app.activeDocument;
+  const origW = doc.width;
+  const origH = doc.height;
+
+  if (typeof doc.generativeUpscale !== "function") {
+    await app.showAlert(
+      `当前 Photoshop (${app.version}) 不支持 document.generativeUpscale()，请升级至 PS 27.2+。`
+    );
+    return;
+  }
+
+  await core.executeAsModal(
+    async () => {
+      const model =
+        (constants && constants.GenerativeUpscaleModel && constants.GenerativeUpscaleModel.FIREFLY) ||
+        "firefly";
+      const upscaled = await doc.generativeUpscale(model, { scale: 2 });
+      await app.showAlert(
+        `Generative Upscale 2x 成功！\n原图: ${origW}x${origH}\n放大后: ${upscaled.width}x${upscaled.height}`
+      );
+    },
+    { commandName: "Loom Generative Upscale Spike" }
+  );
+}
+
+main().catch(async (err) => {
+  try {
+    await app.showAlert("Generative Upscale Spike 失败：\n" + (err && err.message ? err.message : String(err)));
+  } catch (_) {}
+});

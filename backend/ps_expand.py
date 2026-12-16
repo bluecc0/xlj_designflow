@@ -146,6 +146,7 @@ def _record_ps_expand_operation_log(
         )
         if record_kind != "business":
             return
+        mode = str(spec.get("mode") or "padding")
         src_w = spec.get("source_width") or 0
         src_h = spec.get("source_height") or 0
         tgt_w = spec.get("target_width") or 0
@@ -153,10 +154,11 @@ def _record_ps_expand_operation_log(
         size_part = f"{src_w}x{src_h}->{tgt_w}x{tgt_h}" if src_w and tgt_w else "unknown"
         dur_part = f" duration={int(duration_ms)}ms" if duration_ms else ""
         err_part = f" error={error_code}" if error_code else ""
-        detail = f"task={task_id} status={status} size={size_part} variants={outputs_count}/{requested_variants}{dur_part}{err_part}"
+        detail = f"task={task_id} mode={mode} status={status} size={size_part} variants={outputs_count}/{requested_variants}{dur_part}{err_part}"
         payload = json.dumps(
             {
                 "task_id": task_id,
+                "mode": mode,
                 "status": status,
                 "client_id": client_id,
                 "source_width": src_w,
@@ -305,7 +307,7 @@ def _anchor_axes(anchor: str) -> tuple[str, str]:
 
 
 def normalize_expand_spec(raw_spec: dict[str, Any], orig_w: int, orig_h: int) -> dict[str, Any]:
-    """校验并统一换算为精确的四边 padding 与目标画布尺寸。"""
+    """校验并统一换算任务参数（支持扩图 padding/target_size/aspect_ratio、局部生成/移除 generative_fill、生成式放大 generative_upscale）。"""
     if orig_w <= 0 or orig_h <= 0:
         raise HTTPException(
             status_code=400,
@@ -313,6 +315,93 @@ def normalize_expand_spec(raw_spec: dict[str, Any], orig_w: int, orig_h: int) ->
         )
 
     mode = str(raw_spec.get("mode") or "padding").strip().lower()
+    output_format = str(raw_spec.get("output_format") or "jpg").strip().lower()
+    if output_format == "jpeg":
+        output_format = "jpg"
+    if output_format not in _VALID_OUTPUT_FORMATS:
+        output_format = "jpg"
+
+    try:
+        quality = max(1, min(100, int(raw_spec.get("quality", 92))))
+    except (TypeError, ValueError):
+        quality = 92
+
+    max_side = max(512, int(settings.ps_expand_max_side or 6000))
+
+    def _finalize(normalized: dict) -> dict:
+        raw_kind = str(raw_spec.get("record_kind") or raw_spec.get("task_kind") or "").strip().lower()
+        if raw_kind in {"business", "probe", "test"}:
+            normalized["record_kind"] = raw_kind
+        if raw_spec.get("is_probe"):
+            normalized["is_probe"] = True
+        if raw_spec.get("is_test"):
+            normalized["is_test"] = True
+        return normalized
+
+    # ── 局部生成 / 移除（选区 in_painting，画布尺寸不变，依赖客户端上传的选区蒙版 mask PNG）──
+    if mode == "generative_fill":
+        if orig_w > max_side or orig_h > max_side:
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "error_code": "INVALID_EXPAND_SPEC",
+                    "error_message": f"原图尺寸 {orig_w}x{orig_h} 超过上限 {max_side}px。",
+                },
+            )
+        try:
+            feather_px = max(0, min(20, int(raw_spec.get("feather_px", 0))))
+        except (TypeError, ValueError):
+            feather_px = 0
+        return _finalize({
+            "mode": "generative_fill",
+            "source_width": orig_w,
+            "source_height": orig_h,
+            "target_width": orig_w,
+            "target_height": orig_h,
+            "padding": {"top": 0, "right": 0, "bottom": 0, "left": 0},
+            "feather_px": feather_px,
+            "prompt": str(raw_spec.get("prompt") or "").strip(),
+            "return_all_variants": bool(raw_spec.get("return_all_variants", True)),
+            "output_format": output_format,
+            "quality": quality,
+        })
+
+    # ── 生成式放大（Generative Upscale，2x / 4x，返回单张高清图）──
+    if mode == "generative_upscale":
+        try:
+            scale = int(raw_spec.get("scale", 2))
+        except (TypeError, ValueError):
+            scale = 0
+        if scale not in (2, 4):
+            raise HTTPException(
+                status_code=400,
+                detail={"error_code": "INVALID_EXPAND_SPEC", "error_message": "生成式放大仅支持 2x 或 4x 倍率。"},
+            )
+        target_w = orig_w * scale
+        target_h = orig_h * scale
+        upscale_max_side = max(max_side, 8192)
+        if target_w > upscale_max_side or target_h > upscale_max_side:
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "error_code": "INVALID_EXPAND_SPEC",
+                    "error_message": f"放大后尺寸 {target_w}x{target_h} 超过上限 {upscale_max_side}px。",
+                },
+            )
+        return _finalize({
+            "mode": "generative_upscale",
+            "scale": scale,
+            "source_width": orig_w,
+            "source_height": orig_h,
+            "target_width": target_w,
+            "target_height": target_h,
+            "padding": {"top": 0, "right": 0, "bottom": 0, "left": 0},
+            "prompt": "",
+            "return_all_variants": False,
+            "output_format": output_format,
+            "quality": quality,
+        })
+
     anchor = str(raw_spec.get("anchor") or "center").strip().lower()
     if mode == "target_size" and isinstance(raw_spec.get("target_size"), dict):
         anchor = str(raw_spec["target_size"].get("anchor") or anchor).strip().lower()
@@ -403,7 +492,7 @@ def normalize_expand_spec(raw_spec: dict[str, Any], orig_w: int, orig_h: int) ->
     else:
         raise HTTPException(
             status_code=400,
-            detail={"error_code": "INVALID_EXPAND_SPEC", "error_message": f"不支持的扩图模式：{mode}"},
+            detail={"error_code": "INVALID_EXPAND_SPEC", "error_message": f"不支持的任务模式：{mode}"},
         )
 
     if (pad_top + pad_right + pad_bottom + pad_left) <= 0:
@@ -414,7 +503,6 @@ def normalize_expand_spec(raw_spec: dict[str, Any], orig_w: int, orig_h: int) ->
 
     target_w = orig_w + pad_left + pad_right
     target_h = orig_h + pad_top + pad_bottom
-    max_side = max(512, int(settings.ps_expand_max_side or 6000))
     if target_w > max_side or target_h > max_side:
         raise HTTPException(
             status_code=400,
@@ -424,18 +512,7 @@ def normalize_expand_spec(raw_spec: dict[str, Any], orig_w: int, orig_h: int) ->
             },
         )
 
-    output_format = str(raw_spec.get("output_format") or "jpg").strip().lower()
-    if output_format == "jpeg":
-        output_format = "jpg"
-    if output_format not in _VALID_OUTPUT_FORMATS:
-        output_format = "jpg"
-
-    try:
-        quality = max(1, min(100, int(raw_spec.get("quality", 92))))
-    except (TypeError, ValueError):
-        quality = 92
-
-    normalized = {
+    return _finalize({
         "mode": mode,
         "source_width": orig_w,
         "source_height": orig_h,
@@ -451,15 +528,7 @@ def normalize_expand_spec(raw_spec: dict[str, Any], orig_w: int, orig_h: int) ->
         "return_all_variants": bool(raw_spec.get("return_all_variants", True)),
         "output_format": output_format,
         "quality": quality,
-    }
-    raw_kind = str(raw_spec.get("record_kind") or raw_spec.get("task_kind") or "").strip().lower()
-    if raw_kind in {"business", "probe", "test"}:
-        normalized["record_kind"] = raw_kind
-    if raw_spec.get("is_probe"):
-        normalized["is_probe"] = True
-    if raw_spec.get("is_test"):
-        normalized["is_test"] = True
-    return normalized
+    })
 
 
 # ─── Worker 反向 WebSocket 调度中心 ──────────────────────
@@ -620,6 +689,9 @@ class ExpandCoordinator:
                 "spec": spec,
                 "timeout_sec": max(30, int(settings.ps_expand_task_timeout_seconds or 90)),
             }
+            mask_filename = str(spec.get("mask_filename") or "").strip()
+            if mask_filename and _SAFE_SEGMENT_RE.match(mask_filename):
+                payload["mask_url"] = f"/api/v1/expand/internal/input/{task_id}/{mask_filename}"
 
             try:
                 await idle_worker.websocket.send_json(payload)
@@ -1517,6 +1589,10 @@ def _to_client_error_message(status: str, error_code: Optional[str]) -> Optional
     code = str(error_code or "").strip().upper()
     if code == "PS_CONTENT_VIOLATION":
         return "画面内容触发安全限制，请调整后重试。"
+    if code == "INVALID_FILL_MASK":
+        return "选区蒙版无效，请重新拉取选区后重试。"
+    if code == "PS_UPSCALE_UNSUPPORTED":
+        return "当前订阅机 Photoshop 版本暂不支持生成式放大（需 PS 27+），请联系管理员。"
     if code == "INVALID_EXPAND_SPEC":
         return "扩图参数不符合要求，请调整范围后重试。"
     if code == "CLIENT_TASK_ACTIVE":
@@ -1567,6 +1643,7 @@ async def get_expand_worker_status(authorization: Optional[str] = Header(default
 async def create_expand_task(
     image: UploadFile = File(...),
     spec: str = Form(...),
+    mask: Optional[UploadFile] = File(default=None),
     authorization: Optional[str] = Header(default=None),
 ):
     _verify_client_auth(authorization)
@@ -1605,6 +1682,45 @@ async def create_expand_task(
         )
 
     normalized_spec = normalize_expand_spec(raw_spec, orig_w, orig_h)
+
+    mask_bytes: Optional[bytes] = None
+    mask_filename = ""
+    if normalized_spec["mode"] == "generative_fill":
+        if mask is None:
+            raise HTTPException(
+                status_code=400,
+                detail={"error_code": "INVALID_FILL_MASK", "error_message": "局部生成/移除模式必须上传选区蒙版（mask）。"},
+            )
+        mask_bytes = await mask.read()
+        if not mask_bytes:
+            raise HTTPException(
+                status_code=400,
+                detail={"error_code": "INVALID_FILL_MASK", "error_message": "上传的选区蒙版为空。"},
+            )
+        if len(mask_bytes) > max_bytes:
+            raise HTTPException(
+                status_code=413,
+                detail={"error_code": "INVALID_FILL_MASK", "error_message": f"选区蒙版超过 {max_bytes // (1024 * 1024)}MB 限制。"},
+            )
+        try:
+            with Image.open(BytesIO(mask_bytes)) as m_img:
+                mask_w, mask_h = m_img.size
+        except (UnidentifiedImageError, OSError):
+            raise HTTPException(
+                status_code=400,
+                detail={"error_code": "INVALID_FILL_MASK", "error_message": "无法解析上传的选区蒙版格式。"},
+            )
+        if mask_w != orig_w or mask_h != orig_h:
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "error_code": "INVALID_FILL_MASK",
+                    "error_message": f"选区蒙版尺寸 {mask_w}x{mask_h} 与原图 {orig_w}x{orig_h} 不一致。",
+                },
+            )
+        mask_filename = "mask.png"
+        normalized_spec["mask_filename"] = mask_filename
+
     client_id = str(raw_spec.get("client_id") or "").strip()[:128]
     client_request_id = str(raw_spec.get("client_request_id") or "").strip()[:128]
 
@@ -1635,7 +1751,7 @@ async def create_expand_task(
                     status_code=409,
                     content={
                         "error_code": "CLIENT_TASK_ACTIVE",
-                        "error_message": "你当前已有扩图任务正在排队或执行中，请等待完成或先取消排队。",
+                        "error_message": "你当前已有任务正在排队或执行中，请等待完成或先取消排队。",
                         "active_task_id": existing["task_id"],
                     },
                 )
@@ -1653,6 +1769,8 @@ async def create_expand_task(
 
         tdir = _task_dir(task_id)
         (tdir / input_filename).write_bytes(raw_bytes)
+        if mask_bytes and mask_filename:
+            (tdir / mask_filename).write_bytes(mask_bytes)
 
         requested_variants = 3 if normalized_spec.get("return_all_variants", True) else 1
         conn.execute(
@@ -1740,7 +1858,7 @@ async def get_expand_output_file(
     _verify_client_auth(authorization)
     if not _SAFE_SEGMENT_RE.match(task_id) or not _SAFE_SEGMENT_RE.match(filename):
         raise HTTPException(status_code=400, detail="Invalid file path")
-    if filename.startswith("input."):
+    if filename.startswith("input.") or filename.startswith("mask."):
         raise HTTPException(status_code=403, detail="Input files are internal only")
     target = (_expand_storage_root() / task_id / filename).resolve()
     if not target.is_file() or _expand_storage_root().resolve() not in target.parents:

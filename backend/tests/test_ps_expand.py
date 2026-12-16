@@ -746,6 +746,158 @@ class TestPsExpand(unittest.TestCase):
         finally:
             job_store._DB_PATH = orig_store_db
 
+    def test_generative_fill_mask_validation_and_end_to_end_dispatch(self) -> None:
+        """验证选区局部生成/移除（generative_fill）：蒙版校验、安全隔离、mask_url 下发与 3 变体交付。"""
+        img = _make_png_bytes(200, 100)
+        good_mask = _make_png_bytes(200, 100, color=(255, 255, 255))
+        wrong_size_mask = _make_png_bytes(100, 100, color=(255, 255, 255))
+
+        # 1. 缺少 mask 应拒收
+        r_no_mask = self.client.post(
+            "/api/v1/expand/tasks",
+            headers=self.CLIENT_HEADERS,
+            files={"image": ("demo.png", img, "image/png")},
+            data={"spec": json.dumps({"mode": "generative_fill", "prompt": "移除背景路人"})},
+        )
+        self.assertEqual(r_no_mask.status_code, 400)
+        self.assertEqual(r_no_mask.json()["detail"]["error_code"], "INVALID_FILL_MASK")
+
+        # 2. mask 尺寸与原图不一致应拒收
+        r_bad_size = self.client.post(
+            "/api/v1/expand/tasks",
+            headers=self.CLIENT_HEADERS,
+            files={
+                "image": ("demo.png", img, "image/png"),
+                "mask": ("mask.png", wrong_size_mask, "image/png"),
+            },
+            data={"spec": json.dumps({"mode": "generative_fill", "prompt": ""})},
+        )
+        self.assertEqual(r_bad_size.status_code, 400)
+        self.assertEqual(r_bad_size.json()["detail"]["error_code"], "INVALID_FILL_MASK")
+
+        # 3. 合法提交（支持留空 prompt 自然移除）并走完整 Worker 派单与回传闭环
+        r_ok = self.client.post(
+            "/api/v1/expand/tasks",
+            headers=self.CLIENT_HEADERS,
+            files={
+                "image": ("demo.png", img, "image/png"),
+                "mask": ("mask.png", good_mask, "image/png"),
+            },
+            data={"spec": json.dumps({"mode": "generative_fill", "prompt": "", "client_id": "mac:designer"})},
+        )
+        self.assertEqual(r_ok.status_code, 202)
+        task_id = r_ok.json()["task_id"]
+
+        # 客户端不得直接下载内部 mask.png
+        r_forbid = self.client.get(f"/api/v1/expand/files/{task_id}/mask.png", headers=self.CLIENT_HEADERS)
+        self.assertEqual(r_forbid.status_code, 403)
+
+        with self.client.websocket_connect("/api/v1/expand/worker?worker_id=win-ps-01&token=test-worker-secret") as ws:
+            ws.send_json({"type": "worker.hello", "ps_version": "26.0.0", "worker_version": "1.1.0"})
+            assigned = ws.receive_json()
+            self.assertEqual(assigned["task_id"], task_id)
+            self.assertEqual(assigned["spec"]["mode"], "generative_fill")
+            self.assertTrue(assigned["mask_url"].endswith("/mask.png"))
+
+            # Worker 可用 X-Worker-Token 正常下载 mask_url
+            r_dl_mask = self.client.get(assigned["mask_url"], headers=self.WORKER_HEADERS)
+            self.assertEqual(r_dl_mask.status_code, 200)
+            self.assertEqual(r_dl_mask.content, good_mask)
+
+            # Worker 上传 1 份共享 PSD + 3 张预览图并交付结果
+            fake_psd = b"8BPS" + b"\x00\x01" + b"\x00" * 30
+            r_psd = self.client.post(
+                assigned["upload_url"],
+                headers=self.WORKER_HEADERS,
+                data={"task_id": task_id, "variant_index": "0", "artifact_type": "psd"},
+                files={"file": ("v0.psd", fake_psd, "application/octet-stream")},
+            )
+            self.assertEqual(r_psd.status_code, 200)
+            psd_url = r_psd.json()["url"]
+
+            outputs = []
+            for idx in range(3):
+                r_prev = self.client.post(
+                    assigned["upload_url"],
+                    headers=self.WORKER_HEADERS,
+                    data={"task_id": task_id, "variant_index": str(idx), "artifact_type": "preview"},
+                    files={"file": (f"v{idx}.png", img, "image/png")},
+                )
+                self.assertEqual(r_prev.status_code, 200)
+                body = r_prev.json()
+                outputs.append({
+                    "variant_index": idx,
+                    "url": body["url"],
+                    "psd_url": psd_url,
+                    "width": body["width"],
+                    "height": body["height"],
+                    "size_bytes": body["size_bytes"],
+                    "psd_size_bytes": len(fake_psd),
+                })
+
+            ws.send_json({
+                "type": "task.result",
+                "task_id": task_id,
+                "outputs": outputs,
+                "requested_variants": 3,
+                "variants_complete": True,
+                "duration_ms": 14200,
+            })
+            ack = ws.receive_json()
+            self.assertTrue(ack["accepted"])
+
+        client_res = self.client.get(f"/api/v1/expand/tasks/{task_id}", headers=self.CLIENT_HEADERS).json()
+        self.assertEqual(client_res["status"], "succeeded")
+        self.assertEqual(len(client_res["outputs"]), 3)
+
+    def test_generative_upscale_validation_and_unsupported_error(self) -> None:
+        """验证生成式放大（generative_upscale）：倍率校验、单输出与 PS 版本不支持错误提示。"""
+        img = _make_png_bytes(400, 300)
+
+        # 非法倍率 3x 拒收
+        r_bad = self.client.post(
+            "/api/v1/expand/tasks",
+            headers=self.CLIENT_HEADERS,
+            files={"image": ("demo.png", img, "image/png")},
+            data={"spec": json.dumps({"mode": "generative_upscale", "scale": 3})},
+        )
+        self.assertEqual(r_bad.status_code, 400)
+
+        # 合法 2x 放大任务
+        r_ok = self.client.post(
+            "/api/v1/expand/tasks",
+            headers=self.CLIENT_HEADERS,
+            files={"image": ("demo.png", img, "image/png")},
+            data={"spec": json.dumps({"mode": "generative_upscale", "scale": 2, "client_id": "mac:designer2"})},
+        )
+        self.assertEqual(r_ok.status_code, 202)
+        task_id = r_ok.json()["task_id"]
+
+        with self.client.websocket_connect("/api/v1/expand/worker?worker_id=win-ps-01&token=test-worker-secret") as ws:
+            ws.send_json({"type": "worker.hello", "ps_version": "26.0.0", "worker_version": "1.1.0"})
+            assigned = ws.receive_json()
+            self.assertEqual(assigned["task_id"], task_id)
+            self.assertEqual(assigned["spec"]["mode"], "generative_upscale")
+            self.assertEqual(assigned["spec"]["scale"], 2)
+            self.assertEqual(assigned["spec"]["target_width"], 800)
+            self.assertEqual(assigned["spec"]["target_height"], 600)
+            self.assertFalse(assigned["spec"]["return_all_variants"])
+
+            # 模拟订阅机 PS 26.0 上报 PS_UPSCALE_UNSUPPORTED
+            ws.send_json({
+                "type": "task.error",
+                "task_id": task_id,
+                "error_code": "PS_UPSCALE_UNSUPPORTED",
+                "error_message": "PS 26.0 does not support generativeUpscale",
+            })
+            ack = ws.receive_json()
+            self.assertTrue(ack["accepted"])
+
+        res = self.client.get(f"/api/v1/expand/tasks/{task_id}", headers=self.CLIENT_HEADERS).json()
+        self.assertEqual(res["status"], "failed")
+        self.assertEqual(res["error_code"], "PS_UPSCALE_UNSUPPORTED")
+        self.assertIn("PS 27+", res["error_message"])
+
 
     def test_cross_db_stats_sync_retry_backfill_idempotency_and_overview_filtering(self) -> None:
         """验收测试：8035 独立库 -> 8000 主库同步、断线补传、历史回填、幂等去重、重启持久、业务/探测/测试分离及时间筛选。"""

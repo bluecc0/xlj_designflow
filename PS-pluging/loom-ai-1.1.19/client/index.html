@@ -10,7 +10,10 @@
 <body>
   <main class="panel">
     <div class="title-row">
-      <h1 class="title">Loom AI</h1>
+      <div class="title-group">
+        <h1 class="title">Loom AI</h1>
+        <span class="version-tag">v2.1.0</span>
+      </div>
       <span id="connectionStatus" class="connection-status connection-status--checking">检测中</span>
     </div>
 
@@ -18,11 +21,19 @@
       <textarea
         id="promptInput"
         class="prompt-input"
-        placeholder="提示词（可选，留空无缝扩展）"
+        placeholder="提示词（留空：扩图无缝延伸 / 选区自然移除）"
       ></textarea>
 
       <div class="action-stack">
+        <button id="fillButton" class="primary-button" type="button">局部生成 / 移除</button>
         <button id="expandButton" class="primary-button" type="button">生成式扩展</button>
+        <div class="upscale-row">
+          <div class="scale-toggle" role="group" aria-label="放大倍率">
+            <button id="scale2xButton" class="scale-option scale-option--active" type="button" data-scale="2">2x</button>
+            <button id="scale4xButton" class="scale-option" type="button" data-scale="4">4x</button>
+          </div>
+          <button id="upscaleButton" class="secondary-button upscale-button" type="button">生成式放大</button>
+        </div>
         <button id="cancelButton" class="cancel-button cancel-button--hidden" type="button">取消</button>
       </div>
     </section>

@@ -19,7 +19,11 @@
   var connectionStatus = document.getElementById("connectionStatus");
 
   var promptInput = document.getElementById("promptInput");
+  var fillButton = document.getElementById("fillButton");
   var expandButton = document.getElementById("expandButton");
+  var upscaleButton = document.getElementById("upscaleButton");
+  var scale2xButton = document.getElementById("scale2xButton");
+  var scale4xButton = document.getElementById("scale4xButton");
   var cancelButton = document.getElementById("cancelButton");
 
   var variantsSection = document.getElementById("variantsSection");
@@ -41,7 +45,8 @@
   var cropSession = null;       // { documentId, documentName, origWidth, origHeight, resolution, historyLength, preCropImagePath }
   var cropPollTimerId = null;
   var cropHandling = false;
-  var activeTask = null;        // { taskId, documentId, groupName, startedAt, cancelled, stageText, remoteStatus, queuePosition }
+  var activeTask = null;        // { mode, taskId, documentId, groupName, historyLabel, startedAt, cancelled, stageText, remoteStatus, queuePosition }
+  var selectedUpscaleFactor = 2;
   var lastWorkerStatus = { reachable: false, online: false, busy: false, queue_length: 0, avg_duration_sec: 20 };
   var busyTimerId = null;
   var statusTimerId = null;
@@ -102,18 +107,44 @@
     }
   }
 
+  function setUpscaleFactor(scale) {
+    selectedUpscaleFactor = Number(scale) === 4 ? 4 : 2;
+    if (scale2xButton) scale2xButton.classList.toggle("scale-option--active", selectedUpscaleFactor === 2);
+    if (scale4xButton) scale4xButton.classList.toggle("scale-option--active", selectedUpscaleFactor === 4);
+    updateActionButtonsLabel();
+  }
+
+  function updateActionButtonsLabel() {
+    if (fillButton) {
+      if (phase === "waiting_result" && activeTask && activeTask.mode === "fill") {
+        var fillSecs = Math.max(0, Math.floor((Date.now() - activeTask.startedAt) / 1000));
+        fillButton.textContent = (activeTask.stageText || "生成中") + " · " + fillSecs + "s";
+      } else {
+        fillButton.textContent = "局部生成 / 移除";
+      }
+    }
+    if (expandButton) {
+      if (phase === "selecting_crop") {
+        expandButton.textContent = "拖出范围 · Enter 确认";
+      } else if (phase === "waiting_result" && activeTask && activeTask.mode === "expand") {
+        var expSecs = Math.max(0, Math.floor((Date.now() - activeTask.startedAt) / 1000));
+        expandButton.textContent = (activeTask.stageText || "扩图中") + " · " + expSecs + "s";
+      } else {
+        expandButton.textContent = "生成式扩展";
+      }
+    }
+    if (upscaleButton) {
+      if (phase === "waiting_result" && activeTask && activeTask.mode === "upscale") {
+        var upSecs = Math.max(0, Math.floor((Date.now() - activeTask.startedAt) / 1000));
+        upscaleButton.textContent = (activeTask.stageText || "放大中") + " · " + upSecs + "s";
+      } else {
+        upscaleButton.textContent = "生成式放大 " + selectedUpscaleFactor + "x";
+      }
+    }
+  }
+
   function updateExpandButtonLabel() {
-    if (!expandButton) return;
-    if (phase === "selecting_crop") {
-      expandButton.textContent = "拖出范围 · Enter 确认";
-      return;
-    }
-    if (phase === "waiting_result" && activeTask) {
-      var secs = Math.max(0, Math.floor((Date.now() - activeTask.startedAt) / 1000));
-      expandButton.textContent = (activeTask.stageText || "扩图中") + " · " + secs + "s";
-      return;
-    }
-    expandButton.textContent = "生成式扩展";
+    updateActionButtonsLabel();
   }
 
   function formatEtaText(aheadCount, avgSec) {
@@ -150,7 +181,11 @@
     phase = nextPhase;
     var locked = phase !== "idle";
 
+    if (fillButton) fillButton.disabled = locked;
     if (expandButton) expandButton.disabled = locked;
+    if (upscaleButton) upscaleButton.disabled = locked;
+    if (scale2xButton) scale2xButton.disabled = locked;
+    if (scale4xButton) scale4xButton.disabled = locked;
     if (promptInput) promptInput.disabled = phase === "waiting_result";
     if (openTemplateButton) openTemplateButton.disabled = locked;
     if (exportAssetsButton) exportAssetsButton.disabled = locked;
@@ -186,8 +221,9 @@
 
     // 仅放行明确由设计师本地画布状态导致的可操作提示
     if (/请先在 Photoshop 中打开|请先打开/.test(raw)) return "请先在 Photoshop 中打开图片文档。";
+    if (/请先在 Photoshop 中拉出选区/.test(raw)) return "请先在 Photoshop 中拉出选区后再执行局部生成或移除。";
     if (/目标文档已关闭/.test(raw)) return "目标文档已关闭，请重新打开后再试。";
-    if (/扩展图层已不存在/.test(raw)) return "当前扩展图层已不存在，无法切换变体。";
+    if (/扩展图层已不存在/.test(raw)) return "当前生成图层已不存在，无法切换变体。";
     if (/请先将模板副本另存为货号文件名/.test(raw)) return "请先将模板副本另存为货号文件名，例如 ABC-123.psd。";
     if (/无法从当前文档名获取货号/.test(raw)) return "无法从当前文档名获取货号，请先保存为货号文件名。";
     return fallbackMessage || "操作失败，请稍后重试。";
@@ -198,14 +234,20 @@
       return makeUserError("任务已取消。", "CANCELLED");
     }
     if (status === "timeout") {
-      return makeUserError("扩图超时，请稍后重试。", "TIMEOUT");
+      return makeUserError("处理超时，请稍后重试。", "TIMEOUT");
     }
     var code = String(errorCode || "").toUpperCase();
     if (code === "PS_CONTENT_VIOLATION") {
       return makeUserError("画面内容触发安全限制，请调整后重试。", code);
     }
+    if (code === "INVALID_FILL_MASK") {
+      return makeUserError("选区蒙版无效，请重新拉取选区后重试。", code);
+    }
+    if (code === "PS_UPSCALE_UNSUPPORTED") {
+      return makeUserError("当前订阅机 Photoshop 版本暂不支持生成式放大（需 PS 27+），请联系管理员。", code);
+    }
     if (code === "INVALID_EXPAND_SPEC") {
-      return makeUserError("扩图参数不符合要求，请调整范围后重试。", code);
+      return makeUserError("任务参数不符合要求，请调整后重试。", code);
     }
     if (
       code === "PS_AUTH_EXPIRED" ||
@@ -216,9 +258,9 @@
       code === "PS_CEP_UNAVAILABLE" ||
       code === "PS_HOST_SCRIPT_MISSING"
     ) {
-      return makeUserError("扩图服务暂不可用，请联系管理员处理。", code);
+      return makeUserError("AI 服务暂不可用，请联系管理员处理。", code);
     }
-    return makeUserError("扩图失败，请稍后重试。", code || "EXPAND_FAILED");
+    return makeUserError("处理失败，请稍后重试。", code || "EXPAND_FAILED");
   }
 
   // ─── 前置校验 ─────────────────────────────────────────
@@ -396,9 +438,11 @@
     try {
       setPhase("waiting_result");
       activeTask = {
+        mode: "expand",
         taskId: null,
         documentId: session.documentId,
         groupName: "AI 扩展 " + utils.formatShortClock(new Date()),
+        historyLabel: "AI 扩展",
         startedAt: Date.now(),
         cancelled: false,
         stageText: "准备原图",
@@ -478,6 +522,7 @@
         taskId: submitRes.task_id,
         documentId: session.documentId,
         groupName: activeTask.groupName,
+        historyLabel: activeTask.historyLabel || "AI 扩展",
         layerId: null,
         cacheDir: cacheDir,
         items: downloaded,
@@ -521,6 +566,222 @@
     }
   }
 
+  // ─── 选区局部生成 / 移除主流程 ───────────────────────
+
+  async function handleStartFill() {
+    var captured = null;
+    try {
+      ensureHostReady();
+      if (phase !== "idle") return;
+
+      setStatus("正在检查选区并导出蒙版...", "default");
+      captured = await hostBridge.evalHost("captureGenerativeFillInputs", {});
+
+      var userPrompt = promptInput ? (promptInput.value || "").trim() : "";
+      var isAutoRemove = !userPrompt;
+
+      setPhase("waiting_result");
+      activeTask = {
+        mode: "fill",
+        taskId: null,
+        documentId: captured.documentId,
+        groupName: (isAutoRemove ? "AI 移除 " : "AI 局部生成 ") + utils.formatShortClock(new Date()),
+        historyLabel: isAutoRemove ? "AI 移除" : "AI 局部生成",
+        startedAt: Date.now(),
+        cancelled: false,
+        stageText: "提交任务",
+        remoteStatus: "submitting",
+        queuePosition: 0
+      };
+      updateActionButtonsLabel();
+      setConnectionState("生成中", "busy");
+      setStatus(isAutoRemove ? "正在提交移除任务..." : "正在提交局部生成任务...", "default");
+      appendLog(
+        (isAutoRemove ? "选区自然移除（留空提示词）" : ("选区局部生成：「" + userPrompt.slice(0, 32) + "」")) +
+        "，画布 " + captured.origWidth + "x" + captured.origHeight + "。",
+        "muted"
+      );
+
+      var submitRes = await api.submitFillTask({
+        imagePath: captured.imagePath,
+        maskPath: captured.maskPath,
+        prompt: userPrompt,
+        outputFormat: CONFIG.outputFormat,
+        quality: CONFIG.outputQuality,
+        clientRequestId: "loom-fill-" + captured.documentId + "-" + Date.now()
+      });
+
+      if (!activeTask || activeTask.cancelled) return;
+      activeTask.taskId = submitRes.task_id;
+      var qPos = Number(submitRes.queue_position || 1);
+      activeTask.remoteStatus = String(submitRes.status || "queued");
+      activeTask.queuePosition = qPos;
+      activeTask.stageText = qPos > 1 ? ("排队第" + qPos + "位") : "排队中";
+      setConnectionState(activeTask.remoteStatus === "queued" ? "排队中" : "生成中", "busy");
+      updateActionButtonsLabel();
+      updateCancelButtonLabel();
+      setStatus("任务已入队，等待订阅机处理...", "default");
+      appendLog("任务已入队：" + submitRes.task_id + (qPos ? ("（第 " + qPos + " 位）") : "") + "。", "muted");
+
+      var finalResult = await pollExpandTaskUntilDone(submitRes.task_id);
+      if (!activeTask || activeTask.cancelled) return;
+
+      var expectedCount = Number(finalResult.requested_variants || 3);
+      var actualCount = (finalResult.outputs && finalResult.outputs.length) || 0;
+      activeTask.stageText = "下载成图";
+      updateActionButtonsLabel();
+      setStatus("正在下载 " + actualCount + " 张变体成图...", "default");
+      var downloaded = await api.downloadVariantImages(finalResult.outputs, submitRes.task_id);
+      if (!activeTask || activeTask.cancelled) return;
+
+      var cacheDir = downloaded[0] ? downloaded[0].cacheDir : null;
+      utils.cleanupStaleExpandCaches(cacheDir);
+
+      activeVariants = {
+        taskId: submitRes.task_id,
+        documentId: captured.documentId,
+        groupName: activeTask.groupName,
+        historyLabel: activeTask.historyLabel,
+        layerId: null,
+        cacheDir: cacheDir,
+        items: downloaded,
+        activeIndex: 0
+      };
+
+      activeTask.stageText = "写回画布";
+      updateActionButtonsLabel();
+      setStatus("正在置入默认变体...", "default");
+      var placeResult = await applyVariantByIndex(0, true);
+      if (!placeResult || !placeResult.ok) {
+        var placeErr = (placeResult && placeResult.error) || "置入画布失败，请重试。";
+        setStatus(placeErr, "error");
+        appendLog(placeErr, "error");
+        return;
+      }
+
+      var elapsed = utils.formatElapsed(activeTask.startedAt);
+      var variantsComplete = finalResult.variants_complete !== false && downloaded.length >= expectedCount;
+      if (!variantsComplete) {
+        setStatus("完成（仅 " + downloaded.length + "/" + expectedCount + " 变体）", "default");
+        appendLog("局部生成完成，共生成 " + downloaded.length + "/" + expectedCount + " 个变体，总耗时 " + elapsed + "。", "muted");
+      } else {
+        setStatus("完成 · " + downloaded.length + " 变体", "success");
+        appendLog("局部生成完成，共 " + downloaded.length + " 个变体，总耗时 " + elapsed + "。", "success");
+      }
+    } catch (error) {
+      if (activeTask && activeTask.cancelled) return;
+      var msg = toUserFacingError(error, "局部生成失败，请稍后重试。");
+      setStatus(msg, "error");
+      appendLog(msg, "error");
+    } finally {
+      if (captured) {
+        utils.cleanupFile(captured.imagePath);
+        utils.cleanupFile(captured.maskPath);
+      }
+      activeTask = null;
+      setPhase("idle");
+      refreshWorkerStatus();
+    }
+  }
+
+  // ─── 生成式放大主流程（2x / 4x，低优先级收尾调试） ───
+
+  async function handleStartUpscale() {
+    var captured = null;
+    try {
+      ensureHostReady();
+      if (phase !== "idle") return;
+
+      var scale = selectedUpscaleFactor === 4 ? 4 : 2;
+      setStatus("正在准备原图快照...", "default");
+      captured = await hostBridge.evalHost("captureUpscaleSource", {});
+
+      var targetW = captured.origWidth * scale;
+      var targetH = captured.origHeight * scale;
+      var upscaleMax = Math.max(CONFIG.maxOutputSidePx || 6000, 8192);
+      if (targetW > upscaleMax || targetH > upscaleMax) {
+        throw makeUserError("放大后尺寸 " + targetW + "x" + targetH + " 超过上限 " + upscaleMax + "px。", "INVALID_EXPAND_SPEC");
+      }
+
+      setPhase("waiting_result");
+      activeTask = {
+        mode: "upscale",
+        taskId: null,
+        documentId: captured.documentId,
+        groupName: "AI 放大 " + scale + "x " + utils.formatShortClock(new Date()),
+        historyLabel: "AI 放大 " + scale + "x",
+        startedAt: Date.now(),
+        cancelled: false,
+        stageText: "提交任务",
+        remoteStatus: "submitting",
+        queuePosition: 0
+      };
+      updateActionButtonsLabel();
+      setConnectionState("放大中", "busy");
+      setStatus("正在提交 " + scale + "x 放大任务...", "default");
+      appendLog("提交生成式放大 " + scale + "x：" + captured.origWidth + "x" + captured.origHeight + " -> " + targetW + "x" + targetH + "。", "muted");
+
+      var submitRes = await api.submitUpscaleTask({
+        imagePath: captured.imagePath,
+        scale: scale,
+        outputFormat: "png",
+        clientRequestId: "loom-upscale-" + captured.documentId + "-" + Date.now()
+      });
+
+      if (!activeTask || activeTask.cancelled) return;
+      activeTask.taskId = submitRes.task_id;
+      var qPos = Number(submitRes.queue_position || 1);
+      activeTask.remoteStatus = String(submitRes.status || "queued");
+      activeTask.queuePosition = qPos;
+      activeTask.stageText = qPos > 1 ? ("排队第" + qPos + "位") : "排队中";
+      setConnectionState(activeTask.remoteStatus === "queued" ? "排队中" : "放大中", "busy");
+      updateActionButtonsLabel();
+      updateCancelButtonLabel();
+      setStatus("放大任务已入队，等待订阅机处理...", "default");
+
+      var finalResult = await pollExpandTaskUntilDone(submitRes.task_id);
+      if (!activeTask || activeTask.cancelled) return;
+
+      activeTask.stageText = "下载高清图";
+      updateActionButtonsLabel();
+      setStatus("正在下载放大结果...", "default");
+      var downloaded = await api.downloadVariantImages(finalResult.outputs, submitRes.task_id);
+      if (!activeTask || activeTask.cancelled || !downloaded.length) return;
+
+      var cacheDir = downloaded[0].cacheDir;
+      utils.cleanupStaleExpandCaches(cacheDir);
+      // 放大为单图结果，清空旧的 3 变体面板避免误点
+      activeVariants = null;
+      renderVariants();
+
+      activeTask.stageText = "写回画布";
+      updateActionButtonsLabel();
+      setStatus("正在放大画布并置入高清图层...", "default");
+      var applied = await hostBridge.evalHost("applyUpscaleResult", {
+        documentId: captured.documentId,
+        imagePath: downloaded[0].localPath,
+        layerName: activeTask.groupName,
+        historyLabel: activeTask.historyLabel
+      });
+
+      var elapsed = utils.formatElapsed(activeTask.startedAt);
+      setStatus("放大完成 · " + applied.width + "x" + applied.height, "success");
+      appendLog("生成式放大完成（" + applied.width + "x" + applied.height + "），耗时 " + elapsed + "。", "success");
+    } catch (error) {
+      if (activeTask && activeTask.cancelled) return;
+      var msg = toUserFacingError(error, "生成式放大失败，请稍后重试。");
+      setStatus(msg, "error");
+      appendLog(msg, "error");
+    } finally {
+      if (captured) {
+        utils.cleanupFile(captured.imagePath);
+      }
+      activeTask = null;
+      setPhase("idle");
+      refreshWorkerStatus();
+    }
+  }
+
   async function pollExpandTaskUntilDone(taskId) {
     var deadline = Date.now() + (CONFIG.taskTimeoutMs || 180000);
     while (activeTask && !activeTask.cancelled) {
@@ -541,17 +802,24 @@
         setStatus(pos > 1 ? ("排队第 " + pos + " 位（" + formatEtaText(pos - 1, lastWorkerStatus.avg_duration_sec) + "）") : "排队中...", "default");
       } else if (st === "processing") {
         activeTask.queuePosition = 0;
-        setConnectionState("扩图中", "busy");
+        var modeLabel = activeTask.mode === "fill" ? "生成中" : (activeTask.mode === "upscale" ? "放大中" : "扩图中");
+        setConnectionState(modeLabel, "busy");
         var stage = String(data.stage || "");
         if (stage === "downloading") {
           activeTask.stageText = "读取中";
           setStatus("读取原图...", "default");
         } else if (stage === "uploading") {
           activeTask.stageText = "回传中";
-          setStatus("回传变体...", "default");
+          setStatus("回传结果...", "default");
+        } else if (stage === "filling") {
+          activeTask.stageText = "生成中";
+          setStatus("局部生成中...", "default");
+        } else if (stage === "upscaling") {
+          activeTask.stageText = "放大中";
+          setStatus("生成式放大中...", "default");
         } else {
-          activeTask.stageText = "扩图中";
-          setStatus("扩图中...", "default");
+          activeTask.stageText = modeLabel;
+          setStatus(modeLabel + "...", "default");
         }
       } else if (st === "succeeded") {
         return data;
@@ -656,6 +924,7 @@
         layerId: isInitial ? null : activeVariants.layerId,
         isInitial: Boolean(isInitial),
         layerName: activeVariants.groupName || "AI 扩展",
+        historyLabel: activeVariants.historyLabel || "AI 扩展",
         variantIndex: index,
         totalVariants: activeVariants.items.length || 3,
         imagePath: item.localPath,
@@ -882,7 +1151,11 @@
 
   // ─── 事件绑定与启动 ───────────────────────────────────
 
+  if (fillButton) fillButton.addEventListener("click", handleStartFill);
   if (expandButton) expandButton.addEventListener("click", handleStartExpand);
+  if (upscaleButton) upscaleButton.addEventListener("click", handleStartUpscale);
+  if (scale2xButton) scale2xButton.addEventListener("click", function () { setUpscaleFactor(2); });
+  if (scale4xButton) scale4xButton.addEventListener("click", function () { setUpscaleFactor(4); });
   if (cancelButton) cancelButton.addEventListener("click", handleCancelAction);
   if (openTemplateButton) openTemplateButton.addEventListener("click", handleOpenTemplate);
   if (exportAssetsButton) exportAssetsButton.addEventListener("click", handleExportAssets);
@@ -891,7 +1164,7 @@
   if (promptInput) {
     promptInput.addEventListener("keydown", function (event) {
       if ((event.ctrlKey || event.metaKey) && event.key === "Enter" && phase === "idle") {
-        handleStartExpand();
+        handleStartFill();
       }
     });
   }
@@ -907,6 +1180,7 @@
   // 启动初始化
   utils.cleanupStaleExpandCaches(null);
   registerPhotoshopCropListener();
+  setUpscaleFactor(2);
   setPhase("idle");
   setLogExpanded(false);
   appendLog("Loom AI v" + CONFIG.version + " 已就绪。", "muted");
