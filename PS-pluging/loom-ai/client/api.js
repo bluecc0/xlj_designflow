@@ -78,9 +78,6 @@
     }
     if (status === 400 || code === "INVALID_FILL_MASK") {
       if (code === "INVALID_FILL_MASK") {
-        if (/全选整张画布无法执行局部填充/.test(detail)) {
-          return makeUserError("全选整张画布无法执行局部填充，请框选需要编辑或移除的局部区域后重试。", "INVALID_FILL_MASK", status);
-        }
         return makeUserError("选区蒙版无效，请重新拉取选区后重试。", "INVALID_FILL_MASK", status);
       }
       return makeUserError("任务参数不符合要求，请调整后重试。", "INVALID_EXPAND_SPEC", status);

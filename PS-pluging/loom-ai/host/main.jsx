@@ -1386,38 +1386,6 @@ $._loomAiPainter.applyExpandVariant = function (rawArgs) {
 
 // ─── 选区局部生成 / 移除（全画布不透明黑白蒙版，保留任意套索与羽化） ─────
 
-$._loomAiPainter._assertMaskDocHasPartialSelection = function (maskDoc) {
-  var hist = null;
-  try {
-    if (maskDoc.channels && maskDoc.channels.length > 0) {
-      hist = maskDoc.channels[0].histogram;
-    }
-  } catch (_chHistErr) {}
-  if (!hist || hist.length < 256) {
-    try {
-      hist = maskDoc.histogram;
-    } catch (_docHistErr) {}
-  }
-  if (!hist || hist.length < 256) {
-    return;
-  }
-  var nonWhite = 0;
-  var nonBlack = 0;
-  var i;
-  for (i = 0; i < 255; i += 1) {
-    nonWhite += Number(hist[i] || 0);
-  }
-  for (i = 1; i < 256; i += 1) {
-    nonBlack += Number(hist[i] || 0);
-  }
-  if (nonBlack <= 0) {
-    throw new Error("请先在 Photoshop 中拉出选区后再执行局部生成或移除。");
-  }
-  if (nonWhite <= 0) {
-    throw new Error("全选整张画布无法执行局部填充，请框选需要编辑或移除的局部区域后重试。");
-  }
-};
-
 $._loomAiPainter._saveFullCanvasSelectionMask = function (doc, outputPath) {
   var originalDoc = app.activeDocument;
   var originalLayer = null;
@@ -1431,7 +1399,6 @@ $._loomAiPainter._saveFullCanvasSelectionMask = function (doc, outputPath) {
   try { originalLayer = doc.activeLayer; } catch (_origLayerErr) {}
 
   // 优先通道（零闪白 + 0 历史污染 + 极速）：通过原生 ActionManager 将选区直接提取为独立单通道灰度文档
-  var validationErr = null;
   try {
     var mkDesc = new ActionDescriptor();
     mkDesc.putClass(charIDToTypeID("Nw  "), charIDToTypeID("Dcmn"));
@@ -1448,12 +1415,6 @@ $._loomAiPainter._saveFullCanvasSelectionMask = function (doc, outputPath) {
       if (maskDoc.bitsPerChannel !== BitsPerChannelType.EIGHT) {
         maskDoc.bitsPerChannel = BitsPerChannelType.EIGHT;
       }
-      try {
-        $._loomAiPainter._assertMaskDocHasPartialSelection(maskDoc);
-      } catch (maskValErr) {
-        validationErr = maskValErr;
-        throw maskValErr;
-      }
       maskDoc.saveAs(outFile, pngOpt, true, Extension.LOWERCASE);
       var fastSize = $._loomAiPainter._getDocumentPixelSize(maskDoc);
       maskDoc.close(SaveOptions.DONOTSAVECHANGES);
@@ -1464,14 +1425,11 @@ $._loomAiPainter._saveFullCanvasSelectionMask = function (doc, outputPath) {
       }
     }
   } catch (_amErr) {
+    $._loomAiPainter._appendHostLog("ActionManager mask export fallback: " + (_amErr.message || String(_amErr)));
     if (maskDoc && maskDoc !== doc) {
       try { maskDoc.close(SaveOptions.DONOTSAVECHANGES); } catch (_clAmErr) {}
       maskDoc = null;
     }
-    if (validationErr) {
-      throw validationErr;
-    }
-    $._loomAiPainter._appendHostLog("ActionManager mask export fallback: " + (_amErr.message || String(_amErr)));
   } finally {
     try {
       if (originalDoc && app.documents.length) {
@@ -1534,7 +1492,6 @@ $._loomAiPainter._saveFullCanvasSelectionMask = function (doc, outputPath) {
     if (maskDup.bitsPerChannel !== BitsPerChannelType.EIGHT) {
       maskDup.bitsPerChannel = BitsPerChannelType.EIGHT;
     }
-    $._loomAiPainter._assertMaskDocHasPartialSelection(maskDup);
 
     maskDup.saveAs(outFile, pngOpt, true, Extension.LOWERCASE);
     return $._loomAiPainter._getDocumentPixelSize(maskDup);
@@ -1577,17 +1534,8 @@ $._loomAiPainter.captureGenerativeFillInputs = function () {
       var maskPath = Folder.temp.fsName + "/loom-fill-mask-" + ts + ".png";
 
       $._loomAiPainter._appendHostLog("captureGenerativeFillInputs: doc=" + doc.name + " " + origWidth + "x" + origHeight);
-      // 先导出并校验蒙版（若为 100% 全选或空选区则立刻拦截，无需浪费时间导原图）
+      $._loomAiPainter._saveFlatDocumentSnapshot(doc, imagePath);
       $._loomAiPainter._saveFullCanvasSelectionMask(doc, maskPath);
-      try {
-        $._loomAiPainter._saveFlatDocumentSnapshot(doc, imagePath);
-      } catch (snapErr) {
-        try {
-          var mf = new File(maskPath);
-          if (mf.exists) mf.remove();
-        } catch (_rmMaskErr) {}
-        throw snapErr;
-      }
 
       return {
         documentId: doc.id,

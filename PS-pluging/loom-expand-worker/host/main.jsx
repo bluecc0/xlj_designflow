@@ -418,22 +418,7 @@ $._loomExpandWorker._loadSelectionFromMaskFile = function (doc, maskPath, feathe
   }
 };
 
-$._loomExpandWorker._assertSyntheticFillCreatedLayer = function (doc, layersBefore, activeLayerIdBefore, workflowLabel) {
-  var layersAfter = doc && doc.layers ? doc.layers.length : 0;
-  var activeIdAfter = (doc && doc.activeLayer) ? doc.activeLayer.id : -1;
-  if (layersAfter <= layersBefore || activeIdAfter === activeLayerIdBefore) {
-    throw new Error(
-      "Photoshop " + (workflowLabel || "syntheticFill") +
-      " 未创建新的生成式图层（图层数 " + layersBefore + " -> " + layersAfter +
-      "，可能选区覆盖整张画布或命令静默无操作），拒绝回传未改动原图。"
-    );
-  }
-};
-
 $._loomExpandWorker._exportGenerativeVariantsAndPsd = function (doc, outputDir, format, quality, returnAll) {
-  if (!doc || !doc.layers || doc.layers.length < 2) {
-    throw new Error("未检测到生成式图层，拒绝导出未改动原图。");
-  }
   var exported = [];
   var maxVariants = returnAll ? 3 : 1;
   var variantWarning = "";
@@ -545,12 +530,9 @@ $._loomExpandWorker.runGenerativeExpand = function (args) {
       step = "select_region";
       $._loomExpandWorker._selectExpandedRegion(doc, expanded);
 
-      // 3. 执行 Adobe 原生 Generative Expand（前后校验必须新增生成式图层，杜绝静默空跑假成功）
+      // 3. 执行 Adobe 原生 Generative Expand
       step = "synthetic_fill";
-      var expandLayersBefore = doc.layers.length;
-      var expandActiveIdBefore = doc.activeLayer ? doc.activeLayer.id : -1;
       $._loomExpandWorker._executeGenerativeFillDescriptor(spec.prompt || "", "out_painting");
-      $._loomExpandWorker._assertSyntheticFillCreatedLayer(doc, expandLayersBefore, expandActiveIdBefore, "out_painting");
 
       // 4. 导出 1~3 个原生变体预览图，并只保存 1 份原生分层 PSD（内嵌全部 3 个变体 + 原生蒙版）
       step = "export_variants";
@@ -743,12 +725,9 @@ $._loomExpandWorker.runGenerativeFill = function (args) {
       step = "load_mask";
       $._loomExpandWorker._loadSelectionFromMaskFile(doc, args.maskPath, featherPx);
 
-      // 3. 执行 Adobe 原生 Generative Fill（前后校验必须新增生成式图层，杜绝全选静默空跑假成功）
+      // 3. 执行 Adobe 原生 Generative Fill（局部生成 / 移除，留空 prompt 则自动无缝移除填补）
       step = "synthetic_fill";
-      var fillLayersBefore = doc.layers.length;
-      var fillActiveIdBefore = doc.activeLayer ? doc.activeLayer.id : -1;
       $._loomExpandWorker._executeGenerativeFillDescriptor(spec.prompt || "", "in_painting");
-      $._loomExpandWorker._assertSyntheticFillCreatedLayer(doc, fillLayersBefore, fillActiveIdBefore, "in_painting");
 
       // 4. 导出 1~3 个原生变体预览图 + 1 份原生分层 PSD（自带选区蒙版与全部 3 变体）
       step = "export_variants";

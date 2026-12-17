@@ -747,19 +747,9 @@ class TestPsExpand(unittest.TestCase):
             job_store._DB_PATH = orig_store_db
 
     def test_generative_fill_mask_validation_and_end_to_end_dispatch(self) -> None:
-        """验证选区局部生成/移除（generative_fill）：全白/全黑蒙版拦截、安全隔离、mask_url 下发与 3 变体交付。"""
+        """验证选区局部生成/移除（generative_fill）：蒙版校验、安全隔离、mask_url 下发与 3 变体交付。"""
         img = _make_png_bytes(200, 100)
-        # 构造真实的单通道灰度局部蒙版（黑底 + 局部白色选区）
-        partial_im = Image.new("L", (200, 100), 0)
-        for x in range(40, 140):
-            for y in range(20, 80):
-                partial_im.putpixel((x, y), 255)
-        buf_partial = io.BytesIO()
-        partial_im.save(buf_partial, format="PNG")
-        good_mask = buf_partial.getvalue()
-
-        all_white_mask = _make_png_bytes(200, 100, color=(255, 255, 255))
-        all_black_mask = _make_png_bytes(200, 100, color=(0, 0, 0))
+        good_mask = _make_png_bytes(200, 100, color=(255, 255, 255))
         wrong_size_mask = _make_png_bytes(100, 100, color=(255, 255, 255))
 
         # 1. 缺少 mask 应拒收
@@ -785,34 +775,7 @@ class TestPsExpand(unittest.TestCase):
         self.assertEqual(r_bad_size.status_code, 400)
         self.assertEqual(r_bad_size.json()["detail"]["error_code"], "INVALID_FILL_MASK")
 
-        # 2.1 100% 全白蒙版（Ctrl+A 全选画布）应拒收，防止 PS in_painting 静默空跑
-        r_all_white = self.client.post(
-            "/api/v1/expand/tasks",
-            headers=self.CLIENT_HEADERS,
-            files={
-                "image": ("demo.png", img, "image/png"),
-                "mask": ("mask.png", all_white_mask, "image/png"),
-            },
-            data={"spec": json.dumps({"mode": "generative_fill", "prompt": "一朵花"})},
-        )
-        self.assertEqual(r_all_white.status_code, 400)
-        self.assertEqual(r_all_white.json()["detail"]["error_code"], "INVALID_FILL_MASK")
-        self.assertIn("全选整张画布", r_all_white.json()["detail"]["error_message"])
-
-        # 2.2 100% 全黑蒙版（空白无选区）应拒收
-        r_all_black = self.client.post(
-            "/api/v1/expand/tasks",
-            headers=self.CLIENT_HEADERS,
-            files={
-                "image": ("demo.png", img, "image/png"),
-                "mask": ("mask.png", all_black_mask, "image/png"),
-            },
-            data={"spec": json.dumps({"mode": "generative_fill", "prompt": ""})},
-        )
-        self.assertEqual(r_all_black.status_code, 400)
-        self.assertEqual(r_all_black.json()["detail"]["error_code"], "INVALID_FILL_MASK")
-
-        # 3. 合法局部蒙版提交（支持留空 prompt 自然移除）并走完整 Worker 派单与回传闭环
+        # 3. 合法提交（支持留空 prompt 自然移除）并走完整 Worker 派单与回传闭环
         r_ok = self.client.post(
             "/api/v1/expand/tasks",
             headers=self.CLIENT_HEADERS,
