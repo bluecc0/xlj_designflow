@@ -1684,6 +1684,11 @@ const AgentToolCard = ({ m, msgIdx, openImage }) => {
       {!AGENT2_STEP_TOOLS[m.tool] && failedItems.map(function(f, fi) {
         return <div key={'f' + fi} style={{ fontSize: 11, color: 'var(--warn-ink)', background: 'var(--warn-soft)', borderRadius: 6, padding: '5px 8px', lineHeight: 1.45 }}>{(f.label || ('第 ' + ((f.index || 0) + 1) + ' 张')) + ' 失败：' + sanitizeAgentToolError(f.error || '')}</div>;
       })}
+      {m.status === 'done' && Array.isArray(result.warnings) && result.warnings.length > 0 ? (
+        <div style={{ padding: '7px 10px', borderRadius: 8, border: '1px solid var(--warn-line)', background: 'var(--warn-soft)', fontSize: 11.5, color: 'var(--warn-ink)', lineHeight: 1.5, display: 'flex', flexDirection: 'column', gap: 3 }}>
+          {result.warnings.map(function(w, wi) { return <div key={'w' + wi}>{w}</div>; })}
+        </div>
+      ) : null}
       {files.length ? (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
           {files.map(function(f) {
@@ -2292,6 +2297,9 @@ const ChatReturned = ({ messages, template, onCompose, isGenerating, user, greet
                 var stepStatus = m.status === 'done' ? 'done' : m.status === 'failed' ? 'failed' : 'running';
                 var statusLabel = m.status === 'done' ? '生成完成' : m.status === 'failed' ? '生成失败' : '生成中';
                 var specialCount = Array.isArray(m.specialUrls) ? m.specialUrls.length : 0;
+                var noticeLogs = m.status === 'done'
+                  ? (m.logs || []).filter(function(l) { return String(l || '').trim().indexOf('提示：') === 0; })
+                  : [];
                 return (
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 7, paddingTop: 2, width: '100%' }}>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
@@ -2316,6 +2324,14 @@ const ChatReturned = ({ messages, template, onCompose, isGenerating, user, greet
                     </div>
                     {m.logs && m.logs.length > 0 && (
                       <LogBox logs={m.logs} running={isRunningGen}/>
+                    )}
+                    {noticeLogs.length > 0 && (
+                      <div style={{
+                        padding: '8px 10px', borderRadius: 8, background: 'var(--warn-soft)', border: '1px solid var(--warn-line)',
+                        fontSize: 11.5, color: 'var(--warn-ink)', lineHeight: 1.5, display: 'flex', flexDirection: 'column', gap: 3,
+                      }}>
+                        {noticeLogs.map(function(tip, ti) { return <div key={ti}>{tip}</div>; })}
+                      </div>
                     )}
                     {m.status === 'done' && (m.zipUrl || m.penpotUrl) && (
                       <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
@@ -7499,29 +7515,38 @@ const Chat = ({ template, onComposeComplete, user, onRequestSpecialTemplate, see
       let isFull = aiOptions.workflow === 'special_full' || aiOptions.mode === 'special_full';
       const routeMode = aiOptions.specialRouteMode || (aiOptions.mode === 'special_full' ? 'full' : 'auto');
       const specialRouteLogs = [];
+      let missingMaterialError = '';
       if (routeMode === 'full') isFull = true;
       if (routeMode === 'normal') isFull = false;
-      if (routeMode === 'auto') {
-        const detectSku = text.trim().split('，')[0] || '';
-        specialRouteLogs.push(`自动线路：检查 SKU「${detectSku}」是否有 Banner / Poster / Poster1 素材…`);
+      const detectSku = text.trim().split('，')[0] ? text.trim().split('，')[0].trim() : '';
+      if (detectSku) {
+        if (routeMode === 'auto') {
+          specialRouteLogs.push(`自动线路：检查 SKU「${detectSku}」素材库图片…`);
+        }
         try {
           const detectResp = await fetch(`${window.API_BASE || window.location.origin}/special-compose/detect?sku=${encodeURIComponent(detectSku)}`, { credentials: 'include' });
           if (detectResp.ok) {
             const detectData = await detectResp.json();
-            isFull = Boolean(detectData && detectData.has_scene);
-            const found = [];
-            if (detectData && detectData.banner_found) found.push('Banner');
-            if (detectData && detectData.poster_found) found.push('Poster');
-            if (detectData && detectData.poster1_found) found.push('Poster1');
-            specialRouteLogs.push(found.length > 0
-              ? `素材检测完成：发现 ${found.join('、')}，选择特殊品（完整）流程`
-              : '素材检测完成：未发现 Banner / Poster / Poster1，选择普通特殊品流程');
-          } else {
+            if (detectData && detectData.has_any_material === false) {
+              missingMaterialError = detectData.missing_message || `素材库中未找到货号「${detectSku}」的商品图片，已停止合成，避免输出空白图。请先核对货号是否正确，或将商品图放入素材库后再试。`;
+            } else if (routeMode === 'auto') {
+              isFull = Boolean(detectData && detectData.has_scene);
+              const found = [];
+              if (detectData && detectData.banner_found) found.push('Banner');
+              if (detectData && detectData.poster_found) found.push('Poster');
+              if (detectData && detectData.poster1_found) found.push('Poster1');
+              specialRouteLogs.push(found.length > 0
+                ? `素材检测完成：发现 ${found.join('、')}，选择特殊品（完整）流程`
+                : '素材检测完成：未发现 Banner / Poster / Poster1，选择普通特殊品流程');
+            }
+          } else if (routeMode === 'auto') {
             specialRouteLogs.push(`素材检测请求失败（HTTP ${detectResp.status}），按普通特殊品流程继续`);
           }
         } catch (detectError) {
           console.warn('Detect special materials failed:', detectError);
-          specialRouteLogs.push(`素材检测异常，按普通特殊品流程继续：${detectError && detectError.message ? detectError.message : '未知错误'}`);
+          if (routeMode === 'auto') {
+            specialRouteLogs.push(`素材检测异常，按普通特殊品流程继续：${detectError && detectError.message ? detectError.message : '未知错误'}`);
+          }
         }
       }
       const _cmdLabel  = isFull ? '特殊品（完整）' : '特殊品';
@@ -7529,12 +7554,24 @@ const Chat = ({ template, onComposeComplete, user, onRequestSpecialTemplate, see
       const _pollBase  = isFull ? '/special-compose-full' : '/special-compose';
       const _errHint   = '请提供 SKU，格式：SKU，文案，时间文案';
       const _tplHint = '未找到对应的特殊品模板，请联系管理员检查 Penpot 模板配置，无需手动选择模板。';
+      const displayText = text.trim();
+      if (missingMaterialError) {
+        setMessages(msgs => [
+          ...msgs,
+          { who: 'user', text: displayText, refPreviews: userRefPreviews, refMeta: userRefMeta },
+          {
+            who: 'ai', type: 'generating',
+            status: 'failed', meta: _cmdLabel,
+            error: missingMaterialError,
+          },
+        ]);
+        return;
+      }
       let templates = Array.isArray(window.TEMPLATES) ? window.TEMPLATES : [];
       let effectiveTemplate = templates.find(function(t) {
         return isFull ? t.is_special_full : (t.is_special && !t.is_special_full);
       });
 
-      const displayText = text.trim();
       setMessages(msgs => [...msgs, { who: 'user', text: displayText, refPreviews: userRefPreviews, refMeta: userRefMeta }]);
       setIsLoading(true);
       // 先插入 generating 消息占位
@@ -7652,7 +7689,12 @@ const Chat = ({ template, onComposeComplete, user, onRequestSpecialTemplate, see
       } catch (e) {
         setMessages(msgs => msgs.map((m, idx) => {
           if (idx !== specialMsgIdx) return m;
-          return { ...m, status: 'failed', error: e.message };
+          return {
+            ...m,
+            status: 'failed',
+            error: e.message,
+            ...(m.startedAt ? { finalElapsed: Math.floor((Date.now() - m.startedAt) / 1000) } : {}),
+          };
         }));
       }
       setIsLoading(false);

@@ -97,9 +97,51 @@ def parse_special_command(text: str) -> Optional[dict]:
     return None
 
 
+_IMAGE_TYPE_LABELS: dict[str, str] = {
+    "white": "白底图",
+    "white2x": "白底图(2x)",
+    "whitex2": "白底图(2x)",
+    "png": "透明底图(PNG)",
+    "shadow": "带阴影图",
+    "model": "模特图",
+    "banner": "横版场景图(Banner)",
+    "poster": "竖版场景图(Poster)",
+    "poster1": "副海报(Poster1)",
+}
+
+
+def format_missing_image_types(missing_types: list[str]) -> str:
+    """将缺失的图片槽位类型键转换为去重后的中文可读描述。"""
+    labels: list[str] = []
+    seen: set[str] = set()
+    for raw in missing_types:
+        key = (raw or "").strip().lower()
+        label = _IMAGE_TYPE_LABELS.get(key) or "商品图"
+        if label not in seen:
+            seen.add(label)
+            labels.append(label)
+    return "、".join(labels) if labels else "商品图"
+
+
+def build_missing_material_message(sku: str, missing_types: Optional[list[str]] = None) -> str:
+    """构建用户可读的素材缺失拦截提示（避免输出空白图片）。"""
+    clean_sku = (sku or "").strip()
+    sku_part = f"货号「{clean_sku}」" if clean_sku else "该货号"
+    if missing_types:
+        missing_text = format_missing_image_types(missing_types)
+        return (
+            f"素材库中未找到{sku_part}所需的模板图片（缺少：{missing_text}），"
+            "已停止合成，避免输出空白图。请核对货号是否正确，或补充对应素材后再试。"
+        )
+    return (
+        f"素材库中未找到{sku_part}的商品图片，已停止合成，避免输出空白图。"
+        "请先核对货号是否正确，或将商品图放入素材库后再试。"
+    )
+
+
 def detect_special_materials(sku: str) -> dict:
     """
-    检查指定 SKU 在素材库中是否存在场景图素材（Banner/Poster）。
+    检查指定 SKU 在素材库中是否存在可用素材（场景图 Banner/Poster 及常规商品图）。
     只做 exists 路径探测，不扫描目录，响应在毫秒级。
     """
     clean_sku = (sku or "").strip()
@@ -110,6 +152,10 @@ def detect_special_materials(sku: str) -> dict:
             "banner_found": False,
             "poster_found": False,
             "poster1_found": False,
+            "has_product_image": False,
+            "has_any_material": False,
+            "found_types": [],
+            "missing_message": "",
             "recommended_flow": "special",
         }
     library = ProductLibrary(settings.product_library_path)
@@ -120,12 +166,40 @@ def detect_special_materials(sku: str) -> dict:
     poster_path = library.find_in_folder(clean_sku, poster_folder)
     poster1_path = library.find_in_folder(f"{clean_sku}_1", poster_folder)
     has_scene = bool(banner_path or poster_path or poster1_path)
+
+    found_types: list[str] = []
+    if banner_path:
+        found_types.append("banner")
+    if poster_path:
+        found_types.append("poster")
+    if poster1_path:
+        found_types.append("poster1")
+
+    # 检查常规商品图文件夹（去重避免重复探测 White_Basex2）及根目录兜底
+    seen_folders = {banner_folder, poster_folder}
+    has_product_image = False
+    for key, folder in settings.IMAGE_TYPE_FOLDERS.items():
+        if not folder or folder in seen_folders:
+            continue
+        seen_folders.add(folder)
+        if library.find_in_folder(clean_sku, folder):
+            has_product_image = True
+            found_types.append(key)
+    if not has_product_image and library.find(clean_sku):
+        has_product_image = True
+        found_types.append("default")
+
+    has_any_material = bool(has_scene or has_product_image)
     return {
         "sku": clean_sku,
         "has_scene": has_scene,
         "banner_found": bool(banner_path),
         "poster_found": bool(poster_path),
         "poster1_found": bool(poster1_path),
+        "has_product_image": has_product_image,
+        "has_any_material": has_any_material,
+        "found_types": found_types,
+        "missing_message": "" if has_any_material else build_missing_material_message(clean_sku),
         "recommended_flow": "special_full" if has_scene else "special",
     }
 
@@ -301,6 +375,14 @@ def _run_inner(job: SpecialComposeJob) -> None:
             _log(job, "正在恢复任务，继续导出剩余画板…")
             export_special(job, client, _log)
             return
+
+        # ── 预检：素材库完全找不到该货号任何图片时立即中止，避免复制模板和输出空白图 ──
+        if (req.sku or "").strip() and not job.penpot_file_id:
+            material_info = detect_special_materials(req.sku)
+            if not material_info.get("has_any_material"):
+                raise ValueError(
+                    material_info.get("missing_message") or build_missing_material_message(req.sku)
+                )
         # ── Step 0: 展开时间字段，让 time_month / time_hour / time 均可用 ────
         raw_time = req.fields.get("time", "")
         time_expanded = expand_time_fields(raw_time)
@@ -381,6 +463,9 @@ def _run_inner(job: SpecialComposeJob) -> None:
         variant_by_group: dict[str, dict[str, list[tuple[str, str]]]] = {}
         # 哪些 frame_id 包含 variant 图层（只有这些画板需要多版本导出）
         variant_frame_ids: set[str] = set()
+        image_slot_count = 0
+        matched_image_count = 0
+        missing_image_types: list[str] = []
 
         for frame_id in req.frame_ids:
             frame = frame_index.get(frame_id)
@@ -424,6 +509,7 @@ def _run_inner(job: SpecialComposeJob) -> None:
 
                 # ── 图片 slot ─────────────────────────────────────────────────
                 if field_part == "image" or field_part.startswith("image_"):
+                    image_slot_count += 1
                     image_type_key: Optional[str] = slot.get("image_type")  # None or "white" etc
                     folder: Optional[str] = None
                     if image_type_key:
@@ -442,6 +528,7 @@ def _run_inner(job: SpecialComposeJob) -> None:
                         img_path = library.find(req.sku)
 
                     if img_path:
+                        matched_image_count += 1
                         _log(job, f"上传图片({image_type_key or '默认'}): {img_path} → {slot_name}")
                         media = client.upload_image(work_file_id, img_path)
                         all_changes.append(
@@ -453,6 +540,7 @@ def _run_inner(job: SpecialComposeJob) -> None:
                             )
                         )
                     else:
+                        missing_image_types.append(image_type_key or "default")
                         _log(job, f"未找到图片 SKU={req.sku} type={image_type_key}，隐藏图层")
                         all_changes.append(client.hide_layer(slot["id"], slot["page_id"]))
 
@@ -528,6 +616,15 @@ def _run_inner(job: SpecialComposeJob) -> None:
                     else:
                         _log(job, f"隐藏空图层: {slot_name}")
                         all_changes.append(client.hide_layer(slot["id"], slot["page_id"]))
+
+        # ── 图片槽位兜底校验：模板要求图片但一张都没匹配到时中止，避免输出空白图 ──
+        if image_slot_count > 0 and matched_image_count == 0:
+            raise ValueError(build_missing_material_message(req.sku, missing_image_types))
+        if missing_image_types:
+            _log(
+                job,
+                f"提示：货号「{req.sku}」缺少部分素材（{format_missing_image_types(missing_image_types)}），对应图片图层已隐藏",
+            )
 
         # ── Step 4: 提交所有变更 ──────────────────────────────────────────────
         if all_changes:

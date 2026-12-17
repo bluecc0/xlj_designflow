@@ -1193,8 +1193,14 @@ async def special_compose(ctx: ToolContext, args: dict) -> dict:
     async def step(message: str):
         await ctx.emit("tool.progress", {"call_id": ctx.call_id, "message": message})
 
+    detect = await asyncio.to_thread(detect_special_materials, sku)
+    if not detect.get("has_any_material"):
+        return {
+            "error": detect.get("missing_message")
+            or f"素材库中未找到货号「{sku}」的商品图片，已停止合成，避免输出空白图。请先核对货号是否正确，或将商品图放入素材库后再试。"
+        }
+
     if route == "auto":
-        detect = await asyncio.to_thread(detect_special_materials, sku)
         full = bool(detect.get("has_scene"))
         found = [n for n, k in (("Banner", "banner_found"), ("Poster", "poster_found"), ("Poster1", "poster1_found")) if detect.get(k)]
         await step(f"检测素材：发现 {'、'.join(found)}，走完整线路" if full else "检测素材：未发现场景图，走普通线路")
@@ -1243,8 +1249,12 @@ async def special_compose(ctx: ToolContext, args: dict) -> dict:
             "id": artifact["id"], "url": image.url, "label": image.name, "group_id": group_id,
             "group_type": "set", "position": i}})
         images.append({"id": artifact["id"], "label": image.name, "url": image.url})
-    return {"flow": "特殊品（完整）" if full else "特殊品", "images": images,
-            "zip_url": f"{'/special-compose-full' if full else '/special-compose'}/{job.id}/download-zip"}
+    warnings = [str(line) for line in (job.progress or []) if str(line).startswith("提示：")]
+    out = {"flow": "特殊品（完整）" if full else "特殊品", "images": images,
+           "zip_url": f"{'/special-compose-full' if full else '/special-compose'}/{job.id}/download-zip"}
+    if warnings:
+        out["warnings"] = warnings
+    return out
 
 
 # ── 注册表 ────────────────────────────────────────────────────────────────────

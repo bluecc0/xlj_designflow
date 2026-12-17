@@ -35,7 +35,140 @@ class SpecialComposeDetectTest(unittest.TestCase):
             self.assertFalse(res["has_scene"])
             self.assertFalse(res["banner_found"])
             self.assertFalse(res["poster_found"])
+            self.assertFalse(res["has_product_image"])
+            self.assertFalse(res["has_any_material"])
+            self.assertIn("素材库中未找到货号「TEST-SKU-001」", res["missing_message"])
             self.assertEqual(res["recommended_flow"], "special")
+
+    def test_white_base_product_image_detected(self) -> None:
+        white_dir = self.temp_dir / "White_Base"
+        white_dir.mkdir(parents=True, exist_ok=True)
+        (white_dir / "TEST-WHITE-001.png").write_bytes(b"dummy")
+        with patch.object(settings, "product_library_path", self.temp_dir):
+            res = detect_special_materials("TEST-WHITE-001")
+            self.assertFalse(res["has_scene"])
+            self.assertTrue(res["has_product_image"])
+            self.assertTrue(res["has_any_material"])
+            self.assertEqual(res["missing_message"], "")
+            self.assertEqual(res["recommended_flow"], "special")
+
+    def test_create_endpoints_reject_missing_sku_materials(self) -> None:
+        client = TestClient(app)
+        mock_user = {"id": "test-user", "username": "tester", "role": "user"}
+        payload = {
+            "file_id": "tpl-file",
+            "page_id": "tpl-page",
+            "frame_ids": ["frame-1"],
+            "sku": "NO-SUCH-SKU-999",
+            "fields": {"name": "测试商品", "time": "7月8日 10点发售"},
+            "export_scale": 2.0,
+        }
+        with patch.object(settings, "product_library_path", self.temp_dir), \
+             patch("backend.main._get_session_user", return_value=mock_user), \
+             patch("backend.main.run_special_compose") as plain_runner, \
+             patch("backend.main.run_special_full_compose") as full_runner:
+            for endpoint in ("/special-compose", "/special-compose-full"):
+                with self.subTest(endpoint=endpoint):
+                    resp = client.post(endpoint, json=payload)
+                    self.assertEqual(resp.status_code, 400)
+                    detail = resp.json().get("detail", "")
+                    self.assertIn("素材库中未找到货号「NO-SUCH-SKU-999」", detail)
+                    self.assertIn("避免输出空白图", detail)
+            plain_runner.assert_not_called()
+            full_runner.assert_not_called()
+
+    def test_engines_abort_before_duplicate_when_no_materials_exist(self) -> None:
+        from unittest.mock import Mock
+        from backend import special_compose, special_compose_full
+        from backend.models import (
+            ComposeStatus,
+            SpecialComposeJob,
+            SpecialComposeRequest,
+            SpecialFullComposeJob,
+            SpecialFullComposeRequest,
+        )
+
+        for full in (False, True):
+            with self.subTest(full=full):
+                mod = special_compose_full if full else special_compose
+                req_cls = SpecialFullComposeRequest if full else SpecialComposeRequest
+                job_cls = SpecialFullComposeJob if full else SpecialComposeJob
+                job = job_cls(
+                    id=f"missing-{int(full)}",
+                    user_id="u1",
+                    request=req_cls(
+                        file_id="tpl",
+                        page_id="page",
+                        frame_ids=["f1"],
+                        sku="MISSING-SKU",
+                        fields={"name": "测试"},
+                    ),
+                )
+                mock_client = Mock()
+                with patch.object(settings, "product_library_path", self.temp_dir), \
+                     patch.object(mod, "get_client", return_value=mock_client), \
+                     patch.object(mod, "save_special_job"), \
+                     patch("backend.compose_recovery.save_special_job"):
+                    mod._run_inner(job)
+                self.assertEqual(job.status, ComposeStatus.failed)
+                self.assertIn("素材库中未找到货号「MISSING-SKU」", job.error or "")
+                mock_client.duplicate_file.assert_not_called()
+
+    def test_engines_abort_before_export_when_all_template_image_slots_miss(self) -> None:
+        from unittest.mock import Mock
+        from backend import special_compose, special_compose_full
+        from backend.models import (
+            ComposeStatus,
+            SpecialComposeJob,
+            SpecialComposeRequest,
+            SpecialFullComposeJob,
+            SpecialFullComposeRequest,
+        )
+
+        # 仅在 Model_Images 放一张图，绕过预检；模板只要求 white 槽位 → 所有模板图片位均未命中
+        model_dir = self.temp_dir / "Model_Images"
+        model_dir.mkdir(parents=True, exist_ok=True)
+        (model_dir / "ONLY-MODEL-SKU.png").write_bytes(b"dummy")
+
+        for full in (False, True):
+            with self.subTest(full=full):
+                mod = special_compose_full if full else special_compose
+                req_cls = SpecialFullComposeRequest if full else SpecialComposeRequest
+                job_cls = SpecialFullComposeJob if full else SpecialComposeJob
+                job = job_cls(
+                    id=f"slot-miss-{int(full)}",
+                    user_id="u1",
+                    request=req_cls(
+                        file_id="tpl",
+                        page_id="page",
+                        frame_ids=["f1"],
+                        sku="ONLY-MODEL-SKU",
+                        fields={"name": "测试"},
+                    ),
+                )
+                mock_client = Mock()
+                mock_client.duplicate_file.return_value = {"id": "copy-1", "teamId": "t1"}
+                mock_client.get_file.return_value = {"data": {"pagesIndex": {}}}
+                mock_client.parse_frames.return_value = [{"id": "f1", "name": "主图", "x": 0, "width": 800}]
+                mock_client.parse_slots.return_value = [
+                    {
+                        "id": "s1",
+                        "frame_id": "f1",
+                        "page_id": "page",
+                        "name": "slot/product_1/image_white",
+                        "image_type": "white",
+                        "type": "rect",
+                    }
+                ]
+                with patch.object(settings, "product_library_path", self.temp_dir), \
+                     patch.object(mod, "get_client", return_value=mock_client), \
+                     patch.object(mod, "save_special_job"), \
+                     patch("backend.compose_recovery.save_special_job"):
+                    mod._run_inner(job)
+                self.assertEqual(job.status, ComposeStatus.failed)
+                self.assertIn("缺少：白底图", job.error or "")
+                self.assertIn("避免输出空白图", job.error or "")
+                mock_client.update_file.assert_not_called()
 
     def test_banner_found(self) -> None:
         (self.banner_dir / "TEST-SKU-001.png").write_bytes(b"dummy")

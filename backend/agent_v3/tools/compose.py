@@ -72,8 +72,19 @@ def register(agent: Agent[WorkspaceDeps, object]) -> None:
 
         main = _main()
         fields = {"name": name.strip(), "time": time_text.strip()}
+        detect = await asyncio.to_thread(detect_special_materials, sku)
+        if not detect.get("has_any_material"):
+            err = {
+                "error": detect.get("missing_message")
+                or f"素材库中未找到货号「{sku}」的商品图片，已停止合成，避免输出空白图。请先核对货号是否正确，或将商品图放入素材库后再试。"
+            }
+            await deps.bus.emit_ui(
+                "tool.finished",
+                {"call_id": call_id, "tool": "special_compose", "ok": False, "result": err, "duration_ms": int((time.monotonic() - started) * 1000)},
+            )
+            return err
+
         if route == "auto":
-            detect = await asyncio.to_thread(detect_special_materials, sku)
             full = bool(detect.get("has_scene"))
             found = [
                 n
@@ -186,11 +197,14 @@ def register(agent: Agent[WorkspaceDeps, object]) -> None:
             )
             images.append({"id": artifact["id"], "label": image.name, "url": image.url})
 
+        warnings = [str(line) for line in (job.progress or []) if str(line).startswith("提示：")]
         result = {
             "flow": "特殊品（完整）" if full else "特殊品",
             "images": images,
             "zip_url": f"{'/special-compose-full' if full else '/special-compose'}/{job.id}/download-zip",
         }
+        if warnings:
+            result["warnings"] = warnings
         await deps.bus.emit_ui(
             "tool.finished",
             {

@@ -3483,8 +3483,16 @@ def create_special_compose(
     每个 frame_id 对应一个画板，全部导出后 result_paths 包含所有 PNG 路径。
     """
     import time
-    job_id = str(uuid.uuid4())
     user = _current_user(http_request)
+    if (request.sku or "").strip():
+        material_info = detect_special_materials(request.sku)
+        if not material_info.get("has_any_material"):
+            raise HTTPException(
+                400,
+                material_info.get("missing_message")
+                or f"素材库中未找到货号「{request.sku.strip()}」的商品图片，已停止合成，避免输出空白图。请先核对货号是否正确，或将商品图放入素材库后再试。",
+            )
+    job_id = str(uuid.uuid4())
     job = SpecialComposeJob(id=job_id, user_id=user["id"], request=request, created_at=time.time())
     with _jobs_lock:
         _jobs[job_id] = job  # type: ignore[assignment]
@@ -3739,8 +3747,16 @@ def create_special_full_compose(
 ):
     """触发特殊品（完整）合成任务，支持 banner/poster 场景图及 hide 图层自动隐藏。"""
     import time
-    job_id = str(uuid.uuid4())
     user = _current_user(http_request)
+    if (request.sku or "").strip():
+        material_info = detect_special_materials(request.sku)
+        if not material_info.get("has_any_material"):
+            raise HTTPException(
+                400,
+                material_info.get("missing_message")
+                or f"素材库中未找到货号「{request.sku.strip()}」的商品图片，已停止合成，避免输出空白图。请先核对货号是否正确，或将商品图放入素材库后再试。",
+            )
+    job_id = str(uuid.uuid4())
     job = SpecialFullComposeJob(id=job_id, user_id=user["id"], request=request, created_at=time.time())
     with _jobs_lock:
         _jobs[job_id] = job  # type: ignore[assignment]

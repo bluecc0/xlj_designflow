@@ -33,7 +33,10 @@ from .compose import get_client, _compose_sem
 # 复用 special_compose 中的纯函数（无状态，可安全复用）
 from .special_compose import (
     _split_on_last_space,
+    build_missing_material_message,
+    detect_special_materials,
     expand_time_fields,
+    format_missing_image_types,
 )
 
 
@@ -101,6 +104,14 @@ def _run_inner(job: SpecialFullComposeJob) -> None:
             _log(job, "正在恢复任务，继续导出剩余画板…")
             export_special(job, client, _log)
             return
+
+        # ── 预检：素材库完全找不到该货号任何图片时立即中止，避免复制模板和输出空白图 ──
+        if (req.sku or "").strip() and not job.penpot_file_id:
+            material_info = detect_special_materials(req.sku)
+            if not material_info.get("has_any_material"):
+                raise ValueError(
+                    material_info.get("missing_message") or build_missing_material_message(req.sku)
+                )
         # ── Step 0: 展开字段 ──────────────────────────────────────────────────
         raw_time = req.fields.get("time", "")
         time_expanded = expand_time_fields(raw_time)
@@ -173,6 +184,9 @@ def _run_inner(job: SpecialFullComposeJob) -> None:
         # variant_by_group: 带内容填充的 variant slot（field_part 为文字/图片字段名）
         variant_by_group: dict[str, dict[str, list[tuple[str, str]]]] = {}
         variant_frame_ids: set[str] = set()
+        image_slot_count = 0
+        matched_image_count = 0
+        missing_image_types: list[str] = []
 
         _log(job, f"全部 slots ({len(slots)} 个): {[s['name'] for s in slots]}")
 
@@ -224,6 +238,7 @@ def _run_inner(job: SpecialFullComposeJob) -> None:
                 # ── 图片 slot（含 banner / poster / poster1）────────────────
                 if field_part == "image" or field_part.startswith("image_") \
                         or field_part in ("banner", "poster", "poster1"):
+                    image_slot_count += 1
                     image_type_key: Optional[str] = slot.get("image_type")
                     image_sku = f"{req.sku}{slot.get('image_name_suffix', '')}"
                     folder: Optional[str] = None
@@ -242,6 +257,7 @@ def _run_inner(job: SpecialFullComposeJob) -> None:
                         img_path = library.find(image_sku)
 
                     if img_path:
+                        matched_image_count += 1
                         _log(job, f"上传图片({image_type_key or '默认'}): {img_path} → {slot_name}")
                         media = client.upload_image(work_file_id, img_path)
                         all_changes.append(
@@ -253,6 +269,8 @@ def _run_inner(job: SpecialFullComposeJob) -> None:
                             )
                         )
                     else:
+                        missing_key = "poster1" if field_part == "poster1" else (image_type_key or field_part)
+                        missing_image_types.append(missing_key)
                         _log(job, f"未找到图片 SKU={image_sku} type={image_type_key}，隐藏图层")
                         all_changes.append(client.hide_layer(slot["id"], slot["page_id"]))
 
@@ -327,6 +345,15 @@ def _run_inner(job: SpecialFullComposeJob) -> None:
 
         _log(job, f"variant_by_group keys: {list(variant_by_group.keys())}")
         _log(job, f"variant_frame_ids count: {len(variant_frame_ids)}")
+
+        # ── 图片槽位兜底校验：模板要求图片但一张都没匹配到时中止，避免输出空白图 ──
+        if image_slot_count > 0 and matched_image_count == 0:
+            raise ValueError(build_missing_material_message(req.sku, missing_image_types))
+        if missing_image_types:
+            _log(
+                job,
+                f"提示：货号「{req.sku}」缺少部分素材（{format_missing_image_types(missing_image_types)}），对应图片图层已隐藏",
+            )
 
         # ── Step 4: 隐藏所有 hide 图层（在提交其他变更之前合并）────────────────
         hide_ids = _find_hide_layer_ids(file_data, req.page_id)

@@ -149,3 +149,8 @@ test('standalone and cross-origin canvases render one local strip with safe text
     assert.equal(hosts[0].style.display, 'none');
   }
 });
+
+test('missing material guidance is preserved even when SKU has uppercase underscores', () => {
+  const raw = '素材库中未找到货号「TEST_ABCD」的商品图片，已停止合成，避免输出空白图。请先核对货号是否正确，或将商品图放入素材库后再试。';
+  assert.equal(feedback.message(raw), raw);
+});
