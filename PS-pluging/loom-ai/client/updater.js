@@ -297,6 +297,59 @@
     });
   }
 
+  function isLocalhostUrl(urlText) {
+    return /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(\/|$)/i.test(String(urlText || "").trim());
+  }
+
+  function extractConfigDefaultLiteral(jsText, fieldName) {
+    var re = new RegExp(
+      "\\b" + fieldName + "\\s*:\\s*String\\(\\s*localOverride\\." + fieldName + "\\s*\\|\\|\\s*\"([^\"]*)\"\\s*\\)"
+    );
+    var m = String(jsText || "").match(re);
+    return m ? m[1] : null;
+  }
+
+  function replaceConfigDefaultLiteral(jsText, fieldName, nextValue) {
+    var re = new RegExp(
+      "(\\b" + fieldName + "\\s*:\\s*String\\(\\s*localOverride\\." + fieldName + "\\s*\\|\\|\\s*)\"([^\"]*)\"(\\s*\\))"
+    );
+    if (!re.test(jsText)) return jsText;
+    return jsText.replace(re, "$1" + JSON.stringify(String(nextValue)) + "$3");
+  }
+
+  function preserveInstalledConfigContent(localJs, incomingJs) {
+    if (!localJs || !incomingJs) return incomingJs;
+    var result = String(incomingJs);
+
+    var localUrl = extractConfigDefaultLiteral(localJs, "expandServerUrl");
+    var incomingUrl = extractConfigDefaultLiteral(result, "expandServerUrl");
+    if (localUrl && !isLocalhostUrl(localUrl) && (!incomingUrl || isLocalhostUrl(incomingUrl))) {
+      result = replaceConfigDefaultLiteral(result, "expandServerUrl", localUrl);
+    }
+
+    var localToken = extractConfigDefaultLiteral(localJs, "expandAuthToken");
+    var incomingToken = extractConfigDefaultLiteral(result, "expandAuthToken");
+    if (localToken && localToken.trim() && (!incomingToken || !incomingToken.trim())) {
+      result = replaceConfigDefaultLiteral(result, "expandAuthToken", localToken);
+    }
+
+    return result;
+  }
+
+  function preserveInstalledConfigIfPlaceholder(extensionRoot, sourceRoot) {
+    try {
+      var localConfigPath = path.join(extensionRoot, "client", "config.js");
+      var incomingConfigPath = path.join(sourceRoot, "client", "config.js");
+      if (!fs.existsSync(localConfigPath) || !fs.existsSync(incomingConfigPath)) return;
+      var localJs = fs.readFileSync(localConfigPath, "utf8");
+      var incomingJs = fs.readFileSync(incomingConfigPath, "utf8");
+      var merged = preserveInstalledConfigContent(localJs, incomingJs);
+      if (merged !== incomingJs) {
+        fs.writeFileSync(incomingConfigPath, merged, "utf8");
+      }
+    } catch (_e) {}
+  }
+
   function copyTreeOverwrite(sourceDir, targetDir) {
     var entries = fs.readdirSync(sourceDir);
     fs.mkdirSync(targetDir, { recursive: true });
@@ -370,7 +423,8 @@
           };
         }
 
-        if (!testDirectoryWritable(extensionRoot)) {
+        var checkWritable = typeof opts.isWritable === "function" ? opts.isWritable : testDirectoryWritable;
+        if (!checkWritable(extensionRoot)) {
           return {
             ok: false,
             code: "NO_WRITE_PERMISSION",
@@ -425,6 +479,9 @@
             var restartHostRequired = normalizeManifestForStructureDiff(localManifestXml) !==
               normalizeManifestForStructureDiff(incomingManifestXml);
 
+            // 兜底保护：若更新包误带入开发占位配置（127.0.0.1 / 空 token），保留本机已有的现网地址与令牌
+            preserveInstalledConfigIfPlaceholder(extensionRoot, sourceRoot);
+
             copyTreeOverwrite(sourceRoot, extensionRoot);
 
             return {
@@ -467,6 +524,7 @@
     compareVersions: compareVersions,
     checkAndInstallUpdate: checkAndInstallUpdate,
     testDirectoryWritable: testDirectoryWritable,
+    preserveInstalledConfigContent: preserveInstalledConfigContent,
     sha256File: sha256File
   };
 

@@ -20,8 +20,10 @@ const INCLUDE_PATHS = [
 const EXCLUDE_NAMES = new Set([
   ".debug",
   "test",
+  "tests",
   "node_modules",
   ".git",
+  ".gitattributes",
   ".DS_Store",
   "Thumbs.db"
 ]);
@@ -130,10 +132,120 @@ function computeFileSha256(filePath) {
   return hash.digest("hex").toLowerCase();
 }
 
-function writeFileAtomic(targetPath, content) {
-  const tempPath = targetPath + ".tmp-" + process.pid + "-" + Date.now();
-  fs.writeFileSync(tempPath, content, "utf8");
-  fs.renameSync(tempPath, targetPath);
+function replaceFileSafe(tempPath, targetPath, fsImpl) {
+  const f = fsImpl || fs;
+  try {
+    f.renameSync(tempPath, targetPath);
+    return;
+  } catch (renameErr) {
+    const code = renameErr && renameErr.code;
+    if (code !== "EPERM" && code !== "EEXIST" && code !== "EACCES" && code !== "EXDEV") {
+      try { if (f.existsSync(tempPath)) f.unlinkSync(tempPath); } catch (_e) {}
+      throw renameErr;
+    }
+    try {
+      f.copyFileSync(tempPath, targetPath);
+      try { f.unlinkSync(tempPath); } catch (_e) {}
+      return;
+    } catch (_copyErr) {
+      try {
+        if (f.existsSync(targetPath)) f.unlinkSync(targetPath);
+        f.renameSync(tempPath, targetPath);
+        return;
+      } catch (finalErr) {
+        try { if (f.existsSync(tempPath)) f.unlinkSync(tempPath); } catch (_e) {}
+        throw finalErr;
+      }
+    }
+  }
+}
+
+function writeFileAtomic(targetPath, content, fsImpl) {
+  const f = fsImpl || fs;
+  const tempPath = targetPath + ".tmp-" + process.pid + "-" + Date.now() + "-" + Math.random().toString(16).slice(2, 8);
+  f.writeFileSync(tempPath, content, "utf8");
+  replaceFileSafe(tempPath, targetPath, f);
+}
+
+function isLocalhostUrl(urlText) {
+  return /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(\/|$)/i.test(String(urlText || "").trim());
+}
+
+function extractConfigStringField(jsText, fieldName) {
+  const re = new RegExp(
+    "\\b" + fieldName + "\\s*:\\s*String\\(\\s*localOverride\\." + fieldName + "\\s*\\|\\|\\s*\"([^\"]*)\"\\s*\\)"
+  );
+  const m = String(jsText || "").match(re);
+  return m ? m[1] : null;
+}
+
+function replaceConfigStringField(jsText, fieldName, nextValue) {
+  const re = new RegExp(
+    "(\\b" + fieldName + "\\s*:\\s*String\\(\\s*localOverride\\." + fieldName + "\\s*\\|\\|\\s*)\"([^\"]*)\"(\\s*\\))"
+  );
+  if (!re.test(jsText)) {
+    throw new Error("Unable to locate " + fieldName + " field in client/config.js");
+  }
+  const encoded = JSON.stringify(String(nextValue));
+  return jsText.replace(re, "$1" + encoded + "$3");
+}
+
+function patchStageConfigContent(jsText, overrides) {
+  let next = String(jsText || "");
+  const opts = overrides || {};
+  if (opts.expandServerUrl) {
+    next = replaceConfigStringField(next, "expandServerUrl", String(opts.expandServerUrl).trim().replace(/\/+$/, ""));
+  }
+  if (opts.expandAuthToken !== undefined && opts.expandAuthToken !== null && String(opts.expandAuthToken).trim() !== "") {
+    next = replaceConfigStringField(next, "expandAuthToken", String(opts.expandAuthToken).trim());
+  }
+  if (opts.updateManifestUrl !== undefined && opts.updateManifestUrl !== null && String(opts.updateManifestUrl).trim() !== "") {
+    next = replaceConfigStringField(next, "updateManifestUrl", String(opts.updateManifestUrl).trim());
+  }
+  return next;
+}
+
+function validateStageConfigContent(jsText) {
+  const serverUrl = extractConfigStringField(jsText, "expandServerUrl");
+  const authToken = extractConfigStringField(jsText, "expandAuthToken");
+  const problems = [];
+  if (!serverUrl || isLocalhostUrl(serverUrl)) {
+    problems.push(`expandServerUrl 仍为本地开发占位地址 (${serverUrl || "空"})`);
+  }
+  if (!authToken || !authToken.trim()) {
+    problems.push("expandAuthToken 为空");
+  }
+  return {
+    ok: problems.length === 0,
+    expandServerUrl: serverUrl || "",
+    hasAuthToken: Boolean(authToken && authToken.trim()),
+    problems
+  };
+}
+
+function loadReleaseConfigOverrides(args) {
+  const overrides = {};
+  const releaseConfigPath = args["release-config"] || args.ReleaseConfig || process.env.LOOM_RELEASE_CONFIG || "";
+  if (releaseConfigPath) {
+    const resolved = path.resolve(String(releaseConfigPath));
+    if (!fs.existsSync(resolved)) {
+      throw new Error("Release config file not found: " + resolved);
+    }
+    const parsed = JSON.parse(fs.readFileSync(resolved, "utf8").replace(/^\uFEFF/, ""));
+    if (parsed && typeof parsed === "object") {
+      if (parsed.expandServerUrl) overrides.expandServerUrl = String(parsed.expandServerUrl).trim();
+      if (parsed.expandAuthToken) overrides.expandAuthToken = String(parsed.expandAuthToken).trim();
+      if (parsed.updateManifestUrl) overrides.updateManifestUrl = String(parsed.updateManifestUrl).trim();
+    }
+  }
+  if (process.env.LOOM_EXPAND_SERVER_URL) overrides.expandServerUrl = process.env.LOOM_EXPAND_SERVER_URL.trim();
+  if (process.env.LOOM_EXPAND_AUTH_TOKEN) overrides.expandAuthToken = process.env.LOOM_EXPAND_AUTH_TOKEN.trim();
+  if (process.env.LOOM_UPDATE_MANIFEST_URL) overrides.updateManifestUrl = process.env.LOOM_UPDATE_MANIFEST_URL.trim();
+
+  if (args["server-url"] || args.ServerUrl) overrides.expandServerUrl = String(args["server-url"] || args.ServerUrl).trim();
+  if (args["auth-token"] || args.AuthToken) overrides.expandAuthToken = String(args["auth-token"] || args.AuthToken).trim();
+  if (args["manifest-url"] || args.ManifestUrl) overrides.updateManifestUrl = String(args["manifest-url"] || args.ManifestUrl).trim();
+  return overrides;
 }
 
 function copyInstallersToOutput(outputDir) {
@@ -194,18 +306,36 @@ async function main() {
       copyRecursive(sourcePath, path.join(stageDir, relativePath));
     }
 
+    const stageConfigPath = path.join(stageDir, "client", "config.js");
+    if (fs.existsSync(stageConfigPath)) {
+      const overrides = loadReleaseConfigOverrides(args);
+      const originalStageConfig = fs.readFileSync(stageConfigPath, "utf8");
+      const patchedStageConfig = patchStageConfigContent(originalStageConfig, overrides);
+      if (patchedStageConfig !== originalStageConfig) {
+        fs.writeFileSync(stageConfigPath, patchedStageConfig, "utf8");
+      }
+      const allowDevConfig = Boolean(args["allow-dev-config"] || args.AllowDevConfig);
+      if (!allowDevConfig) {
+        const check = validateStageConfigContent(patchedStageConfig);
+        if (!check.ok) {
+          throw new Error(
+            "拒绝打包开发占位配置（" + check.problems.join("；") +
+            "）：自动更新会覆盖设计师本机 client/config.js。请通过 --release-config <expand.json>、" +
+            "--server-url / --auth-token 或环境变量 LOOM_EXPAND_SERVER_URL / LOOM_EXPAND_AUTH_TOKEN 注入现网配置（仅写入临时打包目录，不改动仓库）；如确认仅做开发测试请加 --allow-dev-config。"
+          );
+        }
+      }
+    }
+
     const tempZipPath = path.join(stageRoot, packageName);
     await createZip(stageDir, tempZipPath);
 
     const sha256 = computeFileSha256(tempZipPath);
     const size = fs.statSync(tempZipPath).size;
 
-    const finalTempZip = packagePath + ".tmp-" + Date.now();
+    const finalTempZip = packagePath + ".tmp-" + process.pid + "-" + Date.now();
     fs.copyFileSync(tempZipPath, finalTempZip);
-    if (fs.existsSync(packagePath)) {
-      fs.unlinkSync(packagePath);
-    }
-    fs.renameSync(finalTempZip, packagePath);
+    replaceFileSafe(finalTempZip, packagePath);
 
     const manifest = {
       version: manifestInfo.version,
@@ -237,7 +367,18 @@ async function main() {
   }
 }
 
-main().catch((error) => {
-  process.stdout.write(JSON.stringify({ ok: false, error: error.message || String(error) }));
-  process.exitCode = 1;
-});
+if (require.main === module) {
+  main().catch((error) => {
+    process.stdout.write(JSON.stringify({ ok: false, error: error.message || String(error) }));
+    process.exitCode = 1;
+  });
+} else {
+  module.exports = {
+    replaceFileSafe,
+    writeFileAtomic,
+    patchStageConfigContent,
+    validateStageConfigContent,
+    extractConfigStringField,
+    isLocalhostUrl
+  };
+}

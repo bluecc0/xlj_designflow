@@ -68,6 +68,17 @@ function getArgValue(argv, flag) {
 
   const buildArgs = ["-OutputDir", outputDir];
   if (notes) buildArgs.push("-Notes", notes);
+  const releaseConfig = getArgValue(argv, "--release-config") || getArgValue(argv, "-ReleaseConfig");
+  const serverUrl = getArgValue(argv, "--server-url") || getArgValue(argv, "-ServerUrl");
+  const authToken = getArgValue(argv, "--auth-token") || getArgValue(argv, "-AuthToken");
+  const manifestUrl = getArgValue(argv, "--manifest-url") || getArgValue(argv, "-ManifestUrl");
+  if (releaseConfig) buildArgs.push("-ReleaseConfig", releaseConfig);
+  if (serverUrl) buildArgs.push("-ServerUrl", serverUrl);
+  if (authToken) buildArgs.push("-AuthToken", authToken);
+  if (manifestUrl) buildArgs.push("-ManifestUrl", manifestUrl);
+  if (argv.includes("--allow-dev-config") || argv.includes("-AllowDevConfig")) {
+    buildArgs.push("-AllowDevConfig");
+  }
 
   const published = await runNodeScript("build-update-package.js", buildArgs);
   if (!published.ok) {

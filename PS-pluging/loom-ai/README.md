@@ -84,21 +84,24 @@ Set-ExecutionPolicy -Scope Process Bypass
 
 ### 1. 开发者发布新版本
 
+> **现网配置注入说明**：仓库中的 `client/config.js` 仅保留开发占位值（`127.0.0.1:8000` 与空令牌），切勿将真实密钥提交到 Git。打包脚本默认会拦截占位配置，发布前请通过 `--release-config`（指向含 `expandServerUrl` / `expandAuthToken` 的本地 JSON，如 `%APPDATA%\loom-ai\expand.json`）、命令行参数或环境变量注入，脚本**仅写入临时暂存目录**，不会污染仓库文件。
+
 ```powershell
-# 默认自动递增修订号（如 2.1.0 -> 2.1.1）并发布到局域网共享目录
-.\scripts\publish-update.bat
+# 推荐：从本地现网配置文件注入并自动递增修订号发布
+.\scripts\publish-update.bat --release-config "%APPDATA%\loom-ai\expand.json"
 
-# 不递增版本号，直接发布当前版本（如首次初始化发布）
-.\scripts\publish-update.bat --no-bump
+# 或显式传参注入，不递增版本号（如首次初始化发布）
+.\scripts\publish-update.bat --no-bump --server-url "http://192.168.152.193:8035" --auth-token "<PS_EXPAND_CLIENT_TOKEN>"
 
-# 指定版本号发布
-.\scripts\publish-update.bat --set 2.2.0
+# 指定版本号发布（也可通过环境变量 LOOM_EXPAND_SERVER_URL / LOOM_EXPAND_AUTH_TOKEN 注入）
+.\scripts\publish-update.bat --set 2.2.0 --release-config "%APPDATA%\loom-ai\expand.json"
 ```
 
 发布脚本会自动：
 1. 同步更新 `CSXS/manifest.xml`、`client/index.html`、`client/config.js` 的版本号
-2. 打包 `loom-ai-<version>.zip` 并生成带 SHA-256 校验码的 `latest.json`
-3. 同步复制 Windows / macOS 一键安装脚本到共享目录
+2. 向临时暂存目录的 `client/config.js` 注入现网地址与令牌并校验（阻断误发开发占位包）
+3. 打包 `loom-ai-<version>.zip` 并安全写入带 SHA-256 校验码的 `latest.json`（兼容 Windows SMB 覆盖）
+4. 同步复制 Windows / macOS 一键安装脚本到共享目录
 
 ### 2. 团队成员首次安装（仅需 1 次）
 
