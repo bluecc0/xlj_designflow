@@ -77,6 +77,15 @@ try {
   try {
     New-Item -ItemType Directory -Path $tempRoot -Force | Out-Null
     Copy-Item -LiteralPath $packagePath -Destination $zipPath -Force
+
+    if ($updateManifest.sha256) {
+      $actualHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+      $expectedHash = ([string]$updateManifest.sha256).Trim().ToLowerInvariant()
+      if ($actualHash -ne $expectedHash) {
+        throw "Update package SHA-256 verification failed."
+      }
+    }
+
     Expand-Archive -LiteralPath $zipPath -DestinationPath $extractDir -Force
 
     $bundleRoot = if ($updateManifest.bundleId) {
@@ -86,7 +95,9 @@ try {
     }
     $sourceRoot = if ($bundleRoot -and (Test-Path -LiteralPath $bundleRoot)) { $bundleRoot } else { $extractDir }
 
-    Copy-Item -LiteralPath (Join-Path $sourceRoot '*') -Destination $extensionRootPath -Recurse -Force
+    Get-ChildItem -LiteralPath $sourceRoot -Force | Where-Object { $_.Name -ne '__MACOSX' -and $_.Name -ne '.DS_Store' } | ForEach-Object {
+      Copy-Item -LiteralPath $_.FullName -Destination $extensionRootPath -Recurse -Force
+    }
 
     @{
       ok = $true

@@ -3,7 +3,7 @@ setlocal
 
 set "ROOT=%~dp0.."
 
-node "%ROOT%\scripts\publish-update.js"
+node "%ROOT%\scripts\publish-update.js" %*
 set "EXIT_CODE=%ERRORLEVEL%"
 
 echo.

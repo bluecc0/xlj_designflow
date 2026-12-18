@@ -12,9 +12,14 @@
     <div class="title-row">
       <div class="title-group">
         <h1 class="title">Loom AI</h1>
-        <span class="version-tag">v2.1.0</span>
+        <span id="versionTag" class="version-tag" role="button" tabindex="0" title="点击检查更新">v2.1.0</span>
       </div>
       <span id="connectionStatus" class="connection-status connection-status--checking">检测中</span>
+    </div>
+
+    <div id="updateBanner" class="update-banner update-banner--hidden" role="status">
+      <span id="updateBannerText" class="update-banner__text"></span>
+      <button id="reloadPanelButton" class="update-banner__action" type="button">立即重载</button>
     </div>
 
     <section class="section">
@@ -62,6 +67,7 @@
   <script src="./utils.js"></script>
   <script src="./api.js"></script>
   <script src="./host-bridge.js"></script>
+  <script src="./updater.js"></script>
   <script src="./app.js"></script>
 </body>
 </html>

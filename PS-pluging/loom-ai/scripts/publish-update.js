@@ -5,7 +5,7 @@ const path = require("path");
 const cp = require("child_process");
 
 const ROOT = path.resolve(__dirname, "..");
-const OUTPUT_DIR = "\\\\192.168.152.52\\素材库\\工具\\loom";
+const DEFAULT_OUTPUT_DIR = "\\\\192.168.152.52\\素材库\\工具\\loom";
 
 function runNodeScript(scriptName, args = []) {
   return new Promise((resolve, reject) => {
@@ -38,21 +38,48 @@ function runNodeScript(scriptName, args = []) {
   });
 }
 
+function getArgValue(argv, flag) {
+  const idx = argv.indexOf(flag);
+  if (idx !== -1 && argv[idx + 1]) return argv[idx + 1];
+  return null;
+}
+
 (async function main() {
-  const bumped = await runNodeScript("bump-version.js");
-  if (!bumped.ok) {
-    throw new Error(bumped.error || "Version bump failed.");
+  const argv = process.argv.slice(2);
+  const noBump = argv.includes("--no-bump");
+  const outputDir = getArgValue(argv, "--output") || getArgValue(argv, "-OutputDir") || DEFAULT_OUTPUT_DIR;
+  const notes = getArgValue(argv, "--notes");
+
+  if (!noBump) {
+    const bumpArgs = [];
+    const explicitVer = getArgValue(argv, "--set");
+    if (explicitVer) bumpArgs.push("--set", explicitVer);
+    else if (argv.includes("--major")) bumpArgs.push("--major");
+    else if (argv.includes("--minor")) bumpArgs.push("--minor");
+
+    const bumped = await runNodeScript("bump-version.js", bumpArgs);
+    if (!bumped.ok) {
+      throw new Error(bumped.error || "Version bump failed.");
+    }
+    process.stdout.write("Version bumped: " + bumped.previousVersion + " -> " + bumped.version + "\n");
+  } else {
+    process.stdout.write("Skipping version bump (--no-bump).\n");
   }
 
-  process.stdout.write("Version bumped: " + bumped.previousVersion + " -> " + bumped.version + "\n");
+  const buildArgs = ["-OutputDir", outputDir];
+  if (notes) buildArgs.push("-Notes", notes);
 
-  const published = await runNodeScript("build-update-package.js", ["-OutputDir", OUTPUT_DIR]);
+  const published = await runNodeScript("build-update-package.js", buildArgs);
   if (!published.ok) {
     throw new Error(published.error || "Package build failed.");
   }
 
-  process.stdout.write("Published: " + published.packagePath + "\n");
-  process.stdout.write("Manifest: " + published.latestJsonPath + "\n");
+  process.stdout.write("Published:  " + published.packagePath + "\n");
+  process.stdout.write("Manifest:   " + published.latestJsonPath + "\n");
+  process.stdout.write("SHA-256:    " + published.sha256 + "\n");
+  if (published.installers && published.installers.length) {
+    process.stdout.write("Installers: " + published.installers.join(", ") + "\n");
+  }
 })().catch((error) => {
   process.stderr.write((error.message || String(error)) + "\n");
   process.exit(1);

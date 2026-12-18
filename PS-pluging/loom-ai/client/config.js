@@ -37,18 +37,20 @@ window.__loom.CONFIG = {
   outputFormat: "jpg",
   outputQuality: 92,
   returnAllVariants: true,
+  // 预留局域网 HTTP 更新源（如 http://192.168.152.193:8035/loom/latest.json）；留空时自动使用下方 SMB 共享目录
+  updateManifestUrl: String(localOverride.updateManifestUrl || "").trim(),
   paths: {
     windows: {
       templateSourcePath: "\\\\192.168.152.52\\素材库\\场景图\\场景图.psd",
       exportBannerDir: "\\\\192.168.152.52\\素材库\\场景图\\banner",
       exportPosterDir: "\\\\192.168.152.52\\素材库\\场景图\\poster",
-      updateManifestPath: "\\\\192.168.152.52\\素材库\\工具\\loom\\latest.json"
+      updateManifestPath: String(localOverride.updateManifestPath || "\\\\192.168.152.52\\素材库\\工具\\loom\\latest.json").trim()
     },
     mac: {
       templateSourcePath: "/Volumes/素材库/场景图/场景图.psd",
       exportBannerDir: "/Volumes/素材库/场景图/banner",
       exportPosterDir: "/Volumes/素材库/场景图/poster",
-      updateManifestPath: "/Volumes/素材库/工具/loom/latest.json"
+      updateManifestPath: String(localOverride.updateManifestPath || "/Volumes/素材库/工具/loom/latest.json").trim()
     }
   }
 };

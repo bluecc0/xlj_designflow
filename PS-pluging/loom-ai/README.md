@@ -76,21 +76,42 @@ Set-ExecutionPolicy -Scope Process Bypass
 .\scripts\uninstall-dev.ps1
 ```
 
-## 更新分发
+## 更新分发与团队安装
 
-局域网更新目录：
-`\\192.168.150.52\素材库\工具\loom`
+局域网共享目录：
+- Windows：`\\192.168.152.52\素材库\工具\loom`
+- macOS：`/Volumes/素材库/工具/loom`（访达按 `Cmd+K` 连接 `smb://192.168.152.52/素材库`）
 
-发布新版本：
+### 1. 开发者发布新版本
 
 ```powershell
+# 默认自动递增修订号（如 2.1.0 -> 2.1.1）并发布到局域网共享目录
 .\scripts\publish-update.bat
+
+# 不递增版本号，直接发布当前版本（如首次初始化发布）
+.\scripts\publish-update.bat --no-bump
+
+# 指定版本号发布
+.\scripts\publish-update.bat --set 2.2.0
 ```
 
-面板启动时会自动读取：
-`\\192.168.150.52\素材库\工具\loom\latest.json`
+发布脚本会自动：
+1. 同步更新 `CSXS/manifest.xml`、`client/index.html`、`client/config.js` 的版本号
+2. 打包 `loom-ai-<version>.zip` 并生成带 SHA-256 校验码的 `latest.json`
+3. 同步复制 Windows / macOS 一键安装脚本到共享目录
 
-如果检测到新版本，会自动下载安装并提示关闭后重新打开 Loom AI 面板。
+### 2. 团队成员首次安装（仅需 1 次）
+
+- **Windows**：双击共享目录中的 `一键安装 Loom AI (Windows).bat`
+- **macOS**：挂载共享盘后双击 `一键安装 Loom AI (macOS).command`
+
+安装脚本会自动开启 `CSXS 11-16` 调试模式、安装到用户级 CEP 目录（免管理员权限，避免系统目录无法自更新），并清理系统目录里的旧版冲突副本。
+
+### 3. 后续自动更新
+
+- 面板打开时会自动读取 `latest.json`（预留 `updateManifestUrl` HTTP 更新源优先，默认使用局域网共享目录）。
+- 检测到新版本后自动校验、解压并覆盖本地文件，提示 **「立即重载」**（普通更新无需重启 Photoshop）。
+- 点击面板左上角的版本号（如 `v2.1.0`）可随时手动检查更新。
 
 ## 在 Photoshop 中打开
 

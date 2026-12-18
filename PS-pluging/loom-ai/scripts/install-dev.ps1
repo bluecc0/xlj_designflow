@@ -12,7 +12,7 @@ if (-not (Test-Path $CepRoot)) {
   New-Item -Path $CepRoot -ItemType Directory -Force | Out-Null
 }
 
-$registryVersions = @("11", "12", "13", "14")
+$registryVersions = @("11", "12", "13", "14", "15", "16")
 foreach ($version in $registryVersions) {
   $registryPath = "HKCU:\Software\Adobe\CSXS.$version"
   if (-not (Test-Path $registryPath)) {

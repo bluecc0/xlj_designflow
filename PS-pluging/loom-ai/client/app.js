@@ -10,6 +10,7 @@
   var utils = $L.utils;
   var api = $L.api;
   var hostBridge = $L.hostBridge;
+  var updater = $L.updater;
 
   // Photoshop Crop 事件的 4-char TypeID ('Crop' = 0x43726f70 = 1131573104)
   var PS_EVENT_CROP = 1131573104;
@@ -17,6 +18,10 @@
   // ─── DOM 引用 ─────────────────────────────────────────
 
   var connectionStatus = document.getElementById("connectionStatus");
+  var versionTag = document.getElementById("versionTag");
+  var updateBanner = document.getElementById("updateBanner");
+  var updateBannerText = document.getElementById("updateBannerText");
+  var reloadPanelButton = document.getElementById("reloadPanelButton");
 
   var promptInput = document.getElementById("promptInput");
   var generateButton = document.getElementById("generateButton");
@@ -1098,37 +1103,84 @@
     }
   }
 
-  // ─── 自动更新（完整保留） ─────────────────────────────
+  // ─── 自动更新（纯 Node.js 跨平台 + 热重载） ────────────
 
-  async function autoCheckForUpdate() {
+  function showUpdateBanner(message, options) {
+    if (!updateBanner || !updateBannerText) return;
+    var opts = options || {};
+    updateBannerText.textContent = message;
+    updateBanner.classList.remove("update-banner--hidden");
+    updateBanner.classList.toggle("update-banner--warn", Boolean(opts.warn));
+    if (reloadPanelButton) {
+      reloadPanelButton.classList.toggle("update-banner__action--hidden", !opts.showReload);
+    }
+  }
+
+  function hideUpdateBanner() {
+    if (updateBanner) updateBanner.classList.add("update-banner--hidden");
+  }
+
+  async function autoCheckForUpdate(isManual) {
     try {
+      if (!updater || typeof updater.checkAndInstallUpdate !== "function") return;
+
       var platformPaths = hostBridge.resolvePlatformPaths();
-      if (!platformPaths.updateManifestPath) return;
+      var sources = [];
+      if (CONFIG.updateManifestUrl) sources.push(CONFIG.updateManifestUrl);
+      if (platformPaths && platformPaths.updateManifestPath) sources.push(platformPaths.updateManifestPath);
+      if (!sources.length) return;
 
       var extensionRoot = hostBridge.getExtensionRootPath();
       if (hostBridge.isSymlinkPath(extensionRoot)) {
-        appendLog("开发模式，跳过自动更新检查。", "muted");
+        appendLog(isManual ? "开发软连接模式，跳过在线更新。" : "开发模式，跳过自动更新检查。", "muted");
+        if (isManual) setStatus("开发模式无需更新", "default");
         return;
       }
 
+      if (isManual) setStatus("正在检查更新...", "default");
       appendLog("正在检查更新...", "muted");
-      var result = await hostBridge.runPlatformTool("install-update.js", {
-        ManifestPath: platformPaths.updateManifestPath,
-        ExtensionRoot: extensionRoot
+
+      var result = await updater.checkAndInstallUpdate({
+        extensionRoot: extensionRoot,
+        sources: sources
       });
 
-      if (!result.ok) {
-        try { console.error("[Loom AI Update Error]", result.error); } catch (_e) {}
-        appendLog("更新检查未完成，稍后将自动重试。", "muted");
+      if (!result || !result.ok) {
+        var errText = (result && result.error) || "未知错误";
+        try { console.error("[Loom AI Update Error]", errText); } catch (_e) {}
+
+        if (result && result.code === "NO_WRITE_PERMISSION") {
+          showUpdateBanner("发现 v" + result.latestVersion + "，请运行一键安装脚本迁移目录", { warn: true, showReload: false });
+          setStatus("需迁移至用户目录才能自动更新", "error");
+          appendLog("自动更新失败：" + errText, "error");
+          return;
+        }
+
+        appendLog("检查更新失败：" + errText, isManual ? "error" : "muted");
+        if (isManual) setStatus("检查更新失败，详见日志", "error");
         return;
       }
-      if (!result.updated) { appendLog("自动更新：当前已是最新版本。", "muted"); return; }
 
-      setStatus("插件已自动更新，请重新打开面板", "success");
-      appendLog("自动更新：已从 " + result.currentVersion + " 更新到 " + result.latestVersion + "。", "success");
+      if (!result.updated) {
+        hideUpdateBanner();
+        appendLog("已是最新版本 (v" + result.currentVersion + ")。", "muted");
+        if (isManual) setStatus("已是最新版本 v" + result.currentVersion, "success");
+        return;
+      }
+
+      if (result.restartHostRequired) {
+        showUpdateBanner("已更新至 v" + result.latestVersion + "，请重启 Photoshop 生效", { warn: false, showReload: false });
+        setStatus("已更新至 v" + result.latestVersion + "，请重启 PS", "success");
+      } else {
+        showUpdateBanner("已更新至 v" + result.latestVersion, { warn: false, showReload: true });
+        setStatus("已更新至 v" + result.latestVersion + "，点击立即重载", "success");
+      }
+      appendLog("自动更新：已从 v" + result.currentVersion + " 更新到 v" + result.latestVersion + "。", "success");
     } catch (error) {
+      var msg = (error && error.message) ? error.message : String(error);
       try { console.error("[Loom AI Update Exception]", error); } catch (_e) {}
-      appendLog("更新检查未完成，稍后将自动重试。", "muted");
+      appendLog("检查更新异常：" + msg, isManual ? "error" : "muted");
+      if (isManual) setStatus("检查更新失败，详见日志", "error");
     }
   }
 
@@ -1172,6 +1224,20 @@
   if (openTemplateButton) openTemplateButton.addEventListener("click", handleOpenTemplate);
   if (exportAssetsButton) exportAssetsButton.addEventListener("click", handleExportAssets);
   if (toggleLogButton) toggleLogButton.addEventListener("click", function () { setLogExpanded(!isLogExpanded); });
+  if (versionTag) {
+    versionTag.addEventListener("click", function () { autoCheckForUpdate(true); });
+    versionTag.addEventListener("keydown", function (event) {
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        autoCheckForUpdate(true);
+      }
+    });
+  }
+  if (reloadPanelButton) {
+    reloadPanelButton.addEventListener("click", function () {
+      window.location.reload();
+    });
+  }
 
   if (promptInput) {
     promptInput.addEventListener("keydown", function (event) {

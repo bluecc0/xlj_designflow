@@ -9,15 +9,11 @@ PROJECT_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 # 确保 CEP 扩展目录存在
 mkdir -p "${CEP_ROOT}"
 
-# 开启 PlayerDebugMode（CSXS 11-14）
-for version in 11 12 13 14; do
-  plist="${HOME}/Library/Preferences/com.adobe.CSXS.${version}.plist"
-  if [ -f "${plist}" ]; then
-    defaults write "${HOME}/Library/Preferences/com.adobe.CSXS.${version}" PlayerDebugMode -string "1"
-  else
-    defaults write "${HOME}/Library/Preferences/com.adobe.CSXS.${version}" PlayerDebugMode -string "1"
-  fi
+# 开启 PlayerDebugMode（CSXS 11-16）
+for version in 11 12 13 14 15 16; do
+  defaults write "${HOME}/Library/Preferences/com.adobe.CSXS.${version}" PlayerDebugMode -string "1"
 done
+killall cfprefsd 2>/dev/null || true
 
 # 删除旧的链接/目录
 if [ -L "${LINK_PATH}" ]; then

@@ -5,6 +5,7 @@ const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const cp = require("child_process");
+const crypto = require("crypto");
 const http = require("http");
 const https = require("https");
 
@@ -195,6 +196,12 @@ async function main() {
   try {
     fs.mkdirSync(tempRoot, { recursive: true });
     await copyOrDownloadPackage(packageSource, zipPath);
+    if (manifest.sha256) {
+      const actualHash = crypto.createHash("sha256").update(fs.readFileSync(zipPath)).digest("hex").toLowerCase();
+      if (actualHash !== String(manifest.sha256).trim().toLowerCase()) {
+        throw new Error("Update package SHA-256 verification failed.");
+      }
+    }
     await extractZip(zipPath, extractDir);
 
     const bundleRoot = path.join(extractDir, manifest.bundleId || path.basename(extensionRoot));
